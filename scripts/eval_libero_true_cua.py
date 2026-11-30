@@ -316,8 +316,9 @@ def run_true_cua_episode(
             presence_penalty=0.5,
             repetition_penalty=1.08,
             max_tokens=max_tokens,
-            grounding_max_tokens=1536,
+            grounding_max_tokens=512,
             enable_thinking=enable_thinking,
+            grounding_enable_thinking=False,
             timeout=180.0,
         )
         cfg = WiggleToClickConfig(
@@ -445,7 +446,7 @@ def run_true_cua_episode(
 
         res = {
             "mode": "true_multiturn_cua_zero_hack",
-            "pinch_experiment": "expB_free",
+            "pinch_experiment": "v7_final_free_no_offcomp",
             "suite": suite_name,
             "task_id": task_id,
             "trial": trial,

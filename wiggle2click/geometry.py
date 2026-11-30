@@ -225,7 +225,7 @@ def estimate_hand_lever_arms(
     u_mid0 = 0.5 * (u_L0 + u_R0)
 
     r_lr = np.linalg.lstsq(J_tcp, u_R0 - u_L0, rcond=None)[0]
-    L_f = float(np.clip(0.5 * float(np.linalg.norm(r_lr)), 0.028, 0.045))
+    L_f = float(np.clip(0.5 * float(np.linalg.norm(r_lr)), 0.028, 0.042))
 
     L_w = default_wrist_len
     if m == 12:

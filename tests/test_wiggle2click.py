@@ -273,34 +273,12 @@ def test_franka_dry_run_safety():
     env.close()
 
 
-def test_som_grasp_candidates_strictly_radial_and_calibrated():
-    """Option A Grasp SoM generates 6 calibrated open-jaw candidates with strictly radial rim grasps."""
-    env = SyntheticTabletopEnv(TabletopConfig(seed=31))
-    env.reset()
-    batch = env.read_cameras()
-    tracker = GroundTruthNoisyTracker(env, mode="fingertips", sigma_pix=0.0)
-    state = tracker.update(batch)
-    J = env.true_jacobian_at_current_pose(dof=4, mode="fingertips")
+def test_free_rim_ellipse_and_radial_projection_no_offcomp():
+    """Final pure-free grounding clamps rim shifts onto outer rim, enforces radial fingers, and applies zero off-center comp."""
+    import inspect
+    sig = inspect.signature(OpenAICompatibleGUIAgent.__init__)
+    assert sig.parameters["grounding_enable_thinking"].default is False
 
-    cands, sheet, meta = OpenAICompatibleGUIAgent.build_som_grasp_candidates_and_sheet(
-        batch.view1, [350.0, 350.0, 650.0, 650.0], state, J, tile_sz=256
-    )
-    assert set(cands.keys()) == {"A", "B", "C", "D", "E", "F"}
-    assert sheet.shape == (516, 776, 3)
-    assert meta["jaw_open_cm"] > 4.0
-    # A & B are centered across_body; C, D, E, F are strictly radial rim_wall grasps
-    assert cands["A"]["grasp_type"] == "across_body" and float(np.linalg.norm(cands["A"]["dxy_shift"])) < 1e-6
-    assert cands["B"]["grasp_type"] == "across_body" and float(np.linalg.norm(cands["B"]["dxy_shift"])) < 1e-6
-    for k in ("C", "D", "E", "F"):
-        assert cands[k]["grasp_type"] == "rim_wall"
-        s = cands[k]["dxy_shift"]
-        u = cands[k]["dxy_unit"]
-        cos_radial = abs(float(np.dot(s / (np.linalg.norm(s) + 1e-9), u)))
-        assert cos_radial > 0.90, f"Rim candidate {k} is not radial: |cos|={cos_radial:.3f}"
-
-
-def test_option_b_free_rim_ellipse_and_radial_projection():
-    """Option B pure-geometry rim guard clamps outlier/interior pinch shifts onto outer rim and enforces radial fingers."""
     env = SyntheticTabletopEnv(TabletopConfig(seed=33))
     env.reset()
     tracker = GroundTruthNoisyTracker(env, mode="fingertips", sigma_pix=0.0)
@@ -312,7 +290,6 @@ def test_option_b_free_rim_ellipse_and_radial_projection():
     agent.initialize(env)
     batch = env.read_cameras()
 
-    # Stub VLM that returns a wide 16cm bbox + a tangential / interior-biased rim_wall pinch (just like v6 bug!)
     class _StubFreeVLM(ScriptedNoisyGUIAgent):
         def ground_target_dual_view(self, query, b, st, J, tau_epi=0.22):
             return {
@@ -328,7 +305,6 @@ def test_option_b_free_rim_ellipse_and_radial_projection():
             }
 
         def ground_pinch_contacts_closeup(self, query, bbox_v1, b, st, J):
-            # Intentionally bad tangential pair at top-interior (identical y, shifted slightly up!)
             cx = 0.535 * (b.shape1[1] - 1)
             cy = 0.535 * (b.shape1[0] - 1) - 8.0
             return {
@@ -345,8 +321,8 @@ def test_option_b_free_rim_ellipse_and_radial_projection():
     gi = cmd.grounding_info
     assert gi is not None and "target_lr_v1_norm1000" in gi
     pL, pR = np.array(gi["target_lr_v1_norm1000"][0]), np.array(gi["target_lr_v1_norm1000"][1])
-    # Top rim (shifted upward in -y) MUST now be straddled vertically (radial), NOT horizontally (tangential)!
     v_lr = pR - pL
     assert abs(v_lr[1]) > abs(v_lr[0]), f"Expected vertical radial straddle across top rim, got v_lr={v_lr}"
-    # Shift must be clamped onto the outer rim band, not stuck at 0 or jumping outside bbox
     assert 3.0 < gi["pinch_shift_cm"] < 14.0, f"Unexpected rim shift: {gi['pinch_shift_cm']}cm"
+    # Verify NO off-center placement compensation state exists
+    assert not hasattr(agent, "_held_grasp_offset_xy")
