@@ -426,43 +426,77 @@ class WiggleToClickAgent:
                 else:
                     bw_px = max((g["bbox_v1"][2] - g["bbox_v1"][0]) * (batch.shape1[1] - 1) / 1000.0, 10.0)
                     bh_px = max((g["bbox_v1"][3] - g["bbox_v1"][1]) * (batch.shape1[0] - 1) / 1000.0, 10.0)
-                    px_per_m = 0.5 * (float(np.linalg.norm(J_tcp[0:2, 0])) + float(np.linalg.norm(J_tcp[0:2, 1])))
-                    obj_min_m = min(bw_px, bh_px) / max(px_per_m, 1.0)
-                    max_shift_m = float(np.clip(0.65 * max(bw_px, bh_px) / max(px_per_m, 1.0), 0.02, 0.12))
+                    rx_px, ry_px = 0.5 * bw_px, 0.5 * bh_px
+                    J_xy = J_tcp[0:2, 0:2]
+
+                    def _solve_xy(du_v1: np.ndarray) -> np.ndarray:
+                        return np.linalg.lstsq(J_xy, du_v1, rcond=None)[0]
+
+                    obj_w_m = float(np.linalg.norm(_solve_xy(np.array([bw_px, 0.0], dtype=np.float64))))
+                    obj_h_m = float(np.linalg.norm(_solve_xy(np.array([0.0, bh_px], dtype=np.float64))))
+                    obj_min_m = min(obj_w_m, obj_h_m)
+                    obj_max_m = max(obj_w_m, obj_h_m)
+                    aspect = obj_max_m / max(obj_min_m, 1e-4)
 
                     v_pinch_v1 = p2_v1 - p1_v1
                     if float(np.linalg.norm(v_pinch_v1)) < 3.0:
                         v_pinch_v1 = np.array([20.0, 0.0], dtype=np.float64)
-                    dxy_unit = np.linalg.solve(J_tcp[0:2, 0:2], v_pinch_v1)
+                    dxy_unit = _solve_xy(v_pinch_v1)
                     dxy_unit = dxy_unit / (float(np.linalg.norm(dxy_unit)) + 1e-9)
 
-                    dxy_shift = np.linalg.solve(J_tcp[0:2, 0:2], g_center_v1 - c1_src)
-                    shift_norm = float(np.linalg.norm(dxy_shift))
                     jaw_open_m = 2.0 * L_f
-                    is_narrow_fit = obj_min_m <= (jaw_open_m + 0.005)
-                    if is_narrow_fit:
-                        max_narrow_shift = float(np.clip(0.35 * obj_min_m, 0.015, 0.035))
+                    is_narrow_fit = (
+                        obj_min_m <= (jaw_open_m + 0.008)
+                        or (aspect >= 1.65 and obj_min_m <= 1.25 * jaw_open_m)
+                    )
+                    effective_rim = (p_info.get("grasp_type") == "rim_wall") and (not is_narrow_fit)
+                    delta_px = g_center_v1 - c1_src
+
+                    if is_narrow_fit or not effective_rim:
+                        # Narrow across-body object: keep grasp midpoint close to body center
+                        dxy_shift = _solve_xy(delta_px)
+                        shift_norm = float(np.linalg.norm(dxy_shift))
+                        max_narrow_shift = float(np.clip(0.30 * obj_min_m, 0.015, 0.030))
                         if shift_norm > max_narrow_shift:
                             dxy_shift = dxy_shift * (max_narrow_shift / shift_norm)
-                            g_center_v1 = c1_src + J_tcp[0:2, 0:2] @ dxy_shift
+                            g_center_v1 = c1_src + J_xy @ dxy_shift
                             shift_norm = float(np.linalg.norm(dxy_shift))
-                    elif p_info.get("grasp_type") == "rim_wall" and shift_norm < 0.025:
-                        rim_r = float(np.clip(0.42 * obj_min_m, 0.040, 0.056))
-                        h1, w1 = batch.shape1
-                        cand_pos = c1_src + rim_r * (J_tcp[0:2, 0:2] @ dxy_unit)
-                        cand_neg = c1_src - rim_r * (J_tcp[0:2, 0:2] @ dxy_unit)
-                        m_pos = min(cand_pos[0], w1 - cand_pos[0], cand_pos[1], h1 - cand_pos[1])
-                        m_neg = min(cand_neg[0], w1 - cand_neg[0], cand_neg[1], h1 - cand_neg[1])
-                        rim_sign = 1.0 if m_pos >= m_neg else -1.0
-                        dxy_shift = rim_sign * rim_r * dxy_unit
-                        g_center_v1 = c1_src + J_tcp[0:2, 0:2] @ dxy_shift
+                    else:
+                        # Option B pure-geometry rim_wall projection (zero object-name hacks!):
+                        # (1) Keep the VLM's chosen rim azimuth, projecting midpoint onto target bbox outer ellipse
+                        #     band [0.82*r_rim, 1.02*r_rim] so it neither sits in hollow interior nor jumps to neighbor!
+                        # (2) Enforce radial normality (|d_hat . r_hat| >= 0.75) so open fingers strictly straddle
+                        #     the wall (one inside, one outside), NEVER tangentially along the rim!
+                        if float(np.linalg.norm(delta_px)) < 6.0:
+                            # Use the outer-pointing direction of pt2 - pt1 (or +x) if midpoint landed dead center
+                            u_dir = v_pinch_v1 / (float(np.linalg.norm(v_pinch_v1)) + 1e-9)
+                            # Pick side with more room inside image frame
+                            h1, w1 = batch.shape1
+                            c_pos = c1_src + 0.90 * rx_px * u_dir
+                            c_neg = c1_src - 0.90 * rx_px * u_dir
+                            m_pos = min(c_pos[0], w1 - c_pos[0], c_pos[1], h1 - c_pos[1])
+                            m_neg = min(c_neg[0], w1 - c_neg[0], c_neg[1], h1 - c_neg[1])
+                            if m_neg > m_pos:
+                                u_dir = -u_dir
+                            delta_norm = 0.0
+                        else:
+                            delta_norm = float(np.linalg.norm(delta_px))
+                            u_dir = delta_px / delta_norm
+
+                        a_rim = max(0.90 * rx_px, 8.0)
+                        b_rim = max(0.68 * ry_px, 8.0)
+                        r_rim_px = 1.0 / max(float(np.hypot(u_dir[0] / a_rim, u_dir[1] / b_rim)), 1e-6)
+                        clamped_r_px = float(np.clip(delta_norm, 0.85 * r_rim_px, 1.00 * r_rim_px))
+                        g_center_v1 = c1_src + clamped_r_px * u_dir
+                        dxy_shift = _solve_xy(g_center_v1 - c1_src)
                         shift_norm = float(np.linalg.norm(dxy_shift))
-                    elif shift_norm > max_shift_m:
-                        dxy_shift = dxy_shift * (max_shift_m / shift_norm)
-                        g_center_v1 = c1_src + J_tcp[0:2, 0:2] @ dxy_shift
-                        shift_norm = float(np.linalg.norm(dxy_shift))
+
+                        r_hat = dxy_shift / (shift_norm + 1e-9)
+                        if abs(float(np.dot(dxy_unit, r_hat))) < 0.75:
+                            dxy_unit = r_hat.copy()
+
                     self._pending_grasp_offset_xy = (
-                        dxy_shift.copy() if (not is_narrow_fit and shift_norm >= 0.025) else np.zeros(2, dtype=np.float64)
+                        dxy_shift.copy() if (effective_rim and shift_norm >= 0.025) else np.zeros(2, dtype=np.float64)
                     )
                 g_center_v2 = c2_src + J_tcp[2:4, 0:2] @ dxy_shift
                 u_grasp_c4 = np.concatenate([g_center_v1, g_center_v2])

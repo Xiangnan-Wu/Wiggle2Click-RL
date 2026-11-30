@@ -297,3 +297,56 @@ def test_som_grasp_candidates_strictly_radial_and_calibrated():
         u = cands[k]["dxy_unit"]
         cos_radial = abs(float(np.dot(s / (np.linalg.norm(s) + 1e-9), u)))
         assert cos_radial > 0.90, f"Rim candidate {k} is not radial: |cos|={cos_radial:.3f}"
+
+
+def test_option_b_free_rim_ellipse_and_radial_projection():
+    """Option B pure-geometry rim guard clamps outlier/interior pinch shifts onto outer rim and enforces radial fingers."""
+    env = SyntheticTabletopEnv(TabletopConfig(seed=33))
+    env.reset()
+    tracker = GroundTruthNoisyTracker(env, mode="fingertips", sigma_pix=0.0)
+    agent = WiggleToClickAgent(
+        vlm=ScriptedNoisyGUIAgent(env, [], seed=33),
+        tracker=tracker,
+        config=WiggleToClickConfig(dof=4, mode="fingertips", enable_self_discovery=False),
+    )
+    agent.initialize(env)
+    batch = env.read_cameras()
+
+    # Stub VLM that returns a wide 16cm bbox + a tangential / interior-biased rim_wall pinch (just like v6 bug!)
+    class _StubFreeVLM(ScriptedNoisyGUIAgent):
+        def ground_target_dual_view(self, query, b, st, J, tau_epi=0.22):
+            return {
+                "query": query,
+                "bbox_v1": [450.0, 450.0, 620.0, 620.0],
+                "bbox_v2": [450.0, 450.0, 620.0, 620.0],
+                "center_v1_px": np.array([0.535 * (b.shape1[1] - 1), 0.535 * (b.shape1[0] - 1)]),
+                "center_v2_px": np.array([0.535 * (b.shape2[1] - 1), 0.535 * (b.shape2[0] - 1)]),
+                "epipolar_residual": 0.05,
+                "epipolar_consistent": True,
+                "epipolar_disambiguated": False,
+                "epipolar_line_v2": None,
+            }
+
+        def ground_pinch_contacts_closeup(self, query, bbox_v1, b, st, J):
+            # Intentionally bad tangential pair at top-interior (identical y, shifted slightly up!)
+            cx = 0.535 * (b.shape1[1] - 1)
+            cy = 0.535 * (b.shape1[0] - 1) - 8.0
+            return {
+                "pinch_mode": "free",
+                "grasp_type": "rim_wall",
+                "pt1_v1_px": np.array([cx - 8.0, cy]),
+                "pt2_v1_px": np.array([cx + 8.0, cy]),
+            }
+
+    agent.vlm = _StubFreeVLM(env, [], seed=33)
+    from wiggle2click.types import GUICommand
+    cmd = GUICommand(action="pinch", target="wide container", approach="direct", z_offset_cm=0.0)
+    agent.execute_command(env, cmd, batch)
+    gi = cmd.grounding_info
+    assert gi is not None and "target_lr_v1_norm1000" in gi
+    pL, pR = np.array(gi["target_lr_v1_norm1000"][0]), np.array(gi["target_lr_v1_norm1000"][1])
+    # Top rim (shifted upward in -y) MUST now be straddled vertically (radial), NOT horizontally (tangential)!
+    v_lr = pR - pL
+    assert abs(v_lr[1]) > abs(v_lr[0]), f"Expected vertical radial straddle across top rim, got v_lr={v_lr}"
+    # Shift must be clamped onto the outer rim band, not stuck at 0 or jumping outside bbox
+    assert 3.0 < gi["pinch_shift_cm"] < 14.0, f"Unexpected rim shift: {gi['pinch_shift_cm']}cm"
