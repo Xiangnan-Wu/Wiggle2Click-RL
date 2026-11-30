@@ -602,6 +602,165 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
             "v2_reasoning": r2 + (f"\n[Epipolar Disambiguation]\n{r3}" if r3 else ""),
         }
 
+    def ground_held_object_dual_view(
+        self,
+        held_desc: Optional[str],
+        batch: CameraBatch,
+        state: TrackingState,
+        J: np.ndarray,
+        tau_epi: float = 0.28,
+        crop_span_px: float = 0.0,
+    ) -> dict[str, Any]:
+        """Option A held-object grounder: crops BOTH fixed views tightly around tracked TCP `u_tcp4`
+        (naturally excluding upper robot arm/wrist and distant duplicate objects on the table),
+        grounds ONLY the held object in each clean TCP crop, maps back to full-image coords, and
+        applies bidirectional Proposition 3 SVD epipolar disambiguation if the two views disagree."""
+        u0_tcp = state.tcp_pixels()
+        h1, w1 = batch.shape1
+        h2, w2 = batch.shape2
+        crop_sz = 384
+
+        def _make_tcp_crop(img: np.ndarray, tc: np.ndarray, span_px: float) -> tuple[np.ndarray, int, int, int]:
+            hh, ww = img.shape[:2]
+            r = int(np.clip(round(max(112.0, 2.0 * span_px)), 96, min(hh, ww) // 2 - 4))
+            x0 = int(np.clip(round(float(tc[0])) - r, 0, ww - 2 * r))
+            y0 = int(np.clip(round(float(tc[1])) - r, 0, hh - 2 * r))
+            side = 2 * r
+            crop = cv2.resize(img[y0:y0 + side, x0:x0 + side], (crop_sz, crop_sz), interpolation=cv2.INTER_CUBIC)
+            return crop, x0, y0, side
+
+        def _crop_bbox_to_full(
+            bbox_crop: list[float], x0: int, y0: int, side: int, shape: tuple[int, int]
+        ) -> tuple[list[float], np.ndarray]:
+            hh, ww = shape
+            fx1 = x0 + np.clip(float(bbox_crop[0]), 0.0, 1000.0) * (side - 1) / 1000.0
+            fy1 = y0 + np.clip(float(bbox_crop[1]), 0.0, 1000.0) * (side - 1) / 1000.0
+            fx2 = x0 + np.clip(float(bbox_crop[2]), 0.0, 1000.0) * (side - 1) / 1000.0
+            fy2 = y0 + np.clip(float(bbox_crop[3]), 0.0, 1000.0) * (side - 1) / 1000.0
+            c_px = np.array([0.5 * (fx1 + fx2), 0.5 * (fy1 + fy2)], dtype=np.float64)
+            bn = [
+                round(fx1 * 1000.0 / max(ww - 1, 1), 1),
+                round(fy1 * 1000.0 / max(hh - 1, 1), 1),
+                round(fx2 * 1000.0 / max(ww - 1, 1), 1),
+                round(fy2 * 1000.0 / max(hh - 1, 1), 1),
+            ]
+            return bn, c_px
+
+        crop1, x0_1, y0_1, side1 = _make_tcp_crop(batch.view1, u0_tcp[0:2], crop_span_px)
+        crop2, x0_2, y0_2, side2 = _make_tcp_crop(batch.view2, u0_tcp[2:4], crop_span_px)
+
+        held_clean = (held_desc or "").replace('"', "'").strip()
+        desc_hint = f' ("{held_clean}", ignoring any earlier table location in that name)' if held_clean else ""
+        p_held = (
+            f'This close-up is centered on the robot gripper fingertips, which are currently holding an object{desc_hint}.\n'
+            'Locate the tight 2D bounding box [x1, y1, x2, y2] (integers 0..1000 inside this close-up) of ONLY the held object itself — '
+            'strictly EXCLUDE the grey/silver robot gripper body, wrist, and fingers.\n'
+            'Output ONLY JSON: {"bbox_2d": [x1, y1, x2, y2]}'
+        )
+        d1, r1, t1 = self._call_json_single_image(crop1, p_held)
+        bc1 = _extract_bbox_from_parsed(d1)
+        if bc1 is None:
+            raise ValueError(f"Held-object View-1 crop grounding failed: {d1!r}")
+        d2, r2, t2 = self._call_json_single_image(crop2, p_held)
+        bc2 = _extract_bbox_from_parsed(d2)
+        if bc2 is None:
+            raise ValueError(f"Held-object View-2 crop grounding failed: {d2!r}")
+
+        bbox1, c1_px = _crop_bbox_to_full(bc1, x0_1, y0_1, side1, (h1, w1))
+        bbox2, c2_px = _crop_bbox_to_full(bc2, x0_2, y0_2, side2, (h2, w2))
+        epi = epipolar_consistency_check(J, np.concatenate([c1_px, c2_px]) - u0_tcp, tau_epi=tau_epi)
+
+        disambig = False
+        t3 = 0.0
+        r3 = ""
+        if not epi.is_consistent:
+            # Bidirectional epipolar disambiguation on the TCP crops: evaluate BOTH hypotheses
+            # (trust V1 -> re-ground V2, AND trust V2 -> re-ground V1), then pick the epipolar-consistent
+            # pair physically closest to TCP u0_tcp (so a wrist/arm false positive can never beat the held object!).
+            J_tcp = extract_tcp_jacobian_4x3(J)
+            cands: list[tuple[bool, float, float, list[float], np.ndarray, list[float], np.ndarray, Any, str]] = []
+
+            # Direction A: trust V1 -> draw green epipolar line on V2 crop
+            seg2 = compute_epipolar_line_view2(u0_tcp, c1_px, epi.null_vector, (h2, w2))
+            if seg2 is not None:
+                ann2 = crop2.copy()
+                sc2 = float(crop_sz) / float(side2)
+                p0 = (int(round((seg2[0][0] - x0_2) * sc2)), int(round((seg2[0][1] - y0_2) * sc2)))
+                p1 = (int(round((seg2[1][0] - x0_2) * sc2)), int(round((seg2[1][1] - y0_2) * sc2)))
+                cv2.line(ann2, p0, p1, (30, 255, 60), 2, cv2.LINE_AA)
+                p_epi2 = (
+                    f'The bright green line passes through the held object{desc_hint}.\n'
+                    'Locate the tight 2D bounding box [x1, y1, x2, y2] (0..1000) of ONLY the held object lying ON the green line '
+                    '(strictly EXCLUDE the grey/silver robot gripper and fingers).\n'
+                    'Output ONLY JSON: {"bbox_2d": [x1, y1, x2, y2]}'
+                )
+                try:
+                    d2_alt, r_a, t_a = self._call_json_single_image(ann2, p_epi2)
+                    t3 += t_a
+                    bc2_alt = _extract_bbox_from_parsed(d2_alt)
+                    if bc2_alt is not None:
+                        b2_alt, c2_alt = _crop_bbox_to_full(bc2_alt, x0_2, y0_2, side2, (h2, w2))
+                        du_a = np.concatenate([c1_px, c2_alt]) - u0_tcp
+                        epi_a = epipolar_consistency_check(J, du_a, tau_epi=tau_epi)
+                        dist_a = float(np.linalg.norm(np.linalg.lstsq(J_tcp, du_a, rcond=None)[0]))
+                        cands.append((epi_a.is_consistent, dist_a, epi_a.residual, bbox1, c1_px, b2_alt, c2_alt, epi_a, r_a))
+                except Exception:
+                    pass
+
+            # Direction B: trust V2 -> draw symmetric epipolar line on V1 crop
+            u0_sw = np.concatenate([u0_tcp[2:4], u0_tcp[0:2]])
+            nv_sw = np.concatenate([epi.null_vector[2:4], epi.null_vector[0:2]])
+            seg1 = compute_epipolar_line_view2(u0_sw, c2_px, nv_sw, (h1, w1))
+            if seg1 is not None:
+                ann1 = crop1.copy()
+                sc1 = float(crop_sz) / float(side1)
+                p0 = (int(round((seg1[0][0] - x0_1) * sc1)), int(round((seg1[0][1] - y0_1) * sc1)))
+                p1 = (int(round((seg1[1][0] - x0_1) * sc1)), int(round((seg1[1][1] - y0_1) * sc1)))
+                cv2.line(ann1, p0, p1, (30, 255, 60), 2, cv2.LINE_AA)
+                p_epi1 = (
+                    f'The bright green line passes through the held object{desc_hint}.\n'
+                    'Locate the tight 2D bounding box [x1, y1, x2, y2] (0..1000) of ONLY the held object lying ON the green line '
+                    '(strictly EXCLUDE the grey/silver robot gripper and fingers).\n'
+                    'Output ONLY JSON: {"bbox_2d": [x1, y1, x2, y2]}'
+                )
+                try:
+                    d1_alt, r_b, t_b = self._call_json_single_image(ann1, p_epi1)
+                    t3 += t_b
+                    bc1_alt = _extract_bbox_from_parsed(d1_alt)
+                    if bc1_alt is not None:
+                        b1_alt, c1_alt = _crop_bbox_to_full(bc1_alt, x0_1, y0_1, side1, (h1, w1))
+                        du_b = np.concatenate([c1_alt, c2_px]) - u0_tcp
+                        epi_b = epipolar_consistency_check(J, du_b, tau_epi=tau_epi)
+                        dist_b = float(np.linalg.norm(np.linalg.lstsq(J_tcp, du_b, rcond=None)[0]))
+                        cands.append((epi_b.is_consistent, dist_b, epi_b.residual, b1_alt, c1_alt, bbox2, c2_px, epi_b, r_b))
+                except Exception:
+                    pass
+
+            if cands:
+                # Prefer epipolar-consistent candidates; among consistent ones, prefer physically closest to TCP!
+                cands.sort(key=lambda c: (0 if c[0] else 1, c[1] if c[0] else c[2]))
+                best = cands[0]
+                if best[0] or best[2] < epi.residual:
+                    bbox1, c1_px, bbox2, c2_px, epi, r3 = best[3], best[4], best[5], best[6], best[7], best[8]
+                    disambig = True
+
+        return {
+            "query": f"held_tcp_crop({held_clean or 'object'})",
+            "bbox_v1": bbox1,
+            "bbox_v2": bbox2,
+            "center_v1_px": c1_px,
+            "center_v2_px": c2_px,
+            "center_v1_norm1000": [round(float(v), 1) for v in pixels_to_norm1000(c1_px, (h1, w1))],
+            "center_v2_norm1000": [round(float(v), 1) for v in pixels_to_norm1000(c2_px, (h2, w2))],
+            "epipolar_residual": round(float(epi.residual), 4),
+            "epipolar_consistent": bool(epi.is_consistent),
+            "epipolar_disambiguated": bool(disambig),
+            "epipolar_line_v2": None,
+            "ground_time_s": round(float(t1 + t2 + t3), 2),
+            "v1_reasoning": r1,
+            "v2_reasoning": r2 + (f"\n[Epipolar Disambiguation]\n{r3}" if r3 else ""),
+        }
+
     def ground_pinch_contacts_closeup(
         self,
         query: str,
@@ -680,28 +839,29 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         J_xy = J_tcp[0:2, 0:2]
         if float(np.linalg.cond(J_xy)) < 1e3:
             obj_w_cm = float(np.linalg.norm(np.linalg.lstsq(J_xy, np.array([bw_px, 0.0]), rcond=None)[0])) * 100.0
-            obj_h_cm = float(np.linalg.norm(np.linalg.lstsq(J_xy, np.array([0.0, bh_px]), rcond=None)[0])) * 100.0
             scale_line = (
-                f'Measured scale from robot Jacobian: cyan box ≈ {obj_w_cm:.1f} cm wide x {obj_h_cm:.1f} cm tall; '
-                f'top-left cyan bar = OPEN JAW WIDTH ({jaw_cm:.1f} cm ≈ {jaw_norm_crop} units in 0..1000).\n'
+                f'Cyan bar at top-left = exact OPEN JAW WIDTH ({jaw_cm:.1f} cm ≈ {jaw_norm_crop} units in 0..1000); '
+                f'cyan box horizontal width ≈ {obj_w_cm:.1f} cm.\n'
             )
         else:
-            obj_w_cm, obj_h_cm = 0.0, 0.0
+            obj_w_cm = 0.0
             scale_line = (
-                f'The cyan bar at the top-left shows this parallel-jaw gripper\'s exact OPEN JAW WIDTH '
-                f'({jaw_cm:.1f} cm ≈ {jaw_norm_crop} units in 0..1000).\n'
+                f'Cyan bar at top-left = exact OPEN JAW WIDTH ({jaw_cm:.1f} cm ≈ {jaw_norm_crop} units in 0..1000).\n'
             )
         p_free = (
             f'This close-up shows the target "{q_clean}" inside the cyan box (ignore objects outside the cyan box).\n'
             f'{scale_line}'
-            f'Compare the cyan-boxed target against the open jaw width and output the TWO OPEN FINGERTIP '
-            f'landing points "pt1" and "pt2" (integers 0..1000 inside this close-up, spaced ~{jaw_norm_crop} units apart):\n'
-            f'- If the target\'s narrow width fits inside the open jaw ({jaw_cm:.1f} cm), place "pt1" and "pt2" on opposite outer sides '
-            f'across that narrow width.\n'
-            f'- If BOTH width and height exceed the open jaw ({jaw_cm:.1f} cm, cannot fit across its middle), pick ONE unobstructed outer '
-            f'rim/edge wall of the cyan-boxed target (preferring a side facing clear empty space, away from obstacles) '
-            f'and place "pt1" clearly INSIDE the opening and "pt2" clearly OUTSIDE that wall, crossing the wall perpendicularly.\n'
-            f'Output ONLY JSON: {{"pt1": [x1, y1], "pt2": [x2, y2]}}'
+            f'First classify the cyan-boxed target into "shape":\n'
+            f'- "hollow_wide_rim": ONLY an open-top hollow container (bowl, pot, cup, basket) whose open rim diameter is wider than the cyan bar.\n'
+            f'- "solid_or_narrow": ANY solid/closed object (bottle, box, block, can, carton, tool) OR any object narrow enough to fit inside the cyan bar.\n'
+            f'Then output the TWO OPEN FINGERTIP landing points "pt1" and "pt2" (integers 0..1000 inside this close-up, '
+            f'spaced ~{jaw_norm_crop} units apart):\n'
+            f'- If "shape" is "hollow_wide_rim": pick ONE unobstructed outer rim wall (preferring a side facing clear empty space) '
+            f'and place "pt1" clearly INSIDE the hollow cavity and "pt2" clearly OUTSIDE that rim wall, crossing the wall perpendicularly '
+            f'(midpoint squarely on the rim wall, NEVER across the hollow middle).\n'
+            f'- If "shape" is "solid_or_narrow": place "pt1" and "pt2" on opposite outer sides across its NARROWEST body width '
+            f'(midpoint at the center of the object).\n'
+            f'Output ONLY JSON: {{"shape": "hollow_wide_rim"|"solid_or_narrow", "pt1": [x1, y1], "pt2": [x2, y2]}}'
         )
         d_crop, r_crop, t_crop = self._call_json_single_image(crop_hi, p_free)
 
@@ -731,7 +891,7 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
             "crop_box_v1_px": [cx0, cy0, cx0 + crop_side, cy0 + crop_side],
             "jaw_bar_px_crop": jaw_px_crop,
             "jaw_open_cm": round(jaw_cm, 2),
-            "obj_footprint_cm": [round(obj_w_cm, 1), round(obj_h_cm, 1)],
+            "obj_width_cm": round(obj_w_cm, 1),
             "closeup_time_s": round(float(t_crop), 2),
             "closeup_reasoning": r_crop,
         }

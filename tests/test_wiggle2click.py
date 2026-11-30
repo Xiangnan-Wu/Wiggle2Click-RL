@@ -451,3 +451,45 @@ def test_span_invariant_4dof_pinch_error_and_visual_held_align():
     d_bad, meta_bad = agent._measure_held_object_offset_xy(env.read_cameras(), agent.J[:4, :3])
     assert np.allclose(d_bad, 0.0)
     assert meta_bad is not None and meta_bad["accepted"] is False
+
+    # 4. Verify OpenAICompatibleGUIAgent.ground_held_object_dual_view TCP-crop mapping & bidirectional recovery
+    batch_c = env.read_cameras()
+    st_c = agent.state
+    assert st_c is not None and agent.J is not None
+    # True held object offset = rim_offset_3d from ee_pos
+    p_true = env.ee_pos + rim_offset_3d
+    u1_true, u2_true = env.project_point_both_views(p_true)
+    vlm_real = OpenAICompatibleGUIAgent.__new__(OpenAICompatibleGUIAgent)
+    u0_tcp = st_c.tcp_pixels()
+    h1, w1 = batch_c.shape1
+    h2, w2 = batch_c.shape2
+    r1 = int(np.clip(round(max(112.0, 2.0 * 40.0)), 96, min(h1, w1) // 2 - 4))
+    r2 = int(np.clip(round(max(112.0, 2.0 * 40.0)), 96, min(h2, w2) // 2 - 4))
+    x0_1 = int(np.clip(round(float(u0_tcp[0])) - r1, 0, w1 - 2 * r1))
+    y0_1 = int(np.clip(round(float(u0_tcp[1])) - r1, 0, h1 - 2 * r1))
+    x0_2 = int(np.clip(round(float(u0_tcp[2])) - r2, 0, w2 - 2 * r2))
+    y0_2 = int(np.clip(round(float(u0_tcp[3])) - r2, 0, h2 - 2 * r2))
+    c1_crop_n = [(u1_true[0] - x0_1) * 1000.0 / (2 * r1 - 1), (u1_true[1] - y0_1) * 1000.0 / (2 * r1 - 1)]
+    c2_crop_n = [(u2_true[0] - x0_2) * 1000.0 / (2 * r2 - 1), (u2_true[1] - y0_2) * 1000.0 / (2 * r2 - 1)]
+
+    calls = []
+    def _mock_call(img, prompt, max_tokens=512):
+        calls.append(prompt)
+        if len(calls) == 1:
+            # Simulate View-1 initially mis-boxing robot wrist far above bowl!
+            return {"bbox_2d": [450, 50, 550, 150]}, "", 0.5
+        if len(calls) == 2:
+            # View-2 accurately boxes the held bowl in crop coords!
+            return {"bbox_2d": [c2_crop_n[0] - 40, c2_crop_n[1] - 40, c2_crop_n[0] + 40, c2_crop_n[1] + 40]}, "", 0.5
+        if len(calls) == 3:
+            # Direction A (V2 guided by wrong V1) still stays inconsistent
+            return {"bbox_2d": [450, 50, 550, 150]}, "", 0.5
+        # Direction B (V1 guided by correct V2 epipolar line!) recovers true V1 held bowl!
+        return {"bbox_2d": [c1_crop_n[0] - 40, c1_crop_n[1] - 40, c1_crop_n[0] + 40, c1_crop_n[1] + 40]}, "", 0.5
+
+    vlm_real._call_json_single_image = _mock_call  # type: ignore[method-assign]
+    g_rec = vlm_real.ground_held_object_dual_view("the metal bowl", batch_c, st_c, agent.J, tau_epi=0.28, crop_span_px=40.0)
+    assert g_rec["epipolar_consistent"] is True
+    assert g_rec["epipolar_disambiguated"] is True
+    assert float(np.linalg.norm(g_rec["center_v1_px"] - u1_true)) < 2.0
+    assert float(np.linalg.norm(g_rec["center_v2_px"] - u2_true)) < 2.0

@@ -124,6 +124,10 @@ class WiggleToClickAgent:
         self._was_holding: bool = False
         self._last_pinch_height_m: float = 0.0
         self._held_height_m: float = 0.0
+        self._last_pinch_desc: Optional[str] = None
+        self._last_pinch_span_px: float = 0.0
+        self._held_target_desc: Optional[str] = None
+        self._held_span_px: float = 0.0
         self._target_cb: Optional[Callable[[str, Optional[np.ndarray], Optional[dict]], None]] = None
 
     def _emit_target(
@@ -231,14 +235,24 @@ class WiggleToClickAgent:
         """
         if not hasattr(self.vlm, "ground_target_dual_view") or self.state is None or self.J is None:
             return np.zeros(2, dtype=np.float64), None
-        query = (
-            "the object currently grasped and held by the robot gripper fingers "
-            "(tight box around the held object only, excluding the robot arm)"
-        )
         try:
-            g_held = self.vlm.ground_target_dual_view(
-                query, batch_live, self.state, self.J, tau_epi=self.config.tau_epi
-            )
+            if hasattr(self.vlm, "ground_held_object_dual_view"):
+                g_held = self.vlm.ground_held_object_dual_view(
+                    self._held_target_desc,
+                    batch_live,
+                    self.state,
+                    self.J,
+                    tau_epi=self.config.tau_epi,
+                    crop_span_px=self._held_span_px,
+                )
+            else:
+                query = (
+                    "the object currently grasped and held by the robot gripper fingers "
+                    "(tight box around the held object only, excluding the robot arm)"
+                )
+                g_held = self.vlm.ground_target_dual_view(
+                    query, batch_live, self.state, self.J, tau_epi=self.config.tau_epi
+                )
         except Exception:
             return np.zeros(2, dtype=np.float64), None
 
@@ -298,6 +312,10 @@ class WiggleToClickAgent:
         self._gripper_cmd_state = "open"
         self._last_pinch_height_m = 0.0
         self._held_height_m = 0.0
+        self._last_pinch_desc = None
+        self._last_pinch_span_px = 0.0
+        self._held_target_desc = None
+        self._held_span_px = 0.0
         fg_masks = None
         if init_kpts is not None:
             kpts1, kpts2 = init_kpts
@@ -361,8 +379,13 @@ class WiggleToClickAgent:
             self.state = self.tracker.update(env.read_cameras())
             if cmd.gripper_state == "open":
                 self._held_height_m = 0.0
+                self._held_target_desc = None
+                self._held_span_px = 0.0
             else:
-                self._held_height_m = self._last_pinch_height_m if self._is_holding_object(env) else 0.0
+                holding_ok = self._is_holding_object(env)
+                self._held_height_m = self._last_pinch_height_m if holding_ok else 0.0
+                self._held_target_desc = self._last_pinch_desc if holding_ok else None
+                self._held_span_px = self._last_pinch_span_px if holding_ok else 0.0
             gap_str = ""
             if fb.gripper_width_m is not None:
                 gap_cm = fb.gripper_width_m * 100.0
@@ -582,6 +605,12 @@ class WiggleToClickAgent:
                 self._last_pinch_height_m = self._estimate_bbox_height_m(
                     g.get("bbox_v1"), g.get("bbox_v2"), batch.shape1, batch.shape2, J_tcp
                 )
+                self._last_pinch_desc = cmd.target
+                b1_g = g.get("bbox_v1") or [0.0, 0.0, 0.0, 0.0]
+                self._last_pinch_span_px = float(max(
+                    abs(float(b1_g[2]) - float(b1_g[0])) * (batch.shape1[1] - 1) / 1000.0,
+                    abs(float(b1_g[3]) - float(b1_g[1])) * (batch.shape1[0] - 1) / 1000.0,
+                ))
                 p_info = self.vlm.ground_pinch_contacts_closeup(
                     cmd.target, g["bbox_v1"], batch, self.state, self.J
                 )
