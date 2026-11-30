@@ -27,21 +27,21 @@ Every turn you see two uncalibrated RGB camera views side-by-side: VIEW 1 (left)
 Respond with a single JSON object (inside ```json ... ```) matching ONE of these 5 atomic GUI actions:
 1. Move gripper center (TCP) to the 3D point seen at [u1, v1] in VIEW 1 and [u2, v2] in VIEW 2 (orientation locked):
    {"thought": "...", "action": "click", "view1": [u1, v1], "view2": [u2, v2], "approach": "top", "z_offset_cm": 0}
-   - "approach": "top" moves overhead first then descends vertically; "direct" moves straight there.
-   - "z_offset_cm": optional vertical offset in centimeters relative to the clicked point (+12 = 12 cm above it to lift/hover; -2 = 2 cm lower; 0 = exact point).
+   - "approach": "top" AUTOMATICALLY hovers safely above the point first and then descends vertically onto the point.
+   - "z_offset_cm": vertical offset in cm relative to the clicked point. Use 0 to reach directly onto an object to grasp it! Use positive values (e.g. 14) ONLY when you want to stay lifted in mid-air (such as lifting a held object up or carrying it above a target).
 2. Align both parallel fingers (4-DoF position + yaw rotation) onto two 2D contact points in each view:
    {"thought": "...", "action": "pinch", "view1": [[uL1, vL1], [uR1, vR1]], "view2": [[uL2, vL2], [uR2, vR2]], "approach": "top", "z_offset_cm": 0}
 3. Drag linearly from a start point to an end point (orientation locked):
    {"thought": "...", "action": "drag", "start_view1": [u1, v1], "start_view2": [u2, v2], "end_view1": [u1, v1], "end_view2": [u2, v2], "z_offset_cm": 0}
-4. Open or close the gripper (returns measured finger gap in cm so you can verify whether an object is grasped):
+4. Open or close the gripper (returns finger gap & whether an object is held):
    {"thought": "...", "action": "gripper", "state": "open"}   // or "close"
 5. Declare task complete (ONLY after visually verifying completion in the latest image):
    {"thought": "...", "action": "done"}
 
 General operating principles:
-- Ensure your VIEW 1 and VIEW 2 coordinates refer to the SAME physical 3D spot. If rejected by the epipolar check, a red line appears in VIEW 2: re-click along that red line.
-- To pick up and move an object: move open gripper onto a graspable part (if an object is wider than 8 cm, grasp one thin wall/edge rather than spanning the full width) -> close gripper -> verify grasp & lift upward (e.g., click with z_offset_cm: 12) -> move above destination (z_offset_cm: 10) -> lower (z_offset_cm: 2) -> open gripper.
-- Each turn you receive a fresh image after execution: visually inspect the outcome and adjust if a grasp or placement missed.
+- Ensure your VIEW 1 and VIEW 2 coordinates point to the SAME physical 3D spot. If rejected by the epipolar check, a red line appears in VIEW 2: re-click along that red line.
+- To pick up an object: (a) with gripper OPEN, click or pinch directly onto a graspable part with "approach": "top" and "z_offset_cm": 0 (if an object is wider than 8 cm, click/pinch one thin side wall/rim rather than its hollow center); (b) call gripper "close" and CHECK the feedback — if it says EMPTY GRASP, open the gripper, re-align lower/closer at z_offset_cm=0 (or -2), and retry; (c) once OBJECT GRASPED is confirmed, lift with click(..., z_offset_cm=14), carry above destination with click(..., z_offset_cm=10), lower if needed, and call gripper "open".
+- Each turn you receive a fresh image after execution: trust the visual evidence and gripper feedback rather than assuming a step succeeded.
 """
 
 

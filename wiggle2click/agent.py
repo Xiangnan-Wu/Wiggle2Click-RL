@@ -186,7 +186,16 @@ class WiggleToClickAgent:
             gap_str = ""
             if fb.gripper_width_m is not None:
                 gap_cm = fb.gripper_width_m * 100.0
-                gap_str = f" (measured finger gap = {gap_cm:.2f} cm)"
+                if cmd.gripper_state == "close":
+                    if gap_cm < 0.6:
+                        gap_str = (
+                            f" (finger gap = {gap_cm:.2f} cm -> EMPTY GRASP: fingers closed on air; "
+                            "nothing is held! Open gripper and re-align directly onto the object at z_offset_cm=0)"
+                        )
+                    else:
+                        gap_str = f" (finger gap = {gap_cm:.2f} cm -> OBJECT GRASPED!)"
+                else:
+                    gap_str = f" (finger gap = {gap_cm:.2f} cm, open)"
             return (
                 ServoOutcome(
                     converged=True,
