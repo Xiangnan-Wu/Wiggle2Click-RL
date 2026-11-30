@@ -236,7 +236,11 @@ class WeightedBroydenServo:
                         steps_taken=step + 1,
                         final_pixel_error=err_after,
                         reprobe_count=reprobe_count,
-                        message=f"Contact/force threshold triggered at step {step + 1} (F={fb.contact_force_norm:.1f}N).",
+                        message=(
+                            f"Stopped on physical contact at step {step + 1} (err={err_after:.1f}px"
+                            + (f", F={fb.contact_force_norm:.1f}N" if fb.contact_force_norm > 0.0 else "")
+                            + "). Check image — if aligned with the object, close gripper."
+                        ),
                         trajectory_errors=traj_errors,
                     ),
                 )

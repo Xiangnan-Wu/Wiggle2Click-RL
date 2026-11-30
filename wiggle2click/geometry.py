@@ -74,6 +74,7 @@ def epipolar_consistency_check(
     e_tcp: np.ndarray,
     tau_epi: float = 0.28,
     min_disp_pixels: float = 8.0,
+    min_abs_epi_px: float = 18.0,
 ) -> EpipolarCheckResult:
     """Zero-calibration local epipolar verification via SVD left nullspace of J_tcp (Section 2.4).
 
@@ -81,11 +82,9 @@ def epipolar_consistency_check(
     n in R^4 corresponding to the zero singular value spans Col(J_tcp)^perp, which is the exact
     first-order local epipolar constraint between the two uncalibrated cameras.
 
-    Args:
-        J: Current image Jacobian (4x3, 8x4, or 12x6).
-        e_tcp: Desired 4D TCP pixel displacement u_target_tcp - u_curr_tcp.
-        tau_epi: Rejection threshold on normalized orthogonal projection |n^T e| / ||e||.
-        min_disp_pixels: Skip rejection for tiny sub-threshold refinement clicks where noise dominates.
+    Rejects a click only when BOTH the normalized residual |n^T e| / ||e|| > tau_epi AND the
+    absolute orthogonal epipolar error |n^T e| > min_abs_epi_px (preventing false rejections on
+    short fine-adjustment clicks near the current cursor).
     """
     J_tcp = extract_tcp_jacobian_4x3(J)
     U, s, _ = np.linalg.svd(J_tcp, full_matrices=True)
@@ -103,9 +102,11 @@ def epipolar_consistency_check(
             singular_values=s,
         )
 
-    residual = float(abs(np.dot(n, e_vec)) / e_norm)
+    abs_epi = float(abs(np.dot(n, e_vec)))
+    residual = abs_epi / e_norm
+    is_consistent = (residual <= tau_epi) or (abs_epi <= min_abs_epi_px)
     return EpipolarCheckResult(
-        is_consistent=(residual <= tau_epi),
+        is_consistent=is_consistent,
         residual=residual,
         null_vector=n,
         singular_values=s,

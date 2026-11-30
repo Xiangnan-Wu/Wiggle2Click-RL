@@ -18,30 +18,30 @@ from wiggle2click.types import CameraBatch, GUICommand, TrackingState
 
 
 SYSTEM_PROMPT = """You are a general-purpose Robot-Use Agent operating a robot arm through a 2D Computer-Use GUI.
-Every turn you see two uncalibrated RGB camera views side-by-side: VIEW 1 (left) and VIEW 2 (right).
-- Coordinates in EACH view independently use normalized integers in [0, 1000] x [0, 1000]:
-  (0, 0) is top-left of that view; (1000, 1000) is bottom-right of that view. Grid lines mark 200, 400, 600, 800.
+Every turn you are shown TWO separate uncalibrated RGB camera images: Image 1 (VIEW 1) and Image 2 (VIEW 2).
+- Coordinates in EACH image independently use normalized integers in [0, 1000] x [0, 1000]:
+  (0, 0) is top-left of that image; (1000, 1000) is bottom-right of that image. Grid lines mark 200, 400, 600, 800.
 - The green crosshair (TCP) marks the robot gripper's current tip center; L and R dots mark the two parallel fingers (max jaw opening ~8 cm).
 - You do NOT need 3D coordinates, camera calibration, or Euler angles. Operate the robot strictly with 2D screen coordinates!
 
-Respond with a single JSON object (inside ```json ... ```) matching ONE of these 5 atomic GUI actions:
+Respond with a single concise JSON object (inside ```json ... ```) matching ONE of these 5 atomic GUI actions (keep "thought" to 1 short sentence):
 1. Move gripper center (TCP) to the 3D point seen at [u1, v1] in VIEW 1 and [u2, v2] in VIEW 2 (orientation locked):
    {"thought": "...", "action": "click", "view1": [u1, v1], "view2": [u2, v2], "approach": "top", "z_offset_cm": 0}
    - "approach": "top" AUTOMATICALLY hovers safely above the point first and then descends vertically onto the point.
-   - "z_offset_cm": vertical offset in cm relative to the clicked point. Use 0 to reach directly onto an object to grasp it! Use positive values (e.g. 14) ONLY when you want to stay lifted in mid-air (such as lifting a held object up or carrying it above a target).
+   - "z_offset_cm": vertical offset in cm relative to the clicked point. Use 0 to reach directly onto an object to grasp it! Use positive values (e.g. 14) ONLY when you want to stay lifted in mid-air (lifting a held object up or carrying it above a target).
 2. Align both parallel fingers (4-DoF position + yaw rotation) onto two 2D contact points in each view:
    {"thought": "...", "action": "pinch", "view1": [[uL1, vL1], [uR1, vR1]], "view2": [[uL2, vL2], [uR2, vR2]], "approach": "top", "z_offset_cm": 0}
 3. Drag linearly from a start point to an end point (orientation locked):
    {"thought": "...", "action": "drag", "start_view1": [u1, v1], "start_view2": [u2, v2], "end_view1": [u1, v1], "end_view2": [u2, v2], "z_offset_cm": 0}
 4. Open or close the gripper (returns finger gap & whether an object is held):
    {"thought": "...", "action": "gripper", "state": "open"}   // or "close"
-5. Declare task complete (ONLY after visually verifying completion in the latest image):
+5. Declare task complete (ONLY after visually verifying completion in the latest images):
    {"thought": "...", "action": "done"}
 
 General operating principles:
 - Ensure your VIEW 1 and VIEW 2 coordinates point to the SAME physical 3D spot. If rejected by the epipolar check, a red line appears in VIEW 2: re-click along that red line.
 - To pick up an object: (a) with gripper OPEN, click or pinch directly onto a graspable part with "approach": "top" and "z_offset_cm": 0 (if an object is wider than 8 cm, click/pinch one thin side wall/rim rather than its hollow center); (b) call gripper "close" and CHECK the feedback — if it says EMPTY GRASP, open the gripper, re-align lower/closer at z_offset_cm=0 (or -2), and retry; (c) once OBJECT GRASPED is confirmed, lift with click(..., z_offset_cm=14), carry above destination with click(..., z_offset_cm=10), lower if needed, and call gripper "open".
-- Each turn you receive a fresh image after execution: trust the visual evidence and gripper feedback rather than assuming a step succeeded.
+- Each turn you receive fresh images after execution: trust the visual evidence and gripper feedback rather than assuming a step succeeded.
 """
 
 
@@ -321,15 +321,30 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         )
         self.last_prompt_text = user_text
 
+        # Split side-by-side prompt_image cleanly into TWO separate native images (VIEW 1 & VIEW 2)
+        # so VLMs pre-trained with per-image [0..1000] grounding (e.g. Qwen3.5-VL) retain full accuracy!
+        if batch is not None and prompt_image.shape[1] >= batch.shape1[1] * 2:
+            w1 = batch.shape1[1]
+            sep_w = max(0, prompt_image.shape[1] - w1 - batch.shape2[1])
+            im1_rgb = prompt_image[:, :w1]
+            im2_rgb = prompt_image[:, w1 + sep_w:]
+            user_content = [
+                {"type": "text", "text": "Image 1 — VIEW 1 (coordinates [0..1000] x [0..1000]):"},
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{_encode_image_b64(im1_rgb)}"}},
+                {"type": "text", "text": "Image 2 — VIEW 2 (coordinates [0..1000] x [0..1000]):"},
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{_encode_image_b64(im2_rgb)}"}},
+                {"type": "text", "text": user_text},
+            ]
+        else:
+            b64 = _encode_image_b64(prompt_image)
+            user_content = [
+                {"type": "text", "text": user_text},
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+            ]
+
         messages = [
             {"role": "system", "content": self.system_prompt},
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": user_text},
-                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
-                ],
-            },
+            {"role": "user", "content": user_content},
         ]
 
         attempts = [self.enable_thinking, False] if self.enable_thinking is True else [self.enable_thinking]
