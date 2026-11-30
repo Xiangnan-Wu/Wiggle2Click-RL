@@ -30,6 +30,8 @@ class BroydenServoConfig:
     reprobe_eta: float = 2.0            # pixel denominator floor in residual rho_k
     max_reprobes_per_cmd: int = 2       # safety cap per single GUI command
     refresh_rot_rad: float = 0.0        # optional (>0) SO(3) auto template refresh (off by default to avoid drift bake-in)
+    plateau_window: int = 8             # early-stop when damped-LM stays truly flat at stationary minimum (0 disables)
+    plateau_min_improve_px: float = 0.25  # minimum RMS pixel drop over plateau_window steps to keep servoing
 
 
 class WeightedBroydenServo:
@@ -165,6 +167,7 @@ class WeightedBroydenServo:
         state = tracker.update(env.read_cameras())
         reprobe_streak = 0
         reprobe_count = 0
+        steps_since_reprobe = 0
         cum_rot_rad = 0.0
         traj_errors: list[float] = []
         # For locked-orientation 6-DoF translation (tcp_only=True): if both fingertips are occluded in a view
@@ -207,6 +210,29 @@ class WeightedBroydenServo:
                         trajectory_errors=traj_errors,
                     ),
                 )
+            if (
+                self.config.plateau_window > 0
+                and steps_since_reprobe >= self.config.plateau_window
+                and len(traj_errors) > self.config.plateau_window
+                and reprobe_streak == 0
+                and np.isfinite(err_rms)
+                and err_rms < 12.0
+            ):
+                win = traj_errors[-self.config.plateau_window - 1:]
+                if (win[0] - win[-1]) < self.config.plateau_min_improve_px and (max(win) - min(win)) < 0.8:
+                    return (
+                        J_curr,
+                        state,
+                        ServoOutcome(
+                            converged=True,
+                            contact_triggered=False,
+                            steps_taken=step,
+                            final_pixel_error=err_rms,
+                            reprobe_count=reprobe_count,
+                            message=f"Converged at plateau in {step} steps (err={err_rms:.2f}px).",
+                            trajectory_errors=traj_errors,
+                        ),
+                    )
 
             dx = self.compute_control_step(J_eff, e, vis, active_dof=active_dof)
             if float(np.linalg.norm(dx)) < 1e-6:
@@ -274,10 +300,12 @@ class WeightedBroydenServo:
                     tracker.refresh_reference(env.read_cameras())
                 J_curr, state = self.prober.probe(env, tracker)
                 reprobe_streak = 0
+                steps_since_reprobe = 0
                 cum_rot_rad = 0.0
                 reprobe_count += 1
             else:
                 J_curr = self.broyden_update(J_curr, dx_actual, du_full, vis_joint)
+                steps_since_reprobe += 1
 
         final_err = self.weighted_rms_error(
             (state.tcp_pixels(locked_modes=locked_modes) - u_target)

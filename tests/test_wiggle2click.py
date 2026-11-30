@@ -472,17 +472,24 @@ def test_span_invariant_4dof_pinch_error_and_visual_held_align():
     c1_crop_n = [(u1_true[0] - x0_1) * 1000.0 / (2 * r1 - 1), (u1_true[1] - y0_1) * 1000.0 / (2 * r1 - 1)]
     c2_crop_n = [(u2_true[0] - x0_2) * 1000.0 / (2 * r2 - 1), (u2_true[1] - y0_2) * 1000.0 / (2 * r2 - 1)]
 
-    calls = []
+    import cv2 as _cv2
+    crop1_ref = _cv2.resize(batch_c.view1[y0_1:y0_1 + 2 * r1, x0_1:x0_1 + 2 * r1], (384, 384), interpolation=_cv2.INTER_CUBIC)
+    crop2_ref = _cv2.resize(batch_c.view2[y0_2:y0_2 + 2 * r2, x0_2:x0_2 + 2 * r2], (384, 384), interpolation=_cv2.INTER_CUBIC)
+
     def _mock_call(img, prompt, max_tokens=512):
-        calls.append(prompt)
-        if len(calls) == 1:
+        # Thread-safe dispatch by identifying whether img is the View-1 or View-2 crop (and initial vs green-line disambig)
+        d1 = float(np.mean(np.abs(img.astype(float) - crop1_ref.astype(float))))
+        d2 = float(np.mean(np.abs(img.astype(float) - crop2_ref.astype(float))))
+        is_v1 = d1 < d2
+        is_disamb = "bright green line" in prompt
+        if is_v1 and not is_disamb:
             # Simulate View-1 initially mis-boxing robot wrist far above bowl!
             return {"bbox_2d": [450, 50, 550, 150]}, "", 0.5
-        if len(calls) == 2:
+        if (not is_v1) and not is_disamb:
             # View-2 accurately boxes the held bowl in crop coords!
             return {"bbox_2d": [c2_crop_n[0] - 40, c2_crop_n[1] - 40, c2_crop_n[0] + 40, c2_crop_n[1] + 40]}, "", 0.5
-        if len(calls) == 3:
-            # Direction A (V2 guided by wrong V1) still stays inconsistent
+        if (not is_v1) and is_disamb:
+            # Direction A (V2 guided by wrong V1) stays on wrong high point
             return {"bbox_2d": [450, 50, 550, 150]}, "", 0.5
         # Direction B (V1 guided by correct V2 epipolar line!) recovers true V1 held bowl!
         return {"bbox_2d": [c1_crop_n[0] - 40, c1_crop_n[1] - 40, c1_crop_n[0] + 40, c1_crop_n[1] + 40]}, "", 0.5
@@ -493,3 +500,21 @@ def test_span_invariant_4dof_pinch_error_and_visual_held_align():
     assert g_rec["epipolar_disambiguated"] is True
     assert float(np.linalg.norm(g_rec["center_v1_px"] - u1_true)) < 2.0
     assert float(np.linalg.norm(g_rec["center_v2_px"] - u2_true)) < 2.0
+
+    # 5. Verify safe translation-only micro-reprobe recovers a drifted J without twisting yaw!
+    yaw_before = float(env.ee_yaw)
+    J_corrupted = agent.J.copy()
+    J_corrupted[:, :3] *= np.array([1.8, -0.4, 0.5])  # severely corrupted translation columns
+    J_fixed, _ = agent.prober.probe_translation(env, tracker, J_corrupted)
+    assert abs(float(env.ee_yaw) - yaw_before) < 1e-9  # zero wrist twist!
+    J_true = env.true_jacobian_at_current_pose(dof=4, mode="fingertips")
+    rel_err = float(np.linalg.norm(J_fixed[:, :3] - J_true[:, :3]) / np.linalg.norm(J_true[:, :3]))
+    assert rel_err < 0.03, f"probe_translation failed to recover J_tcp: rel_err={rel_err:.4f}"
+
+    # 6. Verify LM plateau early-stopping stops promptly when target has irreducible cross-view mismatch (~6px)
+    u_inconsistent = np.concatenate(env.project_point_both_views(env.ee_pos + np.array([0.04, 0.0, 0.0])))
+    u_inconsistent[3] += 12.0  # 12px epipolar mismatch -> minimum achievable RMS ~ 6px > pixel_tol
+    servo_p = WeightedBroydenServo(dof=4, prober=agent.prober, config=BroydenServoConfig(max_servo_steps=60, plateau_window=6, plateau_min_improve_px=0.5))
+    _, _, out_p = servo_p.servo_to_target(env, tracker, J_true, u_inconsistent, tcp_only=True)
+    assert out_p.converged is True
+    assert out_p.steps_taken < 30, f"Plateau early-stop failed to exit early: steps={out_p.steps_taken}"

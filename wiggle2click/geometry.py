@@ -424,6 +424,56 @@ class ActiveJacobianProber:
 
         return J, state0
 
+    def probe_translation(
+        self,
+        env,
+        tracker,
+        J_prev: np.ndarray,
+        delta_trans: Optional[float] = None,
+    ) -> tuple[np.ndarray, TrackingState]:
+        """Safe 3-axis translation-only micro-reprobe (~0.3s, zero wrist rotation).
+
+        Refreshes the translation columns J[:, 0:3] without twisting the wrist (safe even while
+        carrying a rim-grasped object!). Uses central difference on x, y and upward-only (+delta, -delta)
+        on z so the robot never dips below its current height.
+        """
+        step_mag = float(delta_trans if delta_trans is not None else min(self.config.delta_trans, 0.016))
+        J = J_prev.copy()
+        state0 = tracker.update(env.read_cameras())
+
+        for axis in range(3):
+            e_axis = np.zeros(self.dof, dtype=np.float64)
+            e_axis[axis] = 1.0
+            if axis < 2:
+                half = 0.5 * step_mag
+                fb_pos = env.move_delta(half * e_axis)
+                s_pos = self._read_settled(env, tracker)
+                fb_neg = env.move_delta(-step_mag * e_axis)
+                s_neg = self._read_settled(env, tracker)
+                env.move_delta(half * e_axis)
+                state0 = self._read_settled(env, tracker)
+                if fb_pos.applied_delta is not None and fb_neg.applied_delta is not None:
+                    actual_span = float(-fb_neg.applied_delta[axis])
+                    denom = actual_span if abs(actual_span) > 1e-6 else step_mag
+                else:
+                    denom = step_mag
+                J[:, axis] = (s_pos.pixels - s_neg.pixels) / denom
+            else:
+                # Upward-only z micro-wiggle (+step, -step) so a carried object never bumps the table
+                s_base = state0
+                fb_pos = env.move_delta(step_mag * e_axis)
+                s_pos = self._read_settled(env, tracker)
+                env.move_delta(-step_mag * e_axis)
+                state0 = self._read_settled(env, tracker)
+                denom = (
+                    float(fb_pos.applied_delta[axis])
+                    if (fb_pos.applied_delta is not None and abs(fb_pos.applied_delta[axis]) > 1e-6)
+                    else step_mag
+                )
+                J[:, axis] = (s_pos.pixels - s_base.pixels) / denom
+
+        return J, state0
+
     def _read_settled(self, env, tracker) -> TrackingState:
         state = tracker.update(env.read_cameras())
         for _ in range(max(0, self.config.settle_steps - 1)):

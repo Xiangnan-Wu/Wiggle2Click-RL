@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 import re
@@ -535,12 +536,16 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
             "- If the description refers to a top surface, box the flat top surface.\n"
             'Output ONLY JSON: {"bbox_2d": [x1, y1, x2, y2]}'
         )
-        d1, r1, t1 = self._call_json_single_image(batch.view1, p_single)
+        t_par0 = time.time()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(self._call_json_single_image, batch.view1, p_single)
+            f2 = pool.submit(self._call_json_single_image, batch.view2, p_single)
+            d1, r1, _ = f1.result()
+            d2, r2, _ = f2.result()
+        t_pair = time.time() - t_par0
         bbox1 = _extract_bbox_from_parsed(d1)
         if bbox1 is None:
             raise ValueError(f"View-1 grounding returned no valid bbox_2d for {query!r}: {d1!r}")
-
-        d2, r2, t2 = self._call_json_single_image(batch.view2, p_single)
         bbox2 = _extract_bbox_from_parsed(d2)
         if bbox2 is None:
             raise ValueError(f"View-2 grounding returned no valid bbox_2d for {query!r}: {d2!r}")
@@ -597,7 +602,7 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
                 if epi_seg is not None
                 else None
             ),
-            "ground_time_s": round(float(t1 + t2 + t3), 2),
+            "ground_time_s": round(float(t_pair + t3), 2),
             "v1_reasoning": r1,
             "v2_reasoning": r2 + (f"\n[Epipolar Disambiguation]\n{r3}" if r3 else ""),
         }
@@ -657,11 +662,16 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
             'strictly EXCLUDE the grey/silver robot gripper body, wrist, and fingers.\n'
             'Output ONLY JSON: {"bbox_2d": [x1, y1, x2, y2]}'
         )
-        d1, r1, t1 = self._call_json_single_image(crop1, p_held)
+        t_h0 = time.time()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fh1 = pool.submit(self._call_json_single_image, crop1, p_held)
+            fh2 = pool.submit(self._call_json_single_image, crop2, p_held)
+            d1, r1, _ = fh1.result()
+            d2, r2, _ = fh2.result()
+        t_hpair = time.time() - t_h0
         bc1 = _extract_bbox_from_parsed(d1)
         if bc1 is None:
             raise ValueError(f"Held-object View-1 crop grounding failed: {d1!r}")
-        d2, r2, t2 = self._call_json_single_image(crop2, p_held)
         bc2 = _extract_bbox_from_parsed(d2)
         if bc2 is None:
             raise ValueError(f"Held-object View-2 crop grounding failed: {d2!r}")
@@ -756,7 +766,7 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
             "epipolar_consistent": bool(epi.is_consistent),
             "epipolar_disambiguated": bool(disambig),
             "epipolar_line_v2": None,
-            "ground_time_s": round(float(t1 + t2 + t3), 2),
+            "ground_time_s": round(float(t_hpair + t3), 2),
             "v1_reasoning": r1,
             "v2_reasoning": r2 + (f"\n[Epipolar Disambiguation]\n{r3}" if r3 else ""),
         }

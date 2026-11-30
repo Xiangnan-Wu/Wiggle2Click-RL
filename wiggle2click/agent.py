@@ -551,8 +551,33 @@ class WiggleToClickAgent:
                 and not is_cur_tgt
                 and hasattr(self.vlm, "ground_target_dual_view")
             ):
-                batch_live = env.read_cameras() if (did_hover or moved_to_target or total_steps > 0) else batch
+                # If J_tcp drifted (e.g., after a large 90-deg pinch yaw rotation -> destination epi > tau_epi),
+                # run a safe 0.3s translation-only micro-reprobe in free air BEFORE visual held-object alignment!
+                in_free_air = did_hover or moved_to_target or z_off_m >= 0.03
+                reprobed_j_tcp = False
+                if in_free_air and epi_res_val > self.config.tau_epi:
+                    self._emit_target("CLICK REPROBE J_TCP", None, cmd.grounding_info)
+                    self.J, self.state = self.prober.probe_translation(env, self.tracker, self.J)
+                    J_tcp = extract_tcp_jacobian_4x3(self.J)
+                    total_reprobes += 1
+                    reprobed_j_tcp = True
+
+                batch_live = env.read_cameras() if (did_hover or moved_to_target or total_steps > 0 or reprobed_j_tcp) else batch
                 d_held_xy, g_held = self._measure_held_object_offset_xy(batch_live, J_tcp)
+                # If Option A itself hits epipolar rejection and we haven't refreshed J_tcp yet,
+                # do one safe translation-only micro-reprobe in free air and re-check immediately!
+                if (
+                    in_free_air
+                    and not reprobed_j_tcp
+                    and g_held is not None
+                    and not g_held.get("epipolar_consistent", True)
+                ):
+                    self._emit_target("CLICK REPROBE J_TCP", None, cmd.grounding_info)
+                    self.J, self.state = self.prober.probe_translation(env, self.tracker, self.J)
+                    J_tcp = extract_tcp_jacobian_4x3(self.J)
+                    total_reprobes += 1
+                    batch_live = env.read_cameras()
+                    d_held_xy, g_held = self._measure_held_object_offset_xy(batch_live, J_tcp)
                 if isinstance(cmd.grounding_info, dict) and g_held is not None:
                     cmd.grounding_info["held_object_align"] = _json_safe_ground(g_held)
                 if float(np.linalg.norm(d_held_xy)) > 0.010:
