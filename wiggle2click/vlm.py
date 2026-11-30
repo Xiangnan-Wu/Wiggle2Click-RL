@@ -53,7 +53,8 @@ Respond with ONE concise JSON object (inside ```json ... ```) matching ONE of th
    {"thought": "...", "action": "done"}
 
 General operating principles:
-- Emit ONE atomic action per turn and always inspect the fresh images + gripper state before deciding the next turn.
+- Keep your internal reasoning concise (under 150 words) before emitting the JSON.
+- Emit ONE atomic action per turn and ALWAYS trust the latest live images and proprioceptive gripper state over earlier history (e.g., if the gripper became CLOSED — EMPTY after moving, the object slipped out: open the gripper and re-grasp!).
 - Standard pick-and-place flow:
   (a) Ensure gripper is OPEN (if CLOSED and empty, call gripper "open" first!).
   (b) Call `pinch` on the target object with "approach": "top", "z_offset_cm": 0.
@@ -128,6 +129,8 @@ def render_cursor_overlay(
         v2_off = 4 if m == 8 else 6
         tcp4 = state.tcp_pixels()
         tcp_vis = state.tcp_visibility()
+        if state.visibility[0] > 0.2 and state.visibility[2] > 0.2:
+            cv2.line(im1, tuple(np.round(state.pixels[0:2]).astype(int)), tuple(np.round(state.pixels[2:4]).astype(int)), (40, 235, 90), 2, cv2.LINE_AA)
         if state.visibility[0] > 0.2:
             _draw_dot(im1, state.pixels[0:2], (40, 235, 90), "L")
         if state.visibility[2] > 0.2:
@@ -137,6 +140,8 @@ def render_cursor_overlay(
         if tcp_vis[0] > 0.15:
             _draw_crosshair(im1, tcp4[0:2], (40, 245, 90), "TCP")
 
+        if state.visibility[v2_off] > 0.2 and state.visibility[v2_off + 2] > 0.2:
+            cv2.line(im2, tuple(np.round(state.pixels[v2_off:v2_off + 2] * scale2).astype(int)), tuple(np.round(state.pixels[v2_off + 2:v2_off + 4] * scale2).astype(int)), (40, 235, 90), 2, cv2.LINE_AA)
         if state.visibility[v2_off] > 0.2:
             _draw_dot(im2, state.pixels[v2_off:v2_off + 2] * scale2, (40, 235, 90), "L")
         if state.visibility[v2_off + 2] > 0.2:
@@ -649,18 +654,21 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         )
 
         q_clean = query.replace('"', "'").strip()
+        obj_w_cm = bw_px / max(px_per_m_v1, 10.0) * 100.0
+        obj_h_cm = bh_px / max(px_per_m_v1, 10.0) * 100.0
+        jaw_cm = jaw_m * 100.0
         p_pinch = (
             f'This close-up shows "{q_clean}" to be grasped from above by a parallel-jaw gripper.\n'
-            f'The cyan scale bar in the top-left corner shows the gripper\'s MAXIMUM jaw opening ({jaw_m * 100:.1f} cm).\n'
-            f'Choose TWO 2D finger contact points "pt1" and "pt2" (integers 0..1000 inside this close-up) where the two '
-            f'parallel fingers should press to pinch "{q_clean}":\n'
-            "- Compare the object's narrow width against the cyan MAX JAW OPENING bar:\n"
-            '  1) "across_body": if the object\'s narrow width is SMALLER than the cyan bar (fits between the jaws), '
-            'place "pt1" and "pt2" on the two opposite outer sides across its NARROW width.\n'
-            '  2) "rim_wall": if the object is a hollow container/bowl/rim WIDER than the cyan bar, it CANNOT fit across '
-            'its diameter — instead place "pt1" and "pt2" closely straddling ONE single thin side rim wall '
-            '(preferring the left or right rim edge: one point just outside that rim wall and one point just inside '
-            'that same rim wall, separated by less than half the cyan bar).\n'
+            f'Measured scale from robot Jacobian: object bbox is ~{obj_w_cm:.1f} cm x {obj_h_cm:.1f} cm; '
+            f'the cyan bar in the top-left shows the gripper\'s MAXIMUM jaw opening ({jaw_cm:.1f} cm).\n'
+            f'Keep reasoning under 100 words, then choose TWO 2D finger contact points "pt1" and "pt2" (integers 0..1000 inside this close-up):\n'
+            f'- Compare the object\'s NARROWEST graspable dimension against MAX JAW OPENING ({jaw_cm:.1f} cm):\n'
+            f'  1) "across_body": if the object\'s narrow width fits INSIDE {jaw_cm:.1f} cm (e.g. a narrow bottle, slender box, bar), '
+            f'place "pt1" and "pt2" on the two opposite outer sides across its NARROW width (perpendicular to any long axis).\n'
+            f'  2) "rim_wall": if the object is a hollow container/rim whose width AND height BOTH exceed {jaw_cm:.1f} cm, '
+            f'it CANNOT fit between the jaws across its center — you MUST place "pt1" and "pt2" closely straddling ONE single thin '
+            f'side rim wall (preferring the left or right outer rim edge: one point just outside that rim wall and one point just inside '
+            f'that same rim wall, separated by less than half the cyan bar).\n'
             'Output ONLY JSON: {"grasp_type": "across_body"|"rim_wall", "pt1": [x1, y1], "pt2": [x2, y2]}'
         )
         d_crop, r_crop, t_crop = self._call_json_single_image(crop_hi, p_pinch)
@@ -692,7 +700,8 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
             "pt2_v1_norm1000": [round(float(v), 1) for v in pixels_to_norm1000(p2_v1, (h1, w1))],
             "crop_box_v1_px": [cx0, cy0, cx0 + crop_side, cy0 + crop_side],
             "jaw_bar_px_crop": jaw_px_crop,
-            "jaw_open_cm": round(jaw_m * 100.0, 2),
+            "jaw_open_cm": round(jaw_cm, 2),
+            "obj_footprint_cm": [round(obj_w_cm, 1), round(obj_h_cm, 1)],
             "closeup_time_s": round(float(t_crop), 2),
             "closeup_reasoning": r_crop,
         }
@@ -760,7 +769,15 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         last_content = ""
 
         for think_flag in attempts:
-            kwargs = self._build_completion_kwargs(messages, think_flag, max_tokens=self.max_tokens)
+            req_msgs = messages
+            # If thinking hit token limit before emitting JSON, carry the model's OWN partial reasoning
+            # into the non-thinking completion so its visual conclusions are never discarded!
+            if think_flag is False and saved_reasoning:
+                req_msgs = list(messages) + [
+                    {"role": "assistant", "content": f"Reasoning summary:\n{saved_reasoning[-1400:]}"},
+                    {"role": "user", "content": "Now output ONLY the single valid JSON action object matching your reasoning above."},
+                ]
+            kwargs = self._build_completion_kwargs(req_msgs, think_flag, max_tokens=self.max_tokens)
             resp = self.client.chat.completions.create(**kwargs)
             msg = resp.choices[0].message
             content = (msg.content or "").strip()

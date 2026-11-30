@@ -34,7 +34,7 @@ from wiggle2click.vlm import OpenAICompatibleGUIAgent
 
 
 class MultiTurnVideoRecorder:
-    """Streams dual-view H.264 rollout video with SAM 2.1 masks and live multi-turn CUA banners."""
+    """Streams dual-view H.264 rollout video with SAM 2.1 masks, cyan bbox_2d grounding, and red-green L-R alignment."""
 
     def __init__(self, out_path: Path, size: int = 512, fps: int = 16, header: str = ""):
         self.out_path = out_path
@@ -45,6 +45,13 @@ class MultiTurnVideoRecorder:
         self.out_w = size * 2 + self.sep_w
         self.out_h = size + self.header_h
         self.phase = "INIT"
+        # Live VLM grounding & red target alignment skeleton (updated per servo stage!)
+        self.target_pts_v1: Optional[np.ndarray] = None  # (K, 2) in px
+        self.target_pts_v2: Optional[np.ndarray] = None  # (K, 2) in px
+        self.bbox_v1: Optional[list[float]] = None       # [x1,y1,x2,y2] norm1000
+        self.bbox_v2: Optional[list[float]] = None
+        self.bbox_label: str = ""
+        self.epipolar_line_v2: Optional[list[list[int]]] = None
         cmd = [
             "ffmpeg", "-y", "-loglevel", "error",
             "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "rgb24",
@@ -54,12 +61,54 @@ class MultiTurnVideoRecorder:
         ]
         self._proc: Optional[subprocess.Popen] = subprocess.Popen(cmd, stdin=subprocess.PIPE)
 
+    def set_target(
+        self,
+        phase: str,
+        target_px: Optional[np.ndarray],
+        grounding_info: Optional[dict] = None,
+    ) -> None:
+        self.phase = phase
+        if target_px is None:
+            self.target_pts_v1 = None
+            self.target_pts_v2 = None
+            self.bbox_v1 = None
+            self.bbox_v2 = None
+            self.bbox_label = ""
+            self.epipolar_line_v2 = None
+            return
+        flat = np.asarray(target_px, dtype=np.float64).ravel()
+        half = len(flat) // 2
+        self.target_pts_v1 = flat[:half].reshape(-1, 2)
+        self.target_pts_v2 = flat[half:].reshape(-1, 2)
+        if isinstance(grounding_info, dict) and "bbox_v1" in grounding_info and "bbox_v2" in grounding_info:
+            self.bbox_v1 = grounding_info["bbox_v1"]
+            self.bbox_v2 = grounding_info["bbox_v2"]
+            self.bbox_label = str(grounding_info.get("query", ""))[:28]
+            self.epipolar_line_v2 = grounding_info.get("epipolar_line_v2")
+        else:
+            self.bbox_v1 = None
+            self.bbox_v2 = None
+            self.bbox_label = ""
+            self.epipolar_line_v2 = None
+
     @staticmethod
-    def _annotate(img: np.ndarray, pts: Optional[np.ndarray], vis: Optional[np.ndarray], masks: Optional[np.ndarray], title: str) -> np.ndarray:
+    def _annotate(
+        img: np.ndarray,
+        pts: Optional[np.ndarray],
+        vis: Optional[np.ndarray],
+        masks: Optional[np.ndarray],
+        title: str,
+        tgt_pts: Optional[np.ndarray] = None,
+        bbox_norm: Optional[list[float]] = None,
+        bbox_label: str = "",
+        epi_seg: Optional[list[list[int]]] = None,
+    ) -> np.ndarray:
         out = img.copy()
         h, w = out.shape[:2]
         colors = [(40, 240, 90), (60, 220, 255), (255, 220, 40)]
         labels = ["L", "R", "W"]
+
+        # 1. SAM 2.1 fingertip masks
         if masks is not None:
             for i in range(len(masks)):
                 if vis is not None and i < len(vis) and float(vis[i]) <= 0.10:
@@ -68,22 +117,68 @@ class MultiTurnVideoRecorder:
                 if m is not None and np.any(m):
                     col = np.array(colors[i % len(colors)], dtype=np.float32)
                     out[m] = (0.68 * out[m].astype(np.float32) + 0.32 * col).astype(np.uint8)
+
+        # 2. VLM grounded bbox_2d (cyan) + optional green SVD epipolar line
+        if bbox_norm is not None and len(bbox_norm) == 4:
+            x1 = int(round(bbox_norm[0] * (w - 1) / 1000.0))
+            y1 = int(round(bbox_norm[1] * (h - 1) / 1000.0))
+            x2 = int(round(bbox_norm[2] * (w - 1) / 1000.0))
+            y2 = int(round(bbox_norm[3] * (h - 1) / 1000.0))
+            cv2.rectangle(out, (x1, y1), (x2, y2), (40, 220, 255), 2, cv2.LINE_AA)
+            if bbox_label:
+                cv2.putText(out, bbox_label, (x1, max(14, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (0, 0, 0), 2, cv2.LINE_AA)
+                cv2.putText(out, bbox_label, (x1, max(14, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (40, 230, 255), 1, cv2.LINE_AA)
+        if epi_seg is not None:
+            cv2.line(out, (int(epi_seg[0][0]), int(epi_seg[0][1])), (int(epi_seg[1][0]), int(epi_seg[1][1])), (30, 255, 80), 2, cv2.LINE_AA)
+
+        # 3. Red target alignment skeleton (L*--R* for pinch, or TCP* reticle for click)
+        if tgt_pts is not None:
+            tpts = tgt_pts.reshape(-1, 2)
+            if len(tpts) >= 2:
+                cv2.line(out, tuple(np.round(tpts[0]).astype(int)), tuple(np.round(tpts[1]).astype(int)), (255, 65, 65), 2, cv2.LINE_AA)
+                if len(tpts) >= 3:
+                    tmid = 0.5 * (tpts[0] + tpts[1])
+                    cv2.line(out, tuple(np.round(tmid).astype(int)), tuple(np.round(tpts[2]).astype(int)), (255, 145, 40), 2, cv2.LINE_AA)
+                for idx_t, tp in enumerate(tpts):
+                    tx, ty = int(round(tp[0])), int(round(tp[1]))
+                    cv2.circle(out, (tx, ty), 7, (0, 0, 0), 2, cv2.LINE_AA)
+                    cv2.circle(out, (tx, ty), 6, (255, 60, 60), 2, cv2.LINE_AA)
+                    cv2.putText(out, f"{labels[idx_t % 3]}*", (tx + 7, ty + 11), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (0, 0, 0), 2, cv2.LINE_AA)
+                    cv2.putText(out, f"{labels[idx_t % 3]}*", (tx + 7, ty + 11), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (255, 95, 95), 1, cv2.LINE_AA)
+            elif len(tpts) == 1:
+                tx, ty = int(round(tpts[0][0])), int(round(tpts[0][1]))
+                cv2.circle(out, (tx, ty), 8, (0, 0, 0), 2, cv2.LINE_AA)
+                cv2.circle(out, (tx, ty), 7, (255, 65, 65), 2, cv2.LINE_AA)
+                cv2.line(out, (tx - 11, ty), (tx + 11, ty), (255, 65, 65), 1, cv2.LINE_AA)
+                cv2.line(out, (tx, ty - 11), (tx, ty + 11), (255, 65, 65), 1, cv2.LINE_AA)
+
+        # 4. Green/Cyan live robot hand skeleton (L--R green bar + TCP crosshair)
         if pts is not None:
             pts2 = pts.reshape(-1, 2)
-            for i, p in enumerate(pts2):
-                if vis is not None and i < len(vis) and float(vis[i]) <= 0.10:
-                    continue
-                x, y = int(round(p[0])), int(round(p[1]))
-                col = colors[i % len(colors)]
-                cv2.circle(out, (x, y), 5, (0, 0, 0), -1, cv2.LINE_AA)
-                cv2.circle(out, (x, y), 3, col, -1, cv2.LINE_AA)
-                cv2.putText(out, labels[i % 3], (x + 5, y - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.36, col, 1, cv2.LINE_AA)
-            if len(pts2) >= 2:
+            vis_ok = [True if vis is None else (float(vis[i]) > 0.10) for i in range(len(pts2))]
+            if len(pts2) >= 2 and vis_ok[0] and vis_ok[1]:
+                cv2.line(out, tuple(np.round(pts2[0]).astype(int)), tuple(np.round(pts2[1]).astype(int)), (40, 240, 90), 2, cv2.LINE_AA)
+            if len(pts2) >= 3 and vis_ok[0] and vis_ok[1] and vis_ok[2]:
                 mid = 0.5 * (pts2[0] + pts2[1])
+                cv2.line(out, tuple(np.round(mid).astype(int)), tuple(np.round(pts2[2]).astype(int)), (255, 220, 40), 2, cv2.LINE_AA)
+            for i, p in enumerate(pts2):
+                x, y = int(round(p[0])), int(round(p[1]))
+                if vis_ok[i]:
+                    col = colors[i % len(colors)]
+                    cv2.circle(out, (x, y), 6, (0, 0, 0), -1, cv2.LINE_AA)
+                    cv2.circle(out, (x, y), 4, col, -1, cv2.LINE_AA)
+                    cv2.putText(out, labels[i % 3], (x + 6, y - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (0, 0, 0), 2, cv2.LINE_AA)
+                    cv2.putText(out, labels[i % 3], (x + 6, y - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.38, col, 1, cv2.LINE_AA)
+                else:
+                    cv2.circle(out, (x, y), 4, (160, 160, 160), 1, cv2.LINE_AA)
+                    cv2.putText(out, f"{labels[i % 3]}(occ)", (x + 5, y - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.30, (170, 170, 170), 1, cv2.LINE_AA)
+            if len(pts2) >= 2 and (vis_ok[0] or vis_ok[1]):
+                mid = 0.5 * (pts2[0] + pts2[1]) if (vis_ok[0] and vis_ok[1]) else (pts2[0] if vis_ok[0] else pts2[1])
                 mx, my = int(round(mid[0])), int(round(mid[1]))
                 cv2.circle(out, (mx, my), 6, (40, 245, 90), 2, cv2.LINE_AA)
                 cv2.line(out, (mx - 10, my), (mx + 10, my), (40, 245, 90), 1, cv2.LINE_AA)
                 cv2.line(out, (mx, my - 10), (mx, my + 10), (40, 245, 90), 1, cv2.LINE_AA)
+
         cv2.rectangle(out, (0, h - 22), (min(w, 8 * len(title) + 16), h), (20, 35, 60), -1)
         cv2.putText(out, title, (6, h - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (255, 255, 255), 1, cv2.LINE_AA)
         return out
@@ -99,8 +194,14 @@ class MultiTurnVideoRecorder:
             v1, v2 = st.visibility[:half:2], st.visibility[half::2]
             m1 = getattr(tracker, "last_masks1", None)
             m2 = getattr(tracker, "last_masks2", None)
-        im1 = self._annotate(batch.view1, c1, v1, m1, "VIEW 1 (agentview)")
-        im2 = self._annotate(batch.view2, c2, v2, m2, "VIEW 2 (sideview)")
+        im1 = self._annotate(
+            batch.view1, c1, v1, m1, "VIEW 1 (agentview)",
+            tgt_pts=self.target_pts_v1, bbox_norm=self.bbox_v1, bbox_label=self.bbox_label,
+        )
+        im2 = self._annotate(
+            batch.view2, c2, v2, m2, "VIEW 2 (sideview)",
+            tgt_pts=self.target_pts_v2, bbox_norm=self.bbox_v2, epi_seg=self.epipolar_line_v2,
+        )
         sep = np.full((self.size, self.sep_w, 3), 235, dtype=np.uint8)
         canvas = np.full((self.out_h, self.out_w, 3), 24, dtype=np.uint8)
         canvas[self.header_h:, :] = np.concatenate([im1, sep, im2], axis=1)
@@ -208,6 +309,7 @@ def run_true_cua_episode(
             max_vlm_turns=max_turns,
             tau_epi=0.22,
             hover_meters=0.11,
+            pinch_pad_depth_m=0.012,
             unocclude_yaw_deg=35.0,
             draw_coord_grid=False,
             early_stop_on_success=True,
@@ -217,7 +319,7 @@ def run_true_cua_episode(
                 max_step_trans=0.025,
                 max_step_rot=np.deg2rad(12.0),
                 pixel_tol=3.0,
-                max_servo_steps=45,
+                max_servo_steps=60,
                 reprobe_residual_thresh=0.45,
                 reprobe_streak_thresh=2,
                 max_reprobes_per_cmd=2,
@@ -256,33 +358,58 @@ def run_true_cua_episode(
                 p1 = (int(seg[1][0]) + v2_x0, int(seg[1][1]))
                 cv2.line(out, p0, p1, (30, 255, 80), 2, cv2.LINE_AA)
             if "center_v1_norm1000" in g_info and "center_v2_norm1000" in g_info:
-                cv2.circle(out, _pt_px(g_info["center_v1_norm1000"], 0), 5, (255, 165, 30), -1, cv2.LINE_AA)
-                cv2.circle(out, _pt_px(g_info["center_v2_norm1000"], v2_x0), 5, (255, 165, 30), -1, cv2.LINE_AA)
-            if "pt1_v1_norm1000" in g_info and "pt2_v1_norm1000" in g_info:
+                cv2.circle(out, _pt_px(g_info["center_v1_norm1000"], 0), 4, (255, 165, 30), -1, cv2.LINE_AA)
+                cv2.circle(out, _pt_px(g_info["center_v2_norm1000"], v2_x0), 4, (255, 165, 30), -1, cv2.LINE_AA)
+            # Draw exact red target L*--R* alignment skeleton in BOTH views!
+            if "target_lr_v1_norm1000" in g_info and "target_lr_v2_norm1000" in g_info:
+                for pts_norm, x_off in ((g_info["target_lr_v1_norm1000"], 0), (g_info["target_lr_v2_norm1000"], v2_x0)):
+                    pL, pR = _pt_px(pts_norm[0], x_off), _pt_px(pts_norm[1], x_off)
+                    cv2.line(out, pL, pR, (255, 65, 65), 2, cv2.LINE_AA)
+                    for pt_c, lbl in ((pL, "L*"), (pR, "R*")):
+                        cv2.circle(out, pt_c, 7, (0, 0, 0), 2, cv2.LINE_AA)
+                        cv2.circle(out, pt_c, 6, (255, 60, 60), 2, cv2.LINE_AA)
+                        cv2.putText(out, lbl, (pt_c[0] + 7, pt_c[1] + 10), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (255, 95, 95), 1, cv2.LINE_AA)
+            elif "pt1_v1_norm1000" in g_info and "pt2_v1_norm1000" in g_info:
                 p1 = _pt_px(g_info["pt1_v1_norm1000"], 0)
                 p2 = _pt_px(g_info["pt2_v1_norm1000"], 0)
-                cv2.line(out, p1, p2, (255, 60, 200), 2, cv2.LINE_AA)
-                cv2.circle(out, p1, 5, (255, 60, 200), -1, cv2.LINE_AA)
-                cv2.circle(out, p2, 5, (255, 60, 200), -1, cv2.LINE_AA)
-            if "pinch_center_v2_norm1000" in g_info:
-                cv2.circle(out, _pt_px(g_info["pinch_center_v2_norm1000"], v2_x0), 6, (255, 60, 200), 2, cv2.LINE_AA)
+                cv2.line(out, p1, p2, (255, 65, 65), 2, cv2.LINE_AA)
+                cv2.circle(out, p1, 6, (255, 60, 60), 2, cv2.LINE_AA)
+                cv2.circle(out, p2, 6, (255, 60, 60), 2, cv2.LINE_AA)
             return out
 
+        turn_counter = [0]
+
+        def _on_servo_target(phase: str, target_px: Optional[np.ndarray], g_info: Optional[dict]) -> None:
+            if rec is not None:
+                lbl = f"T{turn_counter[0] + 1}: {phase}"
+                if isinstance(g_info, dict) and g_info.get("query"):
+                    lbl += f" | '{str(g_info['query'])[:26]}'"
+                rec.set_target(lbl, target_px, g_info)
+                # Hold 10 frames (~0.6s) so viewer clearly sees grounded cyan bbox + red L*--R* target before arm moves!
+                rec.add_frame(adapter.read_cameras(), tracker=tracker, repeat=(10 if target_px is not None else 4))
+
         def _on_turn(trace: TurnTrace, prompt_img: np.ndarray) -> None:
+            turn_counter[0] = trace.turn
             Image.fromarray(prompt_img).save(ep_dir / f"turn_{trace.turn:02d}_obs.png")
             if isinstance(trace.grounding_info, dict) and "bbox_v1" in trace.grounding_info:
                 g_img = _render_grounding_overlay(prompt_img, trace.grounding_info, render_size)
                 Image.fromarray(g_img).save(ep_dir / f"turn_{trace.turn:02d}_grounded.png")
             if rec is not None:
                 rec.phase = f"T{trace.turn}: {trace.action.upper()} | {trace.outcome_message[:48]}"
-                rec.add_frame(adapter.read_cameras(), tracker=tracker, repeat=10)
+                rec.add_frame(adapter.read_cameras(), tracker=tracker, repeat=12)
+                rec.set_target(rec.phase, None, None)
             print(
                 f"  [Turn {trace.turn:02d}] action={trace.action} cmd={json.dumps(trace.command, ensure_ascii=False)} "
                 f"-> {trace.outcome_message} | ok={trace.is_success_after} ({trace.vlm_time_s:.1f}s)",
                 flush=True,
             )
 
-        log = agent.run_episode(adapter, task.language, on_turn_callback=_on_turn)
+        log = agent.run_episode(
+            adapter,
+            task.language,
+            on_turn_callback=_on_turn,
+            on_servo_target_callback=_on_servo_target,
+        )
         success = bool(adapter.is_success())
         if rec is not None:
             rec.phase = f"FINAL: {'SUCCESS' if success else 'FAIL'} ({log.turns} turns)"

@@ -40,6 +40,7 @@ class WiggleToClickConfig:
     max_vlm_turns: int = 12
     tau_epi: float = 0.28                  # zero-calib SVD epipolar hallucination threshold
     hover_meters: float = 0.08             # camera-agnostic vertical pre-grasp offset via J[:, 2]
+    pinch_pad_depth_m: float = 0.012       # generic finger-pad center-to-tip depth offset on grounded pinch
     unocclude_yaw_deg: float = 35.0        # wrist separation angle during hand_keypoints self-discovery
     enable_epipolar_check: bool = True
     enable_self_discovery: bool = True
@@ -120,6 +121,41 @@ class WiggleToClickAgent:
         self.J: Optional[np.ndarray] = None
         self.state: Optional[TrackingState] = None
         self._gripper_cmd_state: str = "open"
+        self._was_holding: bool = False
+        self._target_cb: Optional[Callable[[str, Optional[np.ndarray], Optional[dict]], None]] = None
+
+    def _emit_target(
+        self,
+        phase: str,
+        target_px: Optional[np.ndarray],
+        grounding_info: Optional[dict] = None,
+    ) -> None:
+        if self._target_cb is not None:
+            self._target_cb(phase, None if target_px is None else target_px.copy(), grounding_info)
+
+    def _is_holding_object(self, env) -> bool:
+        """Pure proprioceptive check: gripper commanded closed AND finger encoder gap >= 3.5 mm."""
+        if self._gripper_cmd_state != "close":
+            return False
+        target_adapter = getattr(env, "adapter", env)
+        w_m = target_adapter.gripper_opening_m() if hasattr(target_adapter, "gripper_opening_m") else None
+        if w_m is None:
+            return True
+        return float(w_m) >= 0.0035
+
+    def _safe_hover_z(self, env, J_tcp: np.ndarray, u_target_raw: np.ndarray, z_off_m: float) -> float:
+        """Compute safe vertical clearance above target purely from probed J_tcp (zero calibration!).
+
+        When carrying a grasped object, preserves current lifted elevation (up to 18 cm above target)
+        and adds extra vertical clearance so hanging objects clear container walls cleanly.
+        """
+        base_hover = max(self.config.hover_meters, z_off_m + 0.05)
+        if not self._is_holding_object(env):
+            return base_hover
+        assert self.state is not None
+        d_curr = np.linalg.lstsq(J_tcp, self.state.tcp_pixels() - u_target_raw, rcond=None)[0]
+        dz_curr_above = float(np.clip(d_curr[2], 0.0, 0.18))
+        return float(min(0.18, max(base_hover + 0.06, dz_curr_above)))
 
     def _gripper_status_str(self, env) -> str:
         """Proprioceptive gripper status string shown to the CUA Planner every turn."""
@@ -201,6 +237,7 @@ class WiggleToClickAgent:
 
         if cmd.action == "gripper":
             assert cmd.gripper_state is not None
+            self._emit_target(f"GRIPPER {cmd.gripper_state.upper()}", None, None)
             self._gripper_cmd_state = cmd.gripper_state
             fb = env.set_gripper(cmd.gripper_state)
             self.state = self.tracker.update(env.read_cameras())
@@ -305,15 +342,19 @@ class WiggleToClickAgent:
 
             total_steps = 0
             total_reprobes = 0
-            if cmd.approach == "top" and self.config.hover_meters > 0.0 and z_off_m < self.config.hover_meters:
-                hover_z = max(self.config.hover_meters, z_off_m + 0.05)
-                u_hover = u_target_raw + hover_z * J_tcp[:, 2]
-                self.J, self.state, hover_out = self.servo.servo_to_target(
-                    env, self.tracker, self.J, u_hover, tcp_only=True
-                )
-                total_steps += hover_out.steps_taken
-                total_reprobes += hover_out.reprobe_count
+            is_cur_tgt = (cmd.target or "").strip().lower() in ("current", "current_tcp", "here", "self")
+            if cmd.approach == "top" and self.config.hover_meters > 0.0 and not is_cur_tgt:
+                hover_z = self._safe_hover_z(env, J_tcp, u_target_raw, z_off_m)
+                if z_off_m < hover_z - 0.02:
+                    u_hover = u_target_raw + hover_z * J_tcp[:, 2]
+                    self._emit_target("CLICK HOVER ALIGN", u_hover, cmd.grounding_info)
+                    self.J, self.state, hover_out = self.servo.servo_to_target(
+                        env, self.tracker, self.J, u_hover, tcp_only=True
+                    )
+                    total_steps += hover_out.steps_taken
+                    total_reprobes += hover_out.reprobe_count
 
+            self._emit_target("CLICK MOVE ALIGN", u_target_tcp, cmd.grounding_info)
             self.J, self.state, outcome = self.servo.servo_to_target(
                 env, self.tracker, self.J, u_target_tcp, tcp_only=True
             )
@@ -327,6 +368,7 @@ class WiggleToClickAgent:
         if cmd.action == "pinch":
             grounded_note = ""
             epi_res_val = 0.0
+            pad_depth_m = 0.0
             if cmd.target is not None:
                 if not hasattr(self.vlm, "ground_target_dual_view") or not hasattr(self.vlm, "ground_pinch_contacts_closeup"):
                     raise ValueError("VLM backend does not implement dual-view & close-up pinch grounding.")
@@ -346,15 +388,8 @@ class WiggleToClickAgent:
                 bw_px = max((g["bbox_v1"][2] - g["bbox_v1"][0]) * (batch.shape1[1] - 1) / 1000.0, 10.0)
                 bh_px = max((g["bbox_v1"][3] - g["bbox_v1"][1]) * (batch.shape1[0] - 1) / 1000.0, 10.0)
                 px_per_m = 0.5 * (float(np.linalg.norm(J_tcp[0:2, 0])) + float(np.linalg.norm(J_tcp[0:2, 1])))
+                obj_min_m = min(bw_px, bh_px) / max(px_per_m, 1.0)
                 max_shift_m = float(np.clip(0.65 * max(bw_px, bh_px) / max(px_per_m, 1.0), 0.02, 0.12))
-
-                dxy_shift = np.linalg.solve(J_tcp[0:2, 0:2], g_center_v1 - c1_src)
-                shift_norm = float(np.linalg.norm(dxy_shift))
-                if shift_norm > max_shift_m:
-                    dxy_shift = dxy_shift * (max_shift_m / shift_norm)
-                    g_center_v1 = c1_src + J_tcp[0:2, 0:2] @ dxy_shift
-                g_center_v2 = c2_src + J_tcp[2:4, 0:2] @ dxy_shift
-                u_grasp_c4 = np.concatenate([g_center_v1, g_center_v2])
 
                 v_pinch_v1 = p2_v1 - p1_v1
                 if float(np.linalg.norm(v_pinch_v1)) < 3.0:
@@ -362,6 +397,28 @@ class WiggleToClickAgent:
                 dxy_unit = np.linalg.solve(J_tcp[0:2, 0:2], v_pinch_v1)
                 dxy_unit = dxy_unit / (float(np.linalg.norm(dxy_unit)) + 1e-9)
 
+                dxy_shift = np.linalg.solve(J_tcp[0:2, 0:2], g_center_v1 - c1_src)
+                shift_norm = float(np.linalg.norm(dxy_shift))
+                # Pure-physics consistency guard: if the VLM itself chose "rim_wall" yet placed the midpoint
+                # near the hollow center (<2.5cm shift), slide onto the cleaner outer edge along dxy_unit!
+                if p_info.get("grasp_type") == "rim_wall" and shift_norm < 0.025:
+                    rim_r = float(np.clip(0.42 * obj_min_m, 0.040, 0.056))
+                    h1, w1 = batch.shape1
+                    cand_pos = c1_src + rim_r * (J_tcp[0:2, 0:2] @ dxy_unit)
+                    cand_neg = c1_src - rim_r * (J_tcp[0:2, 0:2] @ dxy_unit)
+                    m_pos = min(cand_pos[0], w1 - cand_pos[0], cand_pos[1], h1 - cand_pos[1])
+                    m_neg = min(cand_neg[0], w1 - cand_neg[0], cand_neg[1], h1 - cand_neg[1])
+                    rim_sign = 1.0 if m_pos >= m_neg else -1.0
+                    dxy_shift = rim_sign * rim_r * dxy_unit
+                    g_center_v1 = c1_src + J_tcp[0:2, 0:2] @ dxy_shift
+                    shift_norm = float(np.linalg.norm(dxy_shift))
+                elif shift_norm > max_shift_m:
+                    dxy_shift = dxy_shift * (max_shift_m / shift_norm)
+                    g_center_v1 = c1_src + J_tcp[0:2, 0:2] @ dxy_shift
+                g_center_v2 = c2_src + J_tcp[2:4, 0:2] @ dxy_shift
+                u_grasp_c4 = np.concatenate([g_center_v1, g_center_v2])
+
+                pad_depth_m = self.config.pinch_pad_depth_m
                 if self.state.pixels.shape[0] == 8:
                     span_4 = J_tcp @ np.array([dxy_unit[0] * L_f, dxy_unit[1] * L_f, 0.0], dtype=np.float64)
                     u_target_full_raw = np.concatenate([
@@ -370,14 +427,6 @@ class WiggleToClickAgent:
                         u_grasp_c4[2:4] - span_4[2:4],
                         u_grasp_c4[2:4] + span_4[2:4],
                     ])
-                    cmd.pinch_view1 = [
-                        [round(float(v), 1) for v in pixels_to_norm1000(u_target_full_raw[0:2], batch.shape1)],
-                        [round(float(v), 1) for v in pixels_to_norm1000(u_target_full_raw[2:4], batch.shape1)],
-                    ]
-                    cmd.pinch_view2 = [
-                        [round(float(v), 1) for v in pixels_to_norm1000(u_target_full_raw[4:6], batch.shape2)],
-                        [round(float(v), 1) for v in pixels_to_norm1000(u_target_full_raw[6:8], batch.shape2)],
-                    ]
                 else:
                     u_target_full_raw = u_grasp_c4.copy()
 
@@ -450,21 +499,44 @@ class WiggleToClickAgent:
                 else:
                     u_target_full_raw = np.concatenate([*pts1, *pts2])
 
-            u_target_full = u_target_full_raw + z_off_m * self.J[:, 2]
+            u_target_full = u_target_full_raw + (z_off_m - pad_depth_m) * self.J[:, 2]
             u_target_full = resolve_pinch_symmetry(self.state.pixels, u_target_full)
+            if self.state.pixels.shape[0] == 8 and cmd.target is not None:
+                cmd.pinch_view1 = [
+                    [round(float(v), 1) for v in pixels_to_norm1000(u_target_full[0:2], batch.shape1)],
+                    [round(float(v), 1) for v in pixels_to_norm1000(u_target_full[2:4], batch.shape1)],
+                ]
+                cmd.pinch_view2 = [
+                    [round(float(v), 1) for v in pixels_to_norm1000(u_target_full[4:6], batch.shape2)],
+                    [round(float(v), 1) for v in pixels_to_norm1000(u_target_full[6:8], batch.shape2)],
+                ]
+                if isinstance(cmd.grounding_info, dict):
+                    cmd.grounding_info["target_lr_v1_norm1000"] = cmd.pinch_view1
+                    cmd.grounding_info["target_lr_v2_norm1000"] = cmd.pinch_view2
 
             total_steps = 0
             total_reprobes = 0
-            if cmd.approach == "top" and self.config.hover_meters > 0.0 and z_off_m < self.config.hover_meters:
-                hover_z = max(self.config.hover_meters, z_off_m + 0.05)
-                u_hover = resolve_pinch_symmetry(self.state.pixels, u_target_full_raw + hover_z * self.J[:, 2])
-                self.J, self.state, hover_out = self.servo.servo_to_target(
-                    env, self.tracker, self.J, u_hover, tcp_only=(self.state.pixels.shape[0] == 4)
-                )
-                total_steps += hover_out.steps_taken
-                total_reprobes += hover_out.reprobe_count
-                u_target_full = resolve_pinch_symmetry(self.state.pixels, u_target_full)
+            u_tgt_tcp_raw = (
+                np.concatenate([
+                    0.5 * (u_target_full_raw[0:2] + u_target_full_raw[2:4]),
+                    0.5 * (u_target_full_raw[4:6] + u_target_full_raw[6:8]),
+                ])
+                if u_target_full_raw.shape[0] == 8
+                else u_target_full_raw[0:4]
+            )
+            if cmd.approach == "top" and self.config.hover_meters > 0.0:
+                hover_z = self._safe_hover_z(env, J_tcp, u_tgt_tcp_raw, z_off_m)
+                if z_off_m < hover_z - 0.02:
+                    u_hover = resolve_pinch_symmetry(self.state.pixels, u_target_full_raw + hover_z * self.J[:, 2])
+                    self._emit_target("PINCH HOVER ALIGN", u_hover, cmd.grounding_info)
+                    self.J, self.state, hover_out = self.servo.servo_to_target(
+                        env, self.tracker, self.J, u_hover, tcp_only=(self.state.pixels.shape[0] == 4)
+                    )
+                    total_steps += hover_out.steps_taken
+                    total_reprobes += hover_out.reprobe_count
+                    u_target_full = resolve_pinch_symmetry(self.state.pixels, u_target_full)
 
+            self._emit_target("PINCH DESCEND ALIGN", u_target_full, cmd.grounding_info)
             self.J, self.state, final_out = self.servo.servo_to_target(
                 env, self.tracker, self.J, u_target_full, tcp_only=(self.state.pixels.shape[0] == 4)
             )
@@ -551,9 +623,11 @@ class WiggleToClickAgent:
 
             u_start = u_start_raw + z_off_m * J_tcp[:, 2]
             u_end = u_end_raw + z_off_m * J_tcp[:, 2]
+            self._emit_target("DRAG START ALIGN", u_start, cmd.grounding_info)
             self.J, self.state, out1 = self.servo.servo_to_target(
                 env, self.tracker, self.J, u_start, tcp_only=True
             )
+            self._emit_target("DRAG SWEEP ALIGN", u_end, cmd.grounding_info)
             self.J, self.state, out2 = self.servo.servo_to_target(
                 env, self.tracker, self.J, u_end, tcp_only=True
             )
@@ -573,9 +647,12 @@ class WiggleToClickAgent:
         instruction: str,
         init_kpts: Optional[tuple[np.ndarray, np.ndarray]] = None,
         on_turn_callback: Optional[Callable[[TurnTrace, np.ndarray], None]] = None,
+        on_servo_target_callback: Optional[Callable[[str, Optional[np.ndarray], Optional[dict]], None]] = None,
     ) -> EpisodeLog:
         """Execute a complete multi-turn task episode from raw uncalibrated cameras."""
         log = EpisodeLog(instruction=instruction)
+        self._was_holding = False
+        self._target_cb = on_servo_target_callback
         J0, _ = self.initialize(env, init_kpts=init_kpts)
         log.initial_jacobian = J0.copy()
 
@@ -597,6 +674,13 @@ class WiggleToClickAgent:
             assert self.state is not None
             self.state = self.tracker.update(batch)
             cursor_before = _cursor_norm(batch, self.state)
+            cur_holding = self._is_holding_object(env)
+            if self._was_holding and not cur_holding and self._gripper_cmd_state == "close":
+                log.history.append(
+                    "PROPRIOCEPTIVE ALERT: Finger gap dropped to empty — the held object SLIPPED OUT during movement! "
+                    "You are NO LONGER holding it. Open the gripper and re-grasp the target object."
+                )
+            self._was_holding = cur_holding
             grip_status = self._gripper_status_str(env)
             prompt_img = render_cursor_overlay(
                 batch,
@@ -685,6 +769,22 @@ class WiggleToClickAgent:
                 )
                 epipolar_line_v2, last_click_v1 = None, None
 
+            if (
+                not np.isfinite(outcome.final_pixel_error)
+                and self.config.mode == "hand_keypoints"
+                and self.config.enable_self_discovery
+                and not self._is_holding_object(env)
+            ):
+                # Tracker lost both fingertips under occlusion -> lift slightly and re-discover cleanly!
+                try:
+                    lift_d = np.zeros(self.config.dof, dtype=np.float64)
+                    lift_d[2] = 0.06
+                    env.move_delta(lift_d)
+                    self.initialize(env)
+                    outcome.message += " [Tracker lost visibility -> auto re-anchored hand keypoints!]"
+                except Exception:
+                    pass
+
             log.outcomes.append(outcome)
             log.total_servo_steps += outcome.steps_taken
             log.total_reprobes += outcome.reprobe_count
@@ -694,6 +794,7 @@ class WiggleToClickAgent:
             batch_after = env.read_cameras()
             cursor_after = _cursor_norm(batch_after, self.state)
             is_ok = bool(env.is_success()) if hasattr(env, "is_success") else False
+            self._was_holding = self._is_holding_object(env)
 
             cmd_dict = {
                 k: v
