@@ -61,6 +61,8 @@ class TurnTrace:
     thought: str = ""
     action: str = ""
     command: dict = field(default_factory=dict)
+    grounding_info: Optional[dict] = None
+    gripper_status_before: str = ""
     cursor_before_norm1000: dict = field(default_factory=dict)
     cursor_after_norm1000: dict = field(default_factory=dict)
     outcome_message: str = ""
@@ -117,6 +119,23 @@ class WiggleToClickAgent:
         )
         self.J: Optional[np.ndarray] = None
         self.state: Optional[TrackingState] = None
+        self._gripper_cmd_state: str = "open"
+
+    def _gripper_status_str(self, env) -> str:
+        """Proprioceptive gripper status string shown to the CUA Planner every turn."""
+        target_adapter = getattr(env, "adapter", env)
+        w_m = target_adapter.gripper_opening_m() if hasattr(target_adapter, "gripper_opening_m") else None
+        if w_m is None:
+            return self._gripper_cmd_state.upper()
+        gap_cm = float(w_m) * 100.0
+        if self._gripper_cmd_state == "open":
+            return f"OPEN (finger gap = {gap_cm:.2f} cm)"
+        if gap_cm < 0.35:
+            return (
+                f"CLOSED — EMPTY (finger gap = {gap_cm:.2f} cm; nothing is held! "
+                "Call gripper 'open' first before trying to grasp)"
+            )
+        return f"CLOSED — HOLDING OBJECT (finger gap = {gap_cm:.2f} cm)"
 
     def initialize(
         self,
@@ -124,6 +143,7 @@ class WiggleToClickAgent:
         init_kpts: Optional[tuple[np.ndarray, np.ndarray]] = None,
     ) -> tuple[np.ndarray, TrackingState]:
         """Step 1: Self-Discover gripper/tool tips (0.2s) + Active Micro-Probe initial Jacobian (0.4s)."""
+        self._gripper_cmd_state = "open"
         fg_masks = None
         if init_kpts is not None:
             kpts1, kpts2 = init_kpts
@@ -176,21 +196,22 @@ class WiggleToClickAgent:
         cmd: GUICommand,
         batch: CameraBatch,
     ) -> tuple[ServoOutcome, Optional[tuple[tuple[int, int], tuple[int, int]]], Optional[np.ndarray]]:
-        """Execute a single 2D GUICommand with SVD epipolar verification and Broyden servoing."""
+        """Execute a single 2D GUICommand with optional clean bbox_2d grounding, SVD epipolar check, and servoing."""
         assert self.J is not None and self.state is not None
 
         if cmd.action == "gripper":
             assert cmd.gripper_state is not None
+            self._gripper_cmd_state = cmd.gripper_state
             fb = env.set_gripper(cmd.gripper_state)
             self.state = self.tracker.update(env.read_cameras())
             gap_str = ""
             if fb.gripper_width_m is not None:
                 gap_cm = fb.gripper_width_m * 100.0
                 if cmd.gripper_state == "close":
-                    if gap_cm < 0.6:
+                    if gap_cm < 0.35:
                         gap_str = (
                             f" (finger gap = {gap_cm:.2f} cm -> EMPTY GRASP: fingers closed on air; "
-                            "nothing is held! Open gripper and re-align directly onto the object at z_offset_cm=0)"
+                            "nothing is held! Open gripper first and retry pinch at z_offset_cm=-2)"
                         )
                     else:
                         gap_str = f" (finger gap = {gap_cm:.2f} cm -> OBJECT GRASPED!)"
@@ -209,21 +230,58 @@ class WiggleToClickAgent:
                 None,
             )
 
-        z_off_m = float(np.clip(cmd.z_offset_cm, -10.0, 25.0)) / 100.0
+        z_off_m = float(np.clip(cmd.z_offset_cm, -12.0, 25.0)) / 100.0
+        J_tcp = extract_tcp_jacobian_4x3(self.J)
+
+        def _json_safe_ground(g: dict) -> dict:
+            return {
+                k: v for k, v in g.items()
+                if not isinstance(v, np.ndarray)
+            }
 
         if cmd.action == "click":
-            assert cmd.view1 is not None and cmd.view2 is not None
-            u1 = norm1000_to_pixels(cmd.view1, batch.shape1)
-            u2 = norm1000_to_pixels(cmd.view2, batch.shape2)
-            u_target_raw = np.concatenate([u1, u2])
+            grounded_note = ""
+            skip_epi = False
+            epi_res_val = 0.0
+            if cmd.target is not None:
+                tgt_l = cmd.target.strip().lower()
+                if tgt_l in ("current", "current_tcp", "here", "self"):
+                    u_target_raw = self.state.tcp_pixels().copy()
+                    cmd.view1 = [round(float(v), 1) for v in pixels_to_norm1000(u_target_raw[0:2], batch.shape1)]
+                    cmd.view2 = [round(float(v), 1) for v in pixels_to_norm1000(u_target_raw[2:4], batch.shape2)]
+                    cmd.grounding_info = {"mode": "current_tcp", "query": cmd.target}
+                    skip_epi = True
+                else:
+                    if not hasattr(self.vlm, "ground_target_dual_view"):
+                        raise ValueError("VLM backend does not implement ground_target_dual_view for semantic target.")
+                    g = self.vlm.ground_target_dual_view(
+                        cmd.target, batch, self.state, self.J, tau_epi=self.config.tau_epi
+                    )
+                    u1, u2 = g["center_v1_px"], g["center_v2_px"]
+                    u_target_raw = np.concatenate([u1, u2])
+                    cmd.view1 = g["center_v1_norm1000"]
+                    cmd.view2 = g["center_v2_norm1000"]
+                    cmd.grounding_info = {"mode": "dual_view_bbox", **_json_safe_ground(g)}
+                    epi_res_val = float(g["epipolar_residual"])
+                    skip_epi = True  # Grounder already verified & disambiguated via SVD epipolar line
+                    grounded_note = (
+                        f" [grounded '{cmd.target}' -> v1={cmd.view1}, v2={cmd.view2}, "
+                        f"epi={epi_res_val:.2f}{', epipolar-disambiguated' if g['epipolar_disambiguated'] else ''}]"
+                    )
+            else:
+                assert cmd.view1 is not None and cmd.view2 is not None
+                u1 = norm1000_to_pixels(cmd.view1, batch.shape1)
+                u2 = norm1000_to_pixels(cmd.view2, batch.shape2)
+                u_target_raw = np.concatenate([u1, u2])
 
-            if self.config.enable_epipolar_check:
+            if self.config.enable_epipolar_check and not skip_epi:
                 epi = epipolar_consistency_check(
                     self.J, u_target_raw - self.state.tcp_pixels(), tau_epi=self.config.tau_epi
                 )
+                epi_res_val = float(epi.residual)
                 if not epi.is_consistent:
                     line_v2 = compute_epipolar_line_view2(
-                        self.state.tcp_pixels(), u1, epi.null_vector, batch.shape2
+                        self.state.tcp_pixels(), u_target_raw[0:2], epi.null_vector, batch.shape2
                     )
                     return (
                         ServoOutcome(
@@ -240,16 +298,16 @@ class WiggleToClickAgent:
                             ),
                         ),
                         line_v2,
-                        u1,
+                        u_target_raw[0:2],
                     )
 
-            J_tcp = extract_tcp_jacobian_4x3(self.J)
             u_target_tcp = u_target_raw + z_off_m * J_tcp[:, 2]
 
             total_steps = 0
             total_reprobes = 0
             if cmd.approach == "top" and self.config.hover_meters > 0.0 and z_off_m < self.config.hover_meters:
-                u_hover = compute_hover_target(u_target_tcp, J_tcp, hover_meters=self.config.hover_meters)
+                hover_z = max(self.config.hover_meters, z_off_m + 0.05)
+                u_hover = u_target_raw + hover_z * J_tcp[:, 2]
                 self.J, self.state, hover_out = self.servo.servo_to_target(
                     env, self.tracker, self.J, u_hover, tcp_only=True
                 )
@@ -261,78 +319,150 @@ class WiggleToClickAgent:
             )
             outcome.steps_taken += total_steps
             outcome.reprobe_count += total_reprobes
+            outcome.epipolar_residual = epi_res_val
+            if grounded_note:
+                outcome.message = outcome.message + grounded_note
             return outcome, None, None
 
         if cmd.action == "pinch":
-            assert cmd.pinch_view1 is not None and cmd.pinch_view2 is not None
-            pts1 = [norm1000_to_pixels(pt, batch.shape1) for pt in cmd.pinch_view1]
-            pts2 = [norm1000_to_pixels(pt, batch.shape2) for pt in cmd.pinch_view2]
-            u_target_tcp_raw = np.concatenate([
-                0.5 * (pts1[0] + pts1[1]),
-                0.5 * (pts2[0] + pts2[1]),
-            ])
-
-            # Check epipolar consistency of pinch center BEFORE moving
-            if self.config.enable_epipolar_check:
-                epi = epipolar_consistency_check(
-                    self.J, u_target_tcp_raw - self.state.tcp_pixels(), tau_epi=self.config.tau_epi
+            grounded_note = ""
+            epi_res_val = 0.0
+            if cmd.target is not None:
+                if not hasattr(self.vlm, "ground_target_dual_view") or not hasattr(self.vlm, "ground_pinch_contacts_closeup"):
+                    raise ValueError("VLM backend does not implement dual-view & close-up pinch grounding.")
+                g = self.vlm.ground_target_dual_view(
+                    cmd.target, batch, self.state, self.J, tau_epi=self.config.tau_epi
                 )
-                if not epi.is_consistent:
-                    line_v2 = compute_epipolar_line_view2(
-                        self.state.tcp_pixels(), u_target_tcp_raw[0:2], epi.null_vector, batch.shape2
-                    )
-                    return (
-                        ServoOutcome(
-                            converged=False,
-                            contact_triggered=False,
-                            steps_taken=0,
-                            final_pixel_error=float(np.linalg.norm(u_target_tcp_raw - self.state.tcp_pixels())),
-                            reprobe_count=0,
-                            epipolar_rejected=True,
-                            epipolar_residual=epi.residual,
-                            message=(
-                                f"Epipolar check rejected cross-view pinch (residual={epi.residual:.2f} > "
-                                f"{self.config.tau_epi:.2f}). Re-click View 2 along the red epipolar line."
-                            ),
-                        ),
-                        line_v2,
-                        u_target_tcp_raw[0:2],
-                    )
+                p_info = self.vlm.ground_pinch_contacts_closeup(
+                    cmd.target, g["bbox_v1"], batch, self.state, self.J
+                )
+                epi_res_val = float(g["epipolar_residual"])
+                c1_src, c2_src = g["center_v1_px"], g["center_v2_px"]
+                p1_v1, p2_v1 = p_info["pt1_v1_px"], p_info["pt2_v1_px"]
+                g_center_v1 = 0.5 * (p1_v1 + p2_v1)
 
-            # Enforce physical rigid finger span if the VLM clicked a span incompatible with the open jaw width
-            if self.state.pixels.shape[0] == 8 and len(pts1) == 2 and len(pts2) == 2:
-                J_tcp = extract_tcp_jacobian_4x3(self.J)
+                # Pure zero-calibration differential geometry via probed J_tcp & L_f (zero object-name hacks!)
                 L_f, _ = estimate_hand_lever_arms(J_tcp, self.state)
-                d_px = np.concatenate([pts1[1] - pts1[0], pts2[1] - pts2[0]])
-                d_3d = np.linalg.lstsq(J_tcp, d_px, rcond=None)[0]
-                half_span_3d = 0.5 * float(np.linalg.norm(d_3d[:2]))
-                if half_span_3d > 1e-4 and (half_span_3d < 0.65 * L_f or half_span_3d > 1.45 * L_f):
-                    dxy_unit = d_3d[:2] / (float(np.linalg.norm(d_3d[:2])) + 1e-9)
-                    span_4 = J_tcp @ np.array([dxy_unit[0] * L_f, dxy_unit[1] * L_f, 0.0], dtype=np.float64)
-                    u_target_full = np.concatenate([
-                        u_target_tcp_raw[0:2] - span_4[0:2],
-                        u_target_tcp_raw[0:2] + span_4[0:2],
-                        u_target_tcp_raw[2:4] - span_4[2:4],
-                        u_target_tcp_raw[2:4] + span_4[2:4],
-                    ])
-                else:
-                    u_target_full = np.concatenate([*pts1, *pts2])
-            else:
-                u_target_full = np.concatenate([*pts1, *pts2])
+                bw_px = max((g["bbox_v1"][2] - g["bbox_v1"][0]) * (batch.shape1[1] - 1) / 1000.0, 10.0)
+                bh_px = max((g["bbox_v1"][3] - g["bbox_v1"][1]) * (batch.shape1[0] - 1) / 1000.0, 10.0)
+                px_per_m = 0.5 * (float(np.linalg.norm(J_tcp[0:2, 0])) + float(np.linalg.norm(J_tcp[0:2, 1])))
+                max_shift_m = float(np.clip(0.65 * max(bw_px, bh_px) / max(px_per_m, 1.0), 0.02, 0.12))
 
-            u_target_full = u_target_full + z_off_m * self.J[:, 2]
+                dxy_shift = np.linalg.solve(J_tcp[0:2, 0:2], g_center_v1 - c1_src)
+                shift_norm = float(np.linalg.norm(dxy_shift))
+                if shift_norm > max_shift_m:
+                    dxy_shift = dxy_shift * (max_shift_m / shift_norm)
+                    g_center_v1 = c1_src + J_tcp[0:2, 0:2] @ dxy_shift
+                g_center_v2 = c2_src + J_tcp[2:4, 0:2] @ dxy_shift
+                u_grasp_c4 = np.concatenate([g_center_v1, g_center_v2])
+
+                v_pinch_v1 = p2_v1 - p1_v1
+                if float(np.linalg.norm(v_pinch_v1)) < 3.0:
+                    v_pinch_v1 = np.array([20.0, 0.0], dtype=np.float64)
+                dxy_unit = np.linalg.solve(J_tcp[0:2, 0:2], v_pinch_v1)
+                dxy_unit = dxy_unit / (float(np.linalg.norm(dxy_unit)) + 1e-9)
+
+                if self.state.pixels.shape[0] == 8:
+                    span_4 = J_tcp @ np.array([dxy_unit[0] * L_f, dxy_unit[1] * L_f, 0.0], dtype=np.float64)
+                    u_target_full_raw = np.concatenate([
+                        u_grasp_c4[0:2] - span_4[0:2],
+                        u_grasp_c4[0:2] + span_4[0:2],
+                        u_grasp_c4[2:4] - span_4[2:4],
+                        u_grasp_c4[2:4] + span_4[2:4],
+                    ])
+                    cmd.pinch_view1 = [
+                        [round(float(v), 1) for v in pixels_to_norm1000(u_target_full_raw[0:2], batch.shape1)],
+                        [round(float(v), 1) for v in pixels_to_norm1000(u_target_full_raw[2:4], batch.shape1)],
+                    ]
+                    cmd.pinch_view2 = [
+                        [round(float(v), 1) for v in pixels_to_norm1000(u_target_full_raw[4:6], batch.shape2)],
+                        [round(float(v), 1) for v in pixels_to_norm1000(u_target_full_raw[6:8], batch.shape2)],
+                    ]
+                else:
+                    u_target_full_raw = u_grasp_c4.copy()
+
+                cmd.grounding_info = {
+                    "mode": "dual_view_bbox_plus_closeup_pinch",
+                    **_json_safe_ground(g),
+                    **_json_safe_ground(p_info),
+                    "pinch_center_v1_norm1000": [round(float(v), 1) for v in pixels_to_norm1000(g_center_v1, batch.shape1)],
+                    "pinch_center_v2_norm1000": [round(float(v), 1) for v in pixels_to_norm1000(g_center_v2, batch.shape2)],
+                    "pinch_shift_cm": round(float(np.linalg.norm(dxy_shift)) * 100.0, 2),
+                }
+                grounded_note = (
+                    f" [grounded '{cmd.target}' ({p_info['grasp_type']}, shift={np.linalg.norm(dxy_shift)*100:.1f}cm, "
+                    f"epi={epi_res_val:.2f}{', epipolar-disambiguated' if g['epipolar_disambiguated'] else ''})]"
+                )
+            else:
+                assert cmd.pinch_view1 is not None and cmd.pinch_view2 is not None
+                pts1 = [norm1000_to_pixels(pt, batch.shape1) for pt in cmd.pinch_view1]
+                pts2 = [norm1000_to_pixels(pt, batch.shape2) for pt in cmd.pinch_view2]
+                u_target_tcp_raw = np.concatenate([
+                    0.5 * (pts1[0] + pts1[1]),
+                    0.5 * (pts2[0] + pts2[1]),
+                ])
+
+                # Check epipolar consistency of pinch center BEFORE moving
+                if self.config.enable_epipolar_check:
+                    epi = epipolar_consistency_check(
+                        self.J, u_target_tcp_raw - self.state.tcp_pixels(), tau_epi=self.config.tau_epi
+                    )
+                    epi_res_val = float(epi.residual)
+                    if not epi.is_consistent:
+                        line_v2 = compute_epipolar_line_view2(
+                            self.state.tcp_pixels(), u_target_tcp_raw[0:2], epi.null_vector, batch.shape2
+                        )
+                        return (
+                            ServoOutcome(
+                                converged=False,
+                                contact_triggered=False,
+                                steps_taken=0,
+                                final_pixel_error=float(np.linalg.norm(u_target_tcp_raw - self.state.tcp_pixels())),
+                                reprobe_count=0,
+                                epipolar_rejected=True,
+                                epipolar_residual=epi.residual,
+                                message=(
+                                    f"Epipolar check rejected cross-view pinch (residual={epi.residual:.2f} > "
+                                    f"{self.config.tau_epi:.2f}). Re-click View 2 along the red epipolar line."
+                                ),
+                            ),
+                            line_v2,
+                            u_target_tcp_raw[0:2],
+                        )
+
+                # Enforce physical rigid finger span if explicit span is incompatible with open jaw width
+                if self.state.pixels.shape[0] == 8 and len(pts1) == 2 and len(pts2) == 2:
+                    L_f, _ = estimate_hand_lever_arms(J_tcp, self.state)
+                    d_px = np.concatenate([pts1[1] - pts1[0], pts2[1] - pts2[0]])
+                    d_3d = np.linalg.lstsq(J_tcp, d_px, rcond=None)[0]
+                    half_span_3d = 0.5 * float(np.linalg.norm(d_3d[:2]))
+                    if half_span_3d > 1e-4 and (half_span_3d < 0.65 * L_f or half_span_3d > 1.45 * L_f):
+                        dxy_unit = d_3d[:2] / (float(np.linalg.norm(d_3d[:2])) + 1e-9)
+                        span_4 = J_tcp @ np.array([dxy_unit[0] * L_f, dxy_unit[1] * L_f, 0.0], dtype=np.float64)
+                        u_target_full_raw = np.concatenate([
+                            u_target_tcp_raw[0:2] - span_4[0:2],
+                            u_target_tcp_raw[0:2] + span_4[0:2],
+                            u_target_tcp_raw[2:4] - span_4[2:4],
+                            u_target_tcp_raw[2:4] + span_4[2:4],
+                        ])
+                    else:
+                        u_target_full_raw = np.concatenate([*pts1, *pts2])
+                else:
+                    u_target_full_raw = np.concatenate([*pts1, *pts2])
+
+            u_target_full = u_target_full_raw + z_off_m * self.J[:, 2]
             u_target_full = resolve_pinch_symmetry(self.state.pixels, u_target_full)
 
             total_steps = 0
             total_reprobes = 0
             if cmd.approach == "top" and self.config.hover_meters > 0.0 and z_off_m < self.config.hover_meters:
-                u_hover = compute_hover_target(u_target_full, self.J, hover_meters=self.config.hover_meters)
+                hover_z = max(self.config.hover_meters, z_off_m + 0.05)
+                u_hover = resolve_pinch_symmetry(self.state.pixels, u_target_full_raw + hover_z * self.J[:, 2])
                 self.J, self.state, hover_out = self.servo.servo_to_target(
                     env, self.tracker, self.J, u_hover, tcp_only=(self.state.pixels.shape[0] == 4)
                 )
                 total_steps += hover_out.steps_taken
                 total_reprobes += hover_out.reprobe_count
-                # Re-resolve symmetry after hover alignment
                 u_target_full = resolve_pinch_symmetry(self.state.pixels, u_target_full)
 
             self.J, self.state, final_out = self.servo.servo_to_target(
@@ -340,22 +470,60 @@ class WiggleToClickAgent:
             )
             final_out.steps_taken += total_steps
             final_out.reprobe_count += total_reprobes
+            final_out.epipolar_residual = epi_res_val
+            if grounded_note:
+                final_out.message = final_out.message + grounded_note
             return final_out, None, None
 
         if cmd.action == "drag":
-            assert (
-                cmd.start_view1 is not None and cmd.start_view2 is not None
-                and cmd.end_view1 is not None and cmd.end_view2 is not None
-            )
-            s1 = norm1000_to_pixels(cmd.start_view1, batch.shape1)
-            s2 = norm1000_to_pixels(cmd.start_view2, batch.shape2)
-            e1 = norm1000_to_pixels(cmd.end_view1, batch.shape1)
-            e2 = norm1000_to_pixels(cmd.end_view2, batch.shape2)
-            u_start_raw = np.concatenate([s1, s2])
-            u_end_raw = np.concatenate([e1, e2])
+            g_drag: dict = {}
+            skip_epi_start = False
+            skip_epi_end = False
+            if cmd.start_target is not None:
+                if cmd.start_target.strip().lower() in ("current", "current_tcp", "here", "self"):
+                    u_start_raw = self.state.tcp_pixels().copy()
+                    s1, s2 = u_start_raw[0:2], u_start_raw[2:4]
+                    skip_epi_start = True
+                else:
+                    gs = self.vlm.ground_target_dual_view(
+                        cmd.start_target, batch, self.state, self.J, tau_epi=self.config.tau_epi
+                    )
+                    s1, s2 = gs["center_v1_px"], gs["center_v2_px"]
+                    u_start_raw = np.concatenate([s1, s2])
+                    cmd.start_view1, cmd.start_view2 = gs["center_v1_norm1000"], gs["center_v2_norm1000"]
+                    g_drag["start"] = _json_safe_ground(gs)
+                    skip_epi_start = True
+            else:
+                assert cmd.start_view1 is not None and cmd.start_view2 is not None
+                s1 = norm1000_to_pixels(cmd.start_view1, batch.shape1)
+                s2 = norm1000_to_pixels(cmd.start_view2, batch.shape2)
+                u_start_raw = np.concatenate([s1, s2])
+
+            if cmd.end_target is not None:
+                ge = self.vlm.ground_target_dual_view(
+                    cmd.end_target, batch, self.state, self.J, tau_epi=self.config.tau_epi
+                )
+                e1, e2 = ge["center_v1_px"], ge["center_v2_px"]
+                u_end_raw = np.concatenate([e1, e2])
+                cmd.end_view1, cmd.end_view2 = ge["center_v1_norm1000"], ge["center_v2_norm1000"]
+                g_drag["end"] = _json_safe_ground(ge)
+                skip_epi_end = True
+            else:
+                assert cmd.end_view1 is not None and cmd.end_view2 is not None
+                e1 = norm1000_to_pixels(cmd.end_view1, batch.shape1)
+                e2 = norm1000_to_pixels(cmd.end_view2, batch.shape2)
+                u_end_raw = np.concatenate([e1, e2])
+
+            if g_drag:
+                cmd.grounding_info = {"mode": "dual_view_drag", **g_drag}
 
             if self.config.enable_epipolar_check:
-                for label, u_pt, u1_pt in (("drag start", u_start_raw, s1), ("drag end", u_end_raw, e1)):
+                checks = []
+                if not skip_epi_start:
+                    checks.append(("drag start", u_start_raw, s1))
+                if not skip_epi_end:
+                    checks.append(("drag end", u_end_raw, e1))
+                for label, u_pt, u1_pt in checks:
                     epi = epipolar_consistency_check(
                         self.J, u_pt - self.state.tcp_pixels(), tau_epi=self.config.tau_epi
                     )
@@ -381,7 +549,6 @@ class WiggleToClickAgent:
                             u1_pt,
                         )
 
-            J_tcp = extract_tcp_jacobian_4x3(self.J)
             u_start = u_start_raw + z_off_m * J_tcp[:, 2]
             u_end = u_end_raw + z_off_m * J_tcp[:, 2]
             self.J, self.state, out1 = self.servo.servo_to_target(
@@ -430,6 +597,7 @@ class WiggleToClickAgent:
             assert self.state is not None
             self.state = self.tracker.update(batch)
             cursor_before = _cursor_norm(batch, self.state)
+            grip_status = self._gripper_status_str(env)
             prompt_img = render_cursor_overlay(
                 batch,
                 self.state,
@@ -440,7 +608,12 @@ class WiggleToClickAgent:
 
             try:
                 cmd = self.vlm.predict(
-                    prompt_img, instruction, log.history, batch=batch, state=self.state
+                    prompt_img,
+                    instruction,
+                    log.history,
+                    batch=batch,
+                    state=self.state,
+                    gripper_status=grip_status,
                 )
             except Exception as exc:
                 log.turns = turn + 1
@@ -452,6 +625,7 @@ class WiggleToClickAgent:
                     raw_reasoning=str(getattr(self.vlm, "last_raw_reasoning", "")),
                     raw_content=str(getattr(self.vlm, "last_raw_content", "")),
                     action="parse_error",
+                    gripper_status_before=grip_status,
                     cursor_before_norm1000=cursor_before,
                     cursor_after_norm1000=cursor_before,
                     outcome_message=err_msg,
@@ -468,13 +642,12 @@ class WiggleToClickAgent:
             log.commands.append(cmd)
             log.turns = turn + 1
 
-            cmd_dict = {
-                k: v
-                for k, v in asdict(cmd).items()
-                if k not in ("raw_text", "raw_reasoning") and v is not None
-            }
-
             if cmd.action == "done":
+                cmd_dict = {
+                    k: v
+                    for k, v in asdict(cmd).items()
+                    if k not in ("raw_text", "raw_reasoning", "grounding_info") and v is not None
+                }
                 log.history.append("Agent signaled DONE.")
                 done_ok = bool(env.is_success()) if hasattr(env, "is_success") else False
                 trace = TurnTrace(
@@ -485,6 +658,7 @@ class WiggleToClickAgent:
                     thought=cmd.thought,
                     action="done",
                     command=cmd_dict,
+                    gripper_status_before=grip_status,
                     cursor_before_norm1000=cursor_before,
                     cursor_after_norm1000=cursor_before,
                     outcome_message="Agent signaled DONE.",
@@ -498,7 +672,19 @@ class WiggleToClickAgent:
                     on_turn_callback(trace, prompt_img)
                 break
 
-            outcome, epipolar_line_v2, last_click_v1 = self.execute_command(env, cmd, batch)
+            try:
+                outcome, epipolar_line_v2, last_click_v1 = self.execute_command(env, cmd, batch)
+            except Exception as exc:
+                outcome = ServoOutcome(
+                    converged=False,
+                    contact_triggered=False,
+                    steps_taken=0,
+                    final_pixel_error=0.0,
+                    reprobe_count=0,
+                    message=f"Execution/grounding error: {exc}. Try rephrasing target clearly or use explicit coordinates.",
+                )
+                epipolar_line_v2, last_click_v1 = None, None
+
             log.outcomes.append(outcome)
             log.total_servo_steps += outcome.steps_taken
             log.total_reprobes += outcome.reprobe_count
@@ -509,16 +695,41 @@ class WiggleToClickAgent:
             cursor_after = _cursor_norm(batch_after, self.state)
             is_ok = bool(env.is_success()) if hasattr(env, "is_success") else False
 
+            cmd_dict = {
+                k: v
+                for k, v in asdict(cmd).items()
+                if k not in ("raw_text", "raw_reasoning", "grounding_info") and v is not None
+            }
+
             act_summary = f"{cmd.action}"
             if cmd.action == "click":
-                act_summary += f"(v1={cmd.view1}, v2={cmd.view2}, z={cmd.z_offset_cm:+.0f}cm)"
+                if cmd.target:
+                    act_summary += f"(target='{cmd.target}', z={cmd.z_offset_cm:+.0f}cm)"
+                else:
+                    act_summary += f"(v1={cmd.view1}, v2={cmd.view2}, z={cmd.z_offset_cm:+.0f}cm)"
             elif cmd.action == "pinch":
-                act_summary += f"(v1={cmd.pinch_view1}, v2={cmd.pinch_view2}, z={cmd.z_offset_cm:+.0f}cm)"
+                if cmd.target:
+                    act_summary += f"(target='{cmd.target}', z={cmd.z_offset_cm:+.0f}cm)"
+                else:
+                    act_summary += f"(v1={cmd.pinch_view1}, v2={cmd.pinch_view2}, z={cmd.z_offset_cm:+.0f}cm)"
             elif cmd.action == "drag":
-                act_summary += f"(s1={cmd.start_view1}->e1={cmd.end_view1}, z={cmd.z_offset_cm:+.0f}cm)"
+                if cmd.start_target or cmd.end_target:
+                    act_summary += f"('{cmd.start_target}'->'{cmd.end_target}', z={cmd.z_offset_cm:+.0f}cm)"
+                else:
+                    act_summary += f"(s1={cmd.start_view1}->e1={cmd.end_view1}, z={cmd.z_offset_cm:+.0f}cm)"
             elif cmd.action == "gripper":
                 act_summary += f"({cmd.gripper_state})"
             log.history.append(f"Turn {turn + 1} [{act_summary}]: {outcome.message}")
+
+            g_info = cmd.grounding_info
+            g_time = 0.0
+            if isinstance(g_info, dict):
+                g_time += float(g_info.get("ground_time_s", 0.0) or 0.0)
+                g_time += float(g_info.get("closeup_time_s", 0.0) or 0.0)
+                for sub_k in ("start", "end"):
+                    sub = g_info.get(sub_k)
+                    if isinstance(sub, dict):
+                        g_time += float(sub.get("ground_time_s", 0.0) or 0.0)
 
             trace = TurnTrace(
                 turn=turn + 1,
@@ -528,6 +739,8 @@ class WiggleToClickAgent:
                 thought=cmd.thought,
                 action=cmd.action,
                 command=cmd_dict,
+                grounding_info=g_info,
+                gripper_status_before=grip_status,
                 cursor_before_norm1000=cursor_before,
                 cursor_after_norm1000=cursor_after,
                 outcome_message=outcome.message,
@@ -538,7 +751,7 @@ class WiggleToClickAgent:
                 servo_steps=outcome.steps_taken,
                 final_pixel_error=round(outcome.final_pixel_error, 2),
                 reprobe_count=outcome.reprobe_count,
-                vlm_time_s=round(float(getattr(self.vlm, "last_vlm_time_s", 0.0)), 2),
+                vlm_time_s=round(float(getattr(self.vlm, "last_vlm_time_s", 0.0)) + g_time, 2),
                 sim_steps_after=int(getattr(target_adapter, "sim_steps", 0)),
                 is_success_after=is_ok,
             )

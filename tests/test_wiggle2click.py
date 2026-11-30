@@ -22,7 +22,7 @@ from wiggle2click.rl.grpo_train import GRPOConfig, run_dry_run_smoke_test
 from wiggle2click.rl.rollout_env import RURLRolloutEnv, compute_grpo_advantages
 from wiggle2click.servo import BroydenServoConfig, WeightedBroydenServo
 from wiggle2click.tracker import GroundTruthNoisyTracker, LucasKanadeTracker
-from wiggle2click.vlm import ScriptedNoisyGUIAgent, parse_gui_command, render_cursor_overlay
+from wiggle2click.vlm import ScriptedNoisyGUIAgent, _extract_bbox_from_parsed, parse_gui_command, render_cursor_overlay
 
 
 def test_central_diff_probing_matches_true_jacobian():
@@ -221,6 +221,21 @@ def test_vlm_json_parser_and_overlay_renderer():
     assert cmd.action == "pinch"
     assert cmd.approach == "top"
     assert cmd.pinch_view1 == [[400.0, 500.0], [460.0, 500.0]]
+
+    # Semantic target + nested action wrapper tolerance
+    nested = '{"thought": "Lift up.", "action": {"action": "click", "target": "current", "z_offset_cm": 15}}'
+    cmd_nested = parse_gui_command(nested)
+    assert cmd_nested.action == "click"
+    assert cmd_nested.target == "current"
+    assert cmd_nested.z_offset_cm == 15.0
+
+    sem_pinch = '```json\n{"thought": "Grasp bowl rim.", "action": "pinch", "target": "the black bowl", "approach": "top"}\n```'
+    cmd_sp = parse_gui_command(sem_pinch)
+    assert cmd_sp.action == "pinch"
+    assert cmd_sp.target == "the black bowl"
+
+    assert _extract_bbox_from_parsed({"bbox_2d": [100, 200, 300, 400]}) == [100.0, 200.0, 300.0, 400.0]
+    assert _extract_bbox_from_parsed([{"bbox_2d": [500, 600, 400, 300], "label": "obj"}]) == [400.0, 300.0, 500.0, 600.0]
 
     env = SyntheticTabletopEnv()
     batch = env.read_cameras()

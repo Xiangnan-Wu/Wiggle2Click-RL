@@ -8,40 +8,60 @@ import io
 import json
 import re
 import time
-from typing import Optional
+from typing import Any, Optional
 import cv2
 import numpy as np
 from PIL import Image
 
-from wiggle2click.geometry import pixels_to_norm1000
+from wiggle2click.geometry import (
+    compute_epipolar_line_view2,
+    epipolar_consistency_check,
+    estimate_hand_lever_arms,
+    extract_tcp_jacobian_4x3,
+    norm1000_to_pixels,
+    pixels_to_norm1000,
+)
 from wiggle2click.types import CameraBatch, GUICommand, TrackingState
 
 
 SYSTEM_PROMPT = """You are a general-purpose Robot-Use Agent operating a robot arm through a 2D Computer-Use GUI.
-Every turn you are shown TWO separate uncalibrated RGB camera images: Image 1 (VIEW 1) and Image 2 (VIEW 2).
-- Coordinates in EACH image independently use normalized integers in [0, 1000] x [0, 1000]:
-  (0, 0) is top-left of that image; (1000, 1000) is bottom-right of that image. Grid lines mark 200, 400, 600, 800.
-- The green crosshair (TCP) marks the robot gripper's current tip center; L and R dots mark the two parallel fingers (max jaw opening ~8 cm).
-- You do NOT need 3D coordinates, camera calibration, or Euler angles. Operate the robot strictly with 2D screen coordinates!
+Every turn you receive TWO separate uncalibrated RGB camera images — Image 1 (VIEW 1) and Image 2 (VIEW 2) — plus the current gripper TCP cursor coordinates and proprioceptive gripper state (OPEN / CLOSED and finger gap in cm).
+- The green crosshair (TCP) marks the gripper center; L and R dots mark the two parallel fingers (max jaw opening ~8 cm).
+- You do NOT need 3D coordinates, camera calibration, or Euler angles. Operate the robot strictly through 2D GUI actions!
+- For any action that accepts a "target" description, our built-in visual grounder locates its exact 2D bounding box in both clean camera views and verifies 3D cross-view consistency automatically. Always write clear, unambiguous target descriptions that preserve spatial qualifiers (e.g., "the object between X and Y", "the left container", "the open interior of the container").
 
-Respond with a single concise JSON object (inside ```json ... ```) matching ONE of these 5 atomic GUI actions (keep "thought" to 1 short sentence):
-1. Move gripper center (TCP) to the 3D point seen at [u1, v1] in VIEW 1 and [u2, v2] in VIEW 2 (orientation locked):
-   {"thought": "...", "action": "click", "view1": [u1, v1], "view2": [u2, v2], "approach": "top", "z_offset_cm": 0}
-   - "approach": "top" AUTOMATICALLY hovers safely above the point first and then descends vertically onto the point.
-   - "z_offset_cm": vertical offset in cm relative to the clicked point. Use 0 to reach directly onto an object to grasp it! Use positive values (e.g. 14) ONLY when you want to stay lifted in mid-air (lifting a held object up or carrying it above a target).
-2. Align both parallel fingers (4-DoF position + yaw rotation) onto two 2D contact points in each view:
-   {"thought": "...", "action": "pinch", "view1": [[uL1, vL1], [uR1, vR1]], "view2": [[uL2, vL2], [uR2, vR2]], "approach": "top", "z_offset_cm": 0}
-3. Drag linearly from a start point to an end point (orientation locked):
-   {"thought": "...", "action": "drag", "start_view1": [u1, v1], "start_view2": [u2, v2], "end_view1": [u1, v1], "end_view2": [u2, v2], "z_offset_cm": 0}
-4. Open or close the gripper (returns finger gap & whether an object is held):
-   {"thought": "...", "action": "gripper", "state": "open"}   // or "close"
-5. Declare task complete (ONLY after visually verifying completion in the latest images):
+Respond with ONE concise JSON object (inside ```json ... ```) matching ONE of these 5 atomic GUI actions (keep "thought" to 1 short sentence):
+1. PINCH (4-DoF position + yaw alignment — USE THIS TO GRASP/PICK UP AN OBJECT):
+   {"thought": "...", "action": "pinch", "target": "<clear object description>", "approach": "top", "z_offset_cm": 0}
+   - Automatically grounds the object in both views, checks its physical size vs the 8 cm jaw, and aligns both fingers onto valid grasp points (across the narrow width of a narrow object, OR straddling one thin side rim wall of a hollow object wider than 8 cm).
+   - You may alternatively specify explicit normalized [0..1000] fingertip pairs: "view1": [[uL1, vL1], [uR1, vR1]], "view2": [[uL2, vL2], [uR2, vR2]].
+2. CLICK (3-DoF TCP move, orientation locked — USE THIS TO LIFT, CARRY, PLACE, OR FINE-ADJUST):
+   - Move above or onto a named target/surface:
+     {"thought": "...", "action": "click", "target": "<destination / surface / interior description>", "approach": "top", "z_offset_cm": 8}
+   - Lift straight up or lower straight down at the CURRENT gripper position (no re-grounding):
+     {"thought": "...", "action": "click", "target": "current", "approach": "direct", "z_offset_cm": 15}
+   - Fine-adjust to explicit normalized [0..1000] image coordinates:
+     {"thought": "...", "action": "click", "view1": [u1, v1], "view2": [u2, v2], "approach": "direct", "z_offset_cm": 0}
+   - "approach": "top" safely hovers above the target first and then descends vertically to "z_offset_cm".
+   - "z_offset_cm": vertical offset in cm relative to the target point (0 = right at the target; positive = above; negative = below).
+3. DRAG (linear sweep from start to end, orientation locked):
+   {"thought": "...", "action": "drag", "start_target": "...", "end_target": "...", "z_offset_cm": 0}
+   (or explicit "start_view1", "start_view2", "end_view1", "end_view2").
+4. GRIPPER (open or close parallel fingers; returns finger gap & whether an object is held):
+   {"thought": "...", "action": "gripper", "state": "close"}   // or "open"
+5. DONE (declare task complete ONLY after visually confirming completion in the latest images):
    {"thought": "...", "action": "done"}
 
 General operating principles:
-- Ensure your VIEW 1 and VIEW 2 coordinates point to the SAME physical 3D spot. If rejected by the epipolar check, a red line appears in VIEW 2: re-click along that red line.
-- To pick up an object: (a) with gripper OPEN, click or pinch directly onto a graspable part with "approach": "top" and "z_offset_cm": 0 (if an object is wider than 8 cm, click/pinch one thin side wall/rim rather than its hollow center); (b) call gripper "close" and CHECK the feedback — if it says EMPTY GRASP, open the gripper, re-align lower/closer at z_offset_cm=0 (or -2), and retry; (c) once OBJECT GRASPED is confirmed, lift with click(..., z_offset_cm=14), carry above destination with click(..., z_offset_cm=10), lower if needed, and call gripper "open".
-- Each turn you receive fresh images after execution: trust the visual evidence and gripper feedback rather than assuming a step succeeded.
+- Emit ONE atomic action per turn and always inspect the fresh images + gripper state before deciding the next turn.
+- Standard pick-and-place flow:
+  (a) Ensure gripper is OPEN (if CLOSED and empty, call gripper "open" first!).
+  (b) Call `pinch` on the target object with "approach": "top", "z_offset_cm": 0.
+  (c) Visually verify the fingers straddle the object (or its thin rim wall), then call `gripper` "close". Check feedback: if EMPTY GRASP, open the gripper and retry `pinch` slightly lower (e.g. "z_offset_cm": -2).
+  (d) Once HOLDING OBJECT is confirmed, lift straight up with `click` ("target": "current", "approach": "direct", "z_offset_cm": 15).
+  (e) Carry above the destination with `click` ("target": "<destination>", "approach": "top", "z_offset_cm": 10).
+  (f) Inspect the fresh images: verify the HELD OBJECT itself (not only the TCP crosshair — remember a rim-grasped object hangs slightly off-center from TCP!) is directly above the destination. Lower gently if high (e.g. `click` "target": "current", "z_offset_cm": -5, or lateral fine-adjust), then call `gripper` "open".
+  (g) Visually confirm the object rests stably at the goal, then call `done`.
 """
 
 
@@ -148,7 +168,7 @@ def render_cursor_overlay(
 
 
 def parse_gui_command(text: str, raw_reasoning: str = "") -> GUICommand:
-    """Robustly parse a JSON GUICommand emitted by a VLM / CUA (handles markdown fences & <think>)."""
+    """Robustly parse a JSON GUICommand emitted by a VLM / CUA (handles markdown fences, <think>, nested dicts)."""
     cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
     thought_match = re.search(r"<think>(.*?)</think>", text, flags=re.DOTALL)
     thought_prefix = thought_match.group(1).strip() if thought_match else ""
@@ -174,39 +194,89 @@ def parse_gui_command(text: str, raw_reasoning: str = "") -> GUICommand:
     if data is None:
         raise ValueError(f"No valid GUI JSON object found in VLM response: {text[-240:]!r}")
 
+    # Unwrap accidental nested action wrappers like {"thought": "...", "action": {"action": "click", ...}}
+    outer_thought = str(data.get("thought", "") or "")
+    if isinstance(data.get("action"), dict):
+        inner = data["action"]
+        merged = dict(data)
+        merged.update(inner)
+        data = merged
+
     action = str(data.get("action", "")).lower().strip()
-    thought = str(data.get("thought", "") or thought_prefix)
-    z_offset_cm = float(np.clip(float(data.get("z_offset_cm", 0.0) or 0.0), -10.0, 25.0))
+    thought = str(data.get("thought", "") or outer_thought or thought_prefix)
+    z_offset_cm = float(np.clip(float(data.get("z_offset_cm", 0.0) or 0.0), -12.0, 25.0))
+    target_raw = data.get("target")
+    target_str = str(target_raw).strip() if isinstance(target_raw, str) and target_raw.strip() else None
+
+    def _opt_pt(val: Any) -> Optional[list[float]]:
+        if isinstance(val, (list, tuple)) and len(val) == 2 and all(isinstance(v, (int, float)) for v in val):
+            return [float(val[0]), float(val[1])]
+        return None
+
+    def _opt_pt_list(val: Any) -> Optional[list[list[float]]]:
+        if (
+            isinstance(val, (list, tuple))
+            and len(val) >= 2
+            and all(isinstance(p, (list, tuple)) and len(p) == 2 for p in val)
+        ):
+            return [[float(x) for x in pt] for pt in val]
+        return None
 
     if action == "click":
+        v1 = _opt_pt(data.get("view1"))
+        v2 = _opt_pt(data.get("view2"))
+        if target_str is None and (v1 is None or v2 is None):
+            raise ValueError(f"click requires either 'target' or both 'view1' and 'view2': {data}")
+        approach = str(data.get("approach", "top" if (target_str and target_str.lower() != "current") else "direct")).lower()
+        if approach not in ("top", "direct"):
+            approach = "direct"
         return GUICommand(
             action="click",
-            view1=[float(v) for v in data["view1"]],
-            view2=[float(v) for v in data["view2"]],
-            approach=str(data.get("approach", "direct")).lower(),  # type: ignore[arg-type]
+            view1=v1,
+            view2=v2,
+            target=target_str,
+            approach=approach,  # type: ignore[arg-type]
             z_offset_cm=z_offset_cm,
             thought=thought,
             raw_reasoning=full_reasoning,
             raw_text=text,
         )
     if action == "pinch":
+        pv1 = _opt_pt_list(data.get("view1"))
+        pv2 = _opt_pt_list(data.get("view2"))
+        if target_str is None and (pv1 is None or pv2 is None):
+            raise ValueError(f"pinch requires either 'target' or 2-point 'view1' & 'view2': {data}")
+        approach = str(data.get("approach", "top")).lower()
+        if approach not in ("top", "direct"):
+            approach = "top"
         return GUICommand(
             action="pinch",
-            pinch_view1=[[float(x) for x in pt] for pt in data["view1"]],
-            pinch_view2=[[float(x) for x in pt] for pt in data["view2"]],
-            approach=str(data.get("approach", "top")).lower(),  # type: ignore[arg-type]
+            pinch_view1=pv1,
+            pinch_view2=pv2,
+            target=target_str,
+            approach=approach,  # type: ignore[arg-type]
             z_offset_cm=z_offset_cm,
             thought=thought,
             raw_reasoning=full_reasoning,
             raw_text=text,
         )
     if action == "drag":
+        s_tgt = str(data["start_target"]).strip() if isinstance(data.get("start_target"), str) and data["start_target"].strip() else None
+        e_tgt = str(data["end_target"]).strip() if isinstance(data.get("end_target"), str) and data["end_target"].strip() else None
+        sv1 = _opt_pt(data.get("start_view1"))
+        sv2 = _opt_pt(data.get("start_view2"))
+        ev1 = _opt_pt(data.get("end_view1"))
+        ev2 = _opt_pt(data.get("end_view2"))
+        if (s_tgt is None and (sv1 is None or sv2 is None)) or (e_tgt is None and (ev1 is None or ev2 is None)):
+            raise ValueError(f"drag requires start/end targets or coordinates: {data}")
         return GUICommand(
             action="drag",
-            start_view1=[float(v) for v in data["start_view1"]],
-            start_view2=[float(v) for v in data["start_view2"]],
-            end_view1=[float(v) for v in data["end_view1"]],
-            end_view2=[float(v) for v in data["end_view2"]],
+            start_view1=sv1,
+            start_view2=sv2,
+            end_view1=ev1,
+            end_view2=ev2,
+            start_target=s_tgt,
+            end_target=e_tgt,
             z_offset_cm=z_offset_cm,
             thought=thought,
             raw_reasoning=full_reasoning,
@@ -233,6 +303,42 @@ def _encode_image_b64(img_rgb: np.ndarray, fmt: str = "PNG") -> str:
     return base64.b64encode(buf.getvalue()).decode("utf-8")
 
 
+def _extract_bbox_from_parsed(parsed: Any) -> Optional[list[float]]:
+    """Extract normalized [x1, y1, x2, y2] in [0..1000] from Qwen-VL dict or detection list."""
+    def _valid(b: Any) -> bool:
+        return isinstance(b, (list, tuple)) and len(b) == 4 and all(isinstance(v, (int, float)) for v in b)
+
+    raw_box = None
+    if isinstance(parsed, dict):
+        for k in ("bbox_2d", "bbox", "box_2d", "box", "bbox_v1", "bbox_v2"):
+            if _valid(parsed.get(k)):
+                raw_box = parsed[k]
+                break
+        if raw_box is None:
+            for v in parsed.values():
+                if _valid(v):
+                    raw_box = v
+                    break
+    elif isinstance(parsed, list):
+        for item in parsed:
+            if isinstance(item, dict):
+                cand = _extract_bbox_from_parsed(item)
+                if cand is not None:
+                    return cand
+            elif _valid(item):
+                raw_box = item
+                break
+
+    if raw_box is None:
+        return None
+    x1, y1, x2, y2 = [float(np.clip(float(v), 0.0, 1000.0)) for v in raw_box]
+    if x1 > x2:
+        x1, x2 = x2, x1
+    if y1 > y2:
+        y1, y2 = y2, y1
+    return [x1, y1, x2, y2]
+
+
 class BaseGUIAgent(ABC):
     """Abstract interface for any Computer-Use Agent / VLM producing 2D GUICommands."""
 
@@ -244,6 +350,7 @@ class BaseGUIAgent(ABC):
         history: list[str],
         batch: Optional[CameraBatch] = None,
         state: Optional[TrackingState] = None,
+        gripper_status: Optional[str] = None,
     ) -> GUICommand:
         """Produce the next 2D GUI command given the cursor-annotated dual-view image."""
 
@@ -259,8 +366,12 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         model: str = "Qwen/Qwen2.5-VL-7B-Instruct",
         base_url: Optional[str] = None,
         api_key: Optional[str] = None,
-        temperature: float = 0.0,
+        temperature: float = 0.6,
+        top_p: float = 0.95,
+        presence_penalty: float = 0.5,
+        repetition_penalty: float = 1.08,
         max_tokens: int = 2048,
+        grounding_max_tokens: int = 1024,
         enable_thinking: Optional[bool] = None,
         extra_body: Optional[dict] = None,
         system_prompt: Optional[str] = None,
@@ -270,7 +381,11 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
 
         self.model = model
         self.temperature = temperature
+        self.top_p = top_p
+        self.presence_penalty = presence_penalty
+        self.repetition_penalty = repetition_penalty
         self.max_tokens = max_tokens
+        self.grounding_max_tokens = grounding_max_tokens
         self.enable_thinking = enable_thinking
         self.extra_body = extra_body
         self.system_prompt = system_prompt or SYSTEM_PROMPT
@@ -292,6 +407,296 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
             or ""
         ).strip()
 
+    def _build_completion_kwargs(
+        self,
+        messages: list[dict],
+        think_flag: Optional[bool],
+        max_tokens: int,
+    ) -> dict:
+        # Qwen3.5 thinking mode requires non-zero sampling (temp=0.6, top_p=0.95) to prevent CoT repetition loops;
+        # non-thinking fallback stays crisp with temperature=0.0.
+        use_think_sampling = (think_flag is not False) and (self.temperature > 0.0)
+        kwargs: dict[str, Any] = dict(
+            model=self.model,
+            temperature=(self.temperature if use_think_sampling else 0.0),
+            top_p=(self.top_p if use_think_sampling else 1.0),
+            max_tokens=(max_tokens if think_flag is not False else min(512, max_tokens)),
+            messages=messages,
+            timeout=self.timeout,
+        )
+        if use_think_sampling and self.presence_penalty != 0.0:
+            kwargs["presence_penalty"] = self.presence_penalty
+        eb = dict(self.extra_body) if self.extra_body else {}
+        if use_think_sampling and self.repetition_penalty > 1.0:
+            eb.setdefault("repetition_penalty", self.repetition_penalty)
+        if think_flag is not None:
+            ctk = dict(eb.get("chat_template_kwargs", {}))
+            ctk["enable_thinking"] = think_flag
+            eb["chat_template_kwargs"] = ctk
+        if eb:
+            kwargs["extra_body"] = eb
+        return kwargs
+
+    def _call_json_single_image(
+        self,
+        img_rgb: np.ndarray,
+        prompt: str,
+        max_tokens: Optional[int] = None,
+    ) -> tuple[Any, str, float]:
+        """Query the SAME VLM on ONE clean un-annotated RGB image and parse JSON (bbox_2d / contact points)."""
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{_encode_image_b64(img_rgb)}"}},
+                    {"type": "text", "text": prompt},
+                ],
+            }
+        ]
+        attempts = [self.enable_thinking, False] if self.enable_thinking is True else [self.enable_thinking]
+        t0 = time.time()
+        saved_reasoning = ""
+        last_err: Optional[Exception] = None
+        last_txt = ""
+        tok_cap = max_tokens or self.grounding_max_tokens
+
+        for think_flag in attempts:
+            try:
+                kwargs = self._build_completion_kwargs(messages, think_flag, max_tokens=tok_cap)
+                resp = self.client.chat.completions.create(**kwargs)
+                msg = resp.choices[0].message
+                content = (msg.content or "").strip()
+                reasoning = self._extract_reasoning(msg)
+                if reasoning and not saved_reasoning:
+                    saved_reasoning = reasoning
+                last_txt = content or reasoning
+                cleaned = re.sub(r"<think>.*?</think>", "", last_txt, flags=re.DOTALL).strip()
+
+                for blob in (cleaned, last_txt):
+                    for pat in (
+                        r"```(?:json)?\s*([\[\{].*?[\]\}])\s*```",
+                        r"(\[[^\[\]]*\{.*?\}[^\[\]]*\])",
+                        r"(\{.*\})",
+                    ):
+                        for m in reversed(list(re.finditer(pat, blob, flags=re.DOTALL))):
+                            cand = re.sub(r",\s*([\}\]])", r"\1", m.group(1))
+                            try:
+                                return json.loads(cand), (saved_reasoning or reasoning), (time.time() - t0)
+                            except Exception:
+                                continue
+
+                # Last-resort regex fallback for native Qwen-VL bbox_2d formatting
+                bbox_m = re.findall(
+                    r'"bbox_2d"\s*:\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]',
+                    cleaned or last_txt,
+                )
+                if bbox_m:
+                    a, b, c, d = bbox_m[-1]
+                    return (
+                        {"bbox_2d": [float(a), float(b), float(c), float(d)]},
+                        (saved_reasoning or reasoning),
+                        (time.time() - t0),
+                    )
+            except Exception as exc:
+                last_err = exc
+                continue
+        raise ValueError(f"Single-image JSON grounding failed ({last_err}): {last_txt[-200:]!r}")
+
+    def ground_target_dual_view(
+        self,
+        query: str,
+        batch: CameraBatch,
+        state: TrackingState,
+        J: np.ndarray,
+        tau_epi: float = 0.22,
+    ) -> dict[str, Any]:
+        """100% generic dual-view native `bbox_2d` grounding + Proposition 3 SVD epipolar verification.
+
+        Runs the EXACT SAME model on clean single camera frames (no gridlines, no cursor clutter)
+        to preserve native Qwen-VL <5 px grounding accuracy, then checks 3D cross-view consistency
+        using the probed Jacobian's SVD left nullspace. If inconsistent (e.g., visually identical
+        duplicate objects), renders the green SVD epipolar line on clean View 2 and disambiguates.
+        """
+        q_clean = query.replace('"', "'").strip()
+        p_single = (
+            f'Locate the tight 2D bounding box [x1, y1, x2, y2] (integers 0..1000) of: "{q_clean}".\n'
+            "Rules:\n"
+            "- Strictly respect any spatial relation in the description (e.g., between two items, left/right, front/back).\n"
+            "- If the description refers to the inside/interior of an open container, box the open top interior opening rather than the outer side walls.\n"
+            "- If the description refers to a top surface, box the flat top surface.\n"
+            'Output ONLY JSON: {"bbox_2d": [x1, y1, x2, y2]}'
+        )
+        d1, r1, t1 = self._call_json_single_image(batch.view1, p_single)
+        bbox1 = _extract_bbox_from_parsed(d1)
+        if bbox1 is None:
+            raise ValueError(f"View-1 grounding returned no valid bbox_2d for {query!r}: {d1!r}")
+
+        d2, r2, t2 = self._call_json_single_image(batch.view2, p_single)
+        bbox2 = _extract_bbox_from_parsed(d2)
+        if bbox2 is None:
+            raise ValueError(f"View-2 grounding returned no valid bbox_2d for {query!r}: {d2!r}")
+
+        c1_px = norm1000_to_pixels([0.5 * (bbox1[0] + bbox1[2]), 0.5 * (bbox1[1] + bbox1[3])], batch.shape1)
+        c2_px = norm1000_to_pixels([0.5 * (bbox2[0] + bbox2[2]), 0.5 * (bbox2[1] + bbox2[3])], batch.shape2)
+        u0_tcp = state.tcp_pixels()
+        epi = epipolar_consistency_check(J, np.concatenate([c1_px, c2_px]) - u0_tcp, tau_epi=tau_epi)
+
+        disambig = False
+        epi_seg = None
+        t3 = 0.0
+        r3 = ""
+        if not epi.is_consistent:
+            epi_seg = compute_epipolar_line_view2(u0_tcp, c1_px, epi.null_vector, batch.shape2)
+            if epi_seg is not None:
+                ann2 = batch.view2.copy()
+                cv2.line(ann2, epi_seg[0], epi_seg[1], (30, 255, 60), 2, cv2.LINE_AA)
+                p_epi = (
+                    f'The bright green line passes directly through the exact 3D target "{q_clean}" in this view.\n'
+                    f'There may be multiple similar objects; locate the tight 2D bounding box [x1, y1, x2, y2] (integers 0..1000) '
+                    f'of ONLY the "{q_clean}" that lies ON or closest to the green line.\n'
+                    'Output ONLY JSON: {"bbox_2d": [x1, y1, x2, y2]}'
+                )
+                try:
+                    d2_alt, r3, t3 = self._call_json_single_image(ann2, p_epi)
+                    bbox2_alt = _extract_bbox_from_parsed(d2_alt)
+                    if bbox2_alt is not None:
+                        c2_alt = norm1000_to_pixels(
+                            [0.5 * (bbox2_alt[0] + bbox2_alt[2]), 0.5 * (bbox2_alt[1] + bbox2_alt[3])],
+                            batch.shape2,
+                        )
+                        epi_alt = epipolar_consistency_check(
+                            J, np.concatenate([c1_px, c2_alt]) - u0_tcp, tau_epi=tau_epi
+                        )
+                        if epi_alt.residual < epi.residual:
+                            bbox2, c2_px, epi, disambig = bbox2_alt, c2_alt, epi_alt, True
+                except Exception:
+                    pass
+
+        return {
+            "query": query,
+            "bbox_v1": [round(v, 1) for v in bbox1],
+            "bbox_v2": [round(v, 1) for v in bbox2],
+            "center_v1_px": c1_px,
+            "center_v2_px": c2_px,
+            "center_v1_norm1000": [round(float(v), 1) for v in pixels_to_norm1000(c1_px, batch.shape1)],
+            "center_v2_norm1000": [round(float(v), 1) for v in pixels_to_norm1000(c2_px, batch.shape2)],
+            "epipolar_residual": round(float(epi.residual), 4),
+            "epipolar_consistent": bool(epi.is_consistent),
+            "epipolar_disambiguated": bool(disambig),
+            "epipolar_line_v2": (
+                [[int(epi_seg[0][0]), int(epi_seg[0][1])], [int(epi_seg[1][0]), int(epi_seg[1][1])]]
+                if epi_seg is not None
+                else None
+            ),
+            "ground_time_s": round(float(t1 + t2 + t3), 2),
+            "v1_reasoning": r1,
+            "v2_reasoning": r2 + (f"\n[Epipolar Disambiguation]\n{r3}" if r3 else ""),
+        }
+
+    def ground_pinch_contacts_closeup(
+        self,
+        query: str,
+        bbox_v1: list[float],
+        batch: CameraBatch,
+        state: TrackingState,
+        J: np.ndarray,
+    ) -> dict[str, Any]:
+        """Zoom into clean View-1 bbox with an embodiment-calibrated jaw-width ruler and ground 2 contact points.
+
+        100% zero calibration & zero object-name hacks: the cyan "MAX JAW OPENING" scale bar is
+        computed purely from the robot's own probed translation Jacobian `J_tcp` and self-discovered
+        fingertip half-span `L_f`!
+        """
+        h1, w1 = batch.shape1
+        c1_px = norm1000_to_pixels([0.5 * (bbox_v1[0] + bbox_v1[2]), 0.5 * (bbox_v1[1] + bbox_v1[3])], (h1, w1))
+        bw_px = max((bbox_v1[2] - bbox_v1[0]) * (w1 - 1) / 1000.0, 12.0)
+        bh_px = max((bbox_v1[3] - bbox_v1[1]) * (h1 - 1) / 1000.0, 12.0)
+        crop_r = int(np.clip(round(max(72.0, 1.15 * max(bw_px, bh_px))), 64, min(h1, w1) // 2 - 4))
+        cx0 = int(np.clip(round(c1_px[0]) - crop_r, 0, w1 - 2 * crop_r))
+        cy0 = int(np.clip(round(c1_px[1]) - crop_r, 0, h1 - 2 * crop_r))
+
+        crop_side = 2 * crop_r
+        crop_img = batch.view1[cy0:cy0 + crop_side, cx0:cx0 + crop_side]
+        crop_sz = 384
+        crop_hi = cv2.resize(crop_img, (crop_sz, crop_sz), interpolation=cv2.INTER_CUBIC)
+
+        # Self-calibrated physical max jaw opening ruler (purely from probed J_tcp & L_f!)
+        J_tcp = extract_tcp_jacobian_4x3(J)
+        L_f, _ = estimate_hand_lever_arms(J_tcp, state)
+        jaw_m = 2.0 * L_f
+        px_per_m_v1 = 0.5 * (
+            float(np.linalg.norm(J_tcp[0:2, 0])) + float(np.linalg.norm(J_tcp[0:2, 1]))
+        )
+        jaw_px_crop = int(np.clip(round(jaw_m * max(px_per_m_v1, 10.0) * (crop_sz / float(crop_side))), 18, 280))
+
+        # Draw non-intrusive cyan ruler pill at the top-left border of the close-up
+        pill_w = min(crop_sz - 12, max(jaw_px_crop + 24, 175))
+        cv2.rectangle(crop_hi, (6, 6), (6 + pill_w, 44), (16, 24, 38), -1)
+        cv2.rectangle(crop_hi, (6, 6), (6 + pill_w, 44), (60, 220, 255), 1)
+        x_bar0, x_bar1, y_bar = 14, 14 + jaw_px_crop, 20
+        cv2.line(crop_hi, (x_bar0, y_bar), (x_bar1, y_bar), (60, 240, 255), 3, cv2.LINE_AA)
+        cv2.line(crop_hi, (x_bar0, y_bar - 5), (x_bar0, y_bar + 5), (60, 240, 255), 2, cv2.LINE_AA)
+        cv2.line(crop_hi, (x_bar1, y_bar - 5), (x_bar1, y_bar + 5), (60, 240, 255), 2, cv2.LINE_AA)
+        cv2.putText(
+            crop_hi,
+            f"MAX JAW OPENING ({jaw_m * 100:.1f} cm)",
+            (12, 39),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.38,
+            (180, 245, 255),
+            1,
+            cv2.LINE_AA,
+        )
+
+        q_clean = query.replace('"', "'").strip()
+        p_pinch = (
+            f'This close-up shows "{q_clean}" to be grasped from above by a parallel-jaw gripper.\n'
+            f'The cyan scale bar in the top-left corner shows the gripper\'s MAXIMUM jaw opening ({jaw_m * 100:.1f} cm).\n'
+            f'Choose TWO 2D finger contact points "pt1" and "pt2" (integers 0..1000 inside this close-up) where the two '
+            f'parallel fingers should press to pinch "{q_clean}":\n'
+            "- Compare the object's narrow width against the cyan MAX JAW OPENING bar:\n"
+            '  1) "across_body": if the object\'s narrow width is SMALLER than the cyan bar (fits between the jaws), '
+            'place "pt1" and "pt2" on the two opposite outer sides across its NARROW width.\n'
+            '  2) "rim_wall": if the object is a hollow container/bowl/rim WIDER than the cyan bar, it CANNOT fit across '
+            'its diameter — instead place "pt1" and "pt2" closely straddling ONE single thin side rim wall '
+            '(preferring the left or right rim edge: one point just outside that rim wall and one point just inside '
+            'that same rim wall, separated by less than half the cyan bar).\n'
+            'Output ONLY JSON: {"grasp_type": "across_body"|"rim_wall", "pt1": [x1, y1], "pt2": [x2, y2]}'
+        )
+        d_crop, r_crop, t_crop = self._call_json_single_image(crop_hi, p_pinch)
+
+        grasp_type = "across_body"
+        pa, pb = [350.0, 500.0], [650.0, 500.0]
+        if isinstance(d_crop, dict):
+            grasp_type = str(d_crop.get("grasp_type", "across_body")).lower().strip()
+            c_a = d_crop.get("pt1") or d_crop.get("p1") or d_crop.get("point1")
+            c_b = d_crop.get("pt2") or d_crop.get("p2") or d_crop.get("point2")
+            if isinstance(c_a, (list, tuple)) and len(c_a) == 2 and isinstance(c_b, (list, tuple)) and len(c_b) == 2:
+                pa = [float(c_a[0]), float(c_a[1])]
+                pb = [float(c_b[0]), float(c_b[1])]
+
+        p1_v1 = np.array([
+            cx0 + np.clip(pa[0], 0.0, 1000.0) * (crop_side - 1) / 1000.0,
+            cy0 + np.clip(pa[1], 0.0, 1000.0) * (crop_side - 1) / 1000.0,
+        ], dtype=np.float64)
+        p2_v1 = np.array([
+            cx0 + np.clip(pb[0], 0.0, 1000.0) * (crop_side - 1) / 1000.0,
+            cy0 + np.clip(pb[1], 0.0, 1000.0) * (crop_side - 1) / 1000.0,
+        ], dtype=np.float64)
+
+        return {
+            "grasp_type": grasp_type,
+            "pt1_v1_px": p1_v1,
+            "pt2_v1_px": p2_v1,
+            "pt1_v1_norm1000": [round(float(v), 1) for v in pixels_to_norm1000(p1_v1, (h1, w1))],
+            "pt2_v1_norm1000": [round(float(v), 1) for v in pixels_to_norm1000(p2_v1, (h1, w1))],
+            "crop_box_v1_px": [cx0, cy0, cx0 + crop_side, cy0 + crop_side],
+            "jaw_bar_px_crop": jaw_px_crop,
+            "jaw_open_cm": round(jaw_m * 100.0, 2),
+            "closeup_time_s": round(float(t_crop), 2),
+            "closeup_reasoning": r_crop,
+        }
+
     def predict(
         self,
         prompt_image: np.ndarray,
@@ -299,8 +704,8 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         history: list[str],
         batch: Optional[CameraBatch] = None,
         state: Optional[TrackingState] = None,
+        gripper_status: Optional[str] = None,
     ) -> GUICommand:
-        b64 = _encode_image_b64(prompt_image)
         hist_str = "\n".join(f"- {h}" for h in history[-10:]) if history else "(none yet — initial observation)"
 
         cursor_info = ""
@@ -312,26 +717,27 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
                 f"Current gripper TCP cursor: VIEW 1 = [{int(round(c1[0]))}, {int(round(c1[1]))}], "
                 f"VIEW 2 = [{int(round(c2[0]))}, {int(round(c2[1]))}] (in [0..1000]).\n"
             )
+        grip_line = f"Current gripper state: {gripper_status}\n" if gripper_status else ""
 
         user_text = (
             f"Task instruction: {instruction}\n"
             f"{cursor_info}"
+            f"{grip_line}"
             f"Execution history:\n{hist_str}\n"
-            "Look carefully at the latest dual-view image and emit the single next 2D GUI JSON action."
+            "Look carefully at the latest dual-view images and gripper state, then emit the single next 2D GUI JSON action."
         )
         self.last_prompt_text = user_text
 
         # Split side-by-side prompt_image cleanly into TWO separate native images (VIEW 1 & VIEW 2)
-        # so VLMs pre-trained with per-image [0..1000] grounding (e.g. Qwen3.5-VL) retain full accuracy!
         if batch is not None and prompt_image.shape[1] >= batch.shape1[1] * 2:
             w1 = batch.shape1[1]
             sep_w = max(0, prompt_image.shape[1] - w1 - batch.shape2[1])
             im1_rgb = prompt_image[:, :w1]
             im2_rgb = prompt_image[:, w1 + sep_w:]
             user_content = [
-                {"type": "text", "text": "Image 1 — VIEW 1 (coordinates [0..1000] x [0..1000]):"},
+                {"type": "text", "text": "Image 1 — VIEW 1 (front view):"},
                 {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{_encode_image_b64(im1_rgb)}"}},
-                {"type": "text", "text": "Image 2 — VIEW 2 (coordinates [0..1000] x [0..1000]):"},
+                {"type": "text", "text": "Image 2 — VIEW 2 (side view):"},
                 {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{_encode_image_b64(im2_rgb)}"}},
                 {"type": "text", "text": user_text},
             ]
@@ -354,21 +760,7 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         last_content = ""
 
         for think_flag in attempts:
-            kwargs: dict = dict(
-                model=self.model,
-                temperature=self.temperature,
-                max_tokens=(self.max_tokens if think_flag is not False else min(512, self.max_tokens)),
-                messages=messages,
-                timeout=self.timeout,
-            )
-            eb = dict(self.extra_body) if self.extra_body else {}
-            if think_flag is not None:
-                ctk = dict(eb.get("chat_template_kwargs", {}))
-                ctk["enable_thinking"] = think_flag
-                eb["chat_template_kwargs"] = ctk
-            if eb:
-                kwargs["extra_body"] = eb
-
+            kwargs = self._build_completion_kwargs(messages, think_flag, max_tokens=self.max_tokens)
             resp = self.client.chat.completions.create(**kwargs)
             msg = resp.choices[0].message
             content = (msg.content or "").strip()
@@ -415,10 +807,12 @@ class AnthropicGUIAgent(BaseGUIAgent):
         history: list[str],
         batch: Optional[CameraBatch] = None,
         state: Optional[TrackingState] = None,
+        gripper_status: Optional[str] = None,
     ) -> GUICommand:
         b64 = _encode_image_b64(prompt_image)
         hist_str = "\n".join(f"- {h}" for h in history[-8:]) if history else "(none yet)"
-        user_text = f"Task: {instruction}\nHistory:\n{hist_str}\nEmit the next JSON GUI command."
+        grip_line = f"Gripper: {gripper_status}\n" if gripper_status else ""
+        user_text = f"Task: {instruction}\n{grip_line}History:\n{hist_str}\nEmit the next JSON GUI command."
         resp = self.client.messages.create(
             model=self.model,
             max_tokens=self.max_tokens,
@@ -468,6 +862,7 @@ class ScriptedNoisyGUIAgent(BaseGUIAgent):
         history: list[str],
         batch: Optional[CameraBatch] = None,
         state: Optional[TrackingState] = None,
+        gripper_status: Optional[str] = None,
     ) -> GUICommand:
         if self._idx >= len(self.script):
             return GUICommand(action="done", thought="Script completed.")

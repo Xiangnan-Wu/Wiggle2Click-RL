@@ -153,6 +153,11 @@ class GUICommand:
     start_view2: Optional[list[float]] = None
     end_view1: Optional[list[float]] = None
     end_view2: Optional[list[float]] = None
+    # Optional semantic target descriptions (resolved via clean single-image native bbox_2d grounding)
+    target: Optional[str] = None
+    start_target: Optional[str] = None
+    end_target: Optional[str] = None
+    grounding_info: Optional[dict] = None
     approach: ApproachMode = "direct"
     z_offset_cm: float = 0.0
     gripper_state: Optional[GripperState] = None

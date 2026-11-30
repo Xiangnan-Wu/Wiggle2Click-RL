@@ -193,8 +193,12 @@ def run_true_cua_episode(
         vlm = OpenAICompatibleGUIAgent(
             model=model,
             base_url=base_url,
-            temperature=0.0,
+            temperature=0.6,
+            top_p=0.95,
+            presence_penalty=0.5,
+            repetition_penalty=1.08,
             max_tokens=max_tokens,
+            grounding_max_tokens=1024,
             enable_thinking=enable_thinking,
             timeout=180.0,
         )
@@ -202,10 +206,10 @@ def run_true_cua_episode(
             dof=4,
             mode="hand_keypoints",
             max_vlm_turns=max_turns,
-            tau_epi=0.25,
-            hover_meters=0.09,
+            tau_epi=0.22,
+            hover_meters=0.11,
             unocclude_yaw_deg=35.0,
-            draw_coord_grid=True,
+            draw_coord_grid=False,
             early_stop_on_success=True,
             probe=ProbeConfig(delta_trans=0.025, delta_rot=np.deg2rad(12.0), method="central"),
             servo=BroydenServoConfig(
@@ -221,8 +225,54 @@ def run_true_cua_episode(
         )
         agent = WiggleToClickAgent(vlm=vlm, tracker=tracker, config=cfg)
 
+        def _render_grounding_overlay(base_img: np.ndarray, g_info: dict, size_px: int) -> np.ndarray:
+            out = base_img.copy()
+            sep_w = max(0, out.shape[1] - 2 * size_px)
+            v2_x0 = size_px + sep_w
+
+            def _box_px(box: list[float], x_off: int) -> tuple[int, int, int, int]:
+                x1 = int(round(box[0] * (size_px - 1) / 1000.0)) + x_off
+                y1 = int(round(box[1] * (size_px - 1) / 1000.0))
+                x2 = int(round(box[2] * (size_px - 1) / 1000.0)) + x_off
+                y2 = int(round(box[3] * (size_px - 1) / 1000.0))
+                return x1, y1, x2, y2
+
+            def _pt_px(pt: list[float], x_off: int) -> tuple[int, int]:
+                return (
+                    int(round(pt[0] * (size_px - 1) / 1000.0)) + x_off,
+                    int(round(pt[1] * (size_px - 1) / 1000.0)),
+                )
+
+            if "bbox_v1" in g_info and "bbox_v2" in g_info:
+                x1, y1, x2, y2 = _box_px(g_info["bbox_v1"], 0)
+                cv2.rectangle(out, (x1, y1), (x2, y2), (40, 220, 255), 2, cv2.LINE_AA)
+                cv2.putText(out, str(g_info.get("query", ""))[:28], (x1, max(14, y1 - 5)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.38, (40, 220, 255), 1, cv2.LINE_AA)
+                bx1, by1, bx2, by2 = _box_px(g_info["bbox_v2"], v2_x0)
+                cv2.rectangle(out, (bx1, by1), (bx2, by2), (40, 220, 255), 2, cv2.LINE_AA)
+            if g_info.get("epipolar_line_v2"):
+                seg = g_info["epipolar_line_v2"]
+                p0 = (int(seg[0][0]) + v2_x0, int(seg[0][1]))
+                p1 = (int(seg[1][0]) + v2_x0, int(seg[1][1]))
+                cv2.line(out, p0, p1, (30, 255, 80), 2, cv2.LINE_AA)
+            if "center_v1_norm1000" in g_info and "center_v2_norm1000" in g_info:
+                cv2.circle(out, _pt_px(g_info["center_v1_norm1000"], 0), 5, (255, 165, 30), -1, cv2.LINE_AA)
+                cv2.circle(out, _pt_px(g_info["center_v2_norm1000"], v2_x0), 5, (255, 165, 30), -1, cv2.LINE_AA)
+            if "pt1_v1_norm1000" in g_info and "pt2_v1_norm1000" in g_info:
+                p1 = _pt_px(g_info["pt1_v1_norm1000"], 0)
+                p2 = _pt_px(g_info["pt2_v1_norm1000"], 0)
+                cv2.line(out, p1, p2, (255, 60, 200), 2, cv2.LINE_AA)
+                cv2.circle(out, p1, 5, (255, 60, 200), -1, cv2.LINE_AA)
+                cv2.circle(out, p2, 5, (255, 60, 200), -1, cv2.LINE_AA)
+            if "pinch_center_v2_norm1000" in g_info:
+                cv2.circle(out, _pt_px(g_info["pinch_center_v2_norm1000"], v2_x0), 6, (255, 60, 200), 2, cv2.LINE_AA)
+            return out
+
         def _on_turn(trace: TurnTrace, prompt_img: np.ndarray) -> None:
             Image.fromarray(prompt_img).save(ep_dir / f"turn_{trace.turn:02d}_obs.png")
+            if isinstance(trace.grounding_info, dict) and "bbox_v1" in trace.grounding_info:
+                g_img = _render_grounding_overlay(prompt_img, trace.grounding_info, render_size)
+                Image.fromarray(g_img).save(ep_dir / f"turn_{trace.turn:02d}_grounded.png")
             if rec is not None:
                 rec.phase = f"T{trace.turn}: {trace.action.upper()} | {trace.outcome_message[:48]}"
                 rec.add_frame(adapter.read_cameras(), tracker=tracker, repeat=10)
