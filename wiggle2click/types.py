@@ -154,8 +154,10 @@ class GUICommand:
     end_view1: Optional[list[float]] = None
     end_view2: Optional[list[float]] = None
     approach: ApproachMode = "direct"
+    z_offset_cm: float = 0.0
     gripper_state: Optional[GripperState] = None
     thought: str = ""
+    raw_reasoning: str = ""
     raw_text: str = ""
 
 
@@ -166,6 +168,7 @@ class StepFeedback:
     contact_triggered: bool = False
     contact_force_norm: float = 0.0
     applied_delta: Optional[np.ndarray] = None
+    gripper_width_m: Optional[float] = None
     info: dict = field(default_factory=dict)
 
 

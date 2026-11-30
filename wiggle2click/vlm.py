@@ -7,6 +7,7 @@ import base64
 import io
 import json
 import re
+import time
 from typing import Optional
 import cv2
 import numpy as np
@@ -16,24 +17,31 @@ from wiggle2click.geometry import pixels_to_norm1000
 from wiggle2click.types import CameraBatch, GUICommand, TrackingState
 
 
-SYSTEM_PROMPT = """You are a Robot-Use Agent operating a physical robot arm through a 2D Computer-Use GUI.
-You are shown two uncalibrated camera views side-by-side: VIEW 1 (left) and VIEW 2 (right).
-- Green crosshairs mark the robot's current tracked fingertip(s) or tool tip (like a desktop mouse cursor).
+SYSTEM_PROMPT = """You are a general-purpose Robot-Use Agent operating a robot arm through a 2D Computer-Use GUI.
+Every turn you see two uncalibrated RGB camera views side-by-side: VIEW 1 (left) and VIEW 2 (right).
 - Coordinates in EACH view independently use normalized integers in [0, 1000] x [0, 1000]:
-  (0, 0) is top-left of that view; (1000, 1000) is bottom-right of that view.
-- You DO NOT need 3D coordinates, camera calibration, or Euler angles. Simply click, pinch, or drag on both views!
+  (0, 0) is top-left of that view; (1000, 1000) is bottom-right of that view. Grid lines mark 200, 400, 600, 800.
+- The green crosshair (TCP) marks the robot gripper's current tip center; L and R dots mark the two parallel fingers (max jaw opening ~8 cm).
+- You do NOT need 3D coordinates, camera calibration, or Euler angles. Operate the robot strictly with 2D screen coordinates!
 
-Respond ONLY with a single JSON object matching one of these schemas:
-1. Move TCP/tool tip to a 3D point:
-   {"thought": "...", "action": "click", "view1": [u1, v1], "view2": [u2, v2]}
-2. Align 2-finger grasp (4-DoF position + yaw) around an object (optional approach="top" for overhead pre-grasp):
-   {"thought": "...", "action": "pinch", "view1": [[uL1, vL1], [uR1, vR1]], "view2": [[uL2, vL2], [uR2, vR2]], "approach": "top"}
-3. Drag from start to end (e.g. open drawer, push object):
-   {"thought": "...", "action": "drag", "start_view1": [u1, v1], "start_view2": [u2, v2], "end_view1": [u1, v1], "end_view2": [u2, v2]}
-4. Open or close gripper:
+Respond with a single JSON object (inside ```json ... ```) matching ONE of these 5 atomic GUI actions:
+1. Move gripper center (TCP) to the 3D point seen at [u1, v1] in VIEW 1 and [u2, v2] in VIEW 2 (orientation locked):
+   {"thought": "...", "action": "click", "view1": [u1, v1], "view2": [u2, v2], "approach": "top", "z_offset_cm": 0}
+   - "approach": "top" moves overhead first then descends vertically; "direct" moves straight there.
+   - "z_offset_cm": optional vertical offset in centimeters relative to the clicked point (+12 = 12 cm above it to lift/hover; -2 = 2 cm lower; 0 = exact point).
+2. Align both parallel fingers (4-DoF position + yaw rotation) onto two 2D contact points in each view:
+   {"thought": "...", "action": "pinch", "view1": [[uL1, vL1], [uR1, vR1]], "view2": [[uL2, vL2], [uR2, vR2]], "approach": "top", "z_offset_cm": 0}
+3. Drag linearly from a start point to an end point (orientation locked):
+   {"thought": "...", "action": "drag", "start_view1": [u1, v1], "start_view2": [u2, v2], "end_view1": [u1, v1], "end_view2": [u2, v2], "z_offset_cm": 0}
+4. Open or close the gripper (returns measured finger gap in cm so you can verify whether an object is grasped):
    {"thought": "...", "action": "gripper", "state": "open"}   // or "close"
-5. Finish task:
+5. Declare task complete (ONLY after visually verifying completion in the latest image):
    {"thought": "...", "action": "done"}
+
+General operating principles:
+- Ensure your VIEW 1 and VIEW 2 coordinates refer to the SAME physical 3D spot. If rejected by the epipolar check, a red line appears in VIEW 2: re-click along that red line.
+- To pick up and move an object: move open gripper onto a graspable part (if an object is wider than 8 cm, grasp one thin wall/edge rather than spanning the full width) -> close gripper -> verify grasp & lift upward (e.g., click with z_offset_cm: 12) -> move above destination (z_offset_cm: 10) -> lower (z_offset_cm: 2) -> open gripper.
+- Each turn you receive a fresh image after execution: visually inspect the outcome and adjust if a grasp or placement missed.
 """
 
 
@@ -83,21 +91,40 @@ def render_cursor_overlay(
         cv2.putText(img, label, (x + 9, y - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 0, 0), 2, cv2.LINE_AA)
         cv2.putText(img, label, (x + 9, y - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.42, color, 1, cv2.LINE_AA)
 
+    def _draw_dot(img: np.ndarray, pt: np.ndarray, color: tuple[int, int, int], label: str) -> None:
+        x, y = int(round(pt[0])), int(round(pt[1]))
+        cv2.circle(img, (x, y), 5, (0, 0, 0), -1, cv2.LINE_AA)
+        cv2.circle(img, (x, y), 3, color, -1, cv2.LINE_AA)
+        cv2.putText(img, label, (x + 6, y - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (0, 0, 0), 2, cv2.LINE_AA)
+        cv2.putText(img, label, (x + 6, y - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.36, color, 1, cv2.LINE_AA)
+
     m = state.pixels.shape[0]
     if m == 4:
         if state.visibility[0] > 0.2:
-            _draw_crosshair(im1, state.pixels[0:2], (40, 235, 90), "TIP")
+            _draw_crosshair(im1, state.pixels[0:2], (40, 235, 90), "TCP")
         if state.visibility[2] > 0.2:
-            _draw_crosshair(im2, state.pixels[2:4] * scale2, (40, 235, 90), "TIP")
-    elif m == 8:
+            _draw_crosshair(im2, state.pixels[2:4] * scale2, (40, 235, 90), "TCP")
+    elif m in (8, 12):
+        v2_off = 4 if m == 8 else 6
+        tcp4 = state.tcp_pixels()
+        tcp_vis = state.tcp_visibility()
         if state.visibility[0] > 0.2:
-            _draw_crosshair(im1, state.pixels[0:2], (40, 235, 90), "L")
+            _draw_dot(im1, state.pixels[0:2], (40, 235, 90), "L")
         if state.visibility[2] > 0.2:
-            _draw_crosshair(im1, state.pixels[2:4], (40, 200, 255), "R")
-        if state.visibility[4] > 0.2:
-            _draw_crosshair(im2, state.pixels[4:6] * scale2, (40, 235, 90), "L")
-        if state.visibility[6] > 0.2:
-            _draw_crosshair(im2, state.pixels[6:8] * scale2, (40, 200, 255), "R")
+            _draw_dot(im1, state.pixels[2:4], (40, 200, 255), "R")
+        if m == 12 and state.visibility[4] > 0.2:
+            _draw_dot(im1, state.pixels[4:6], (255, 220, 40), "W")
+        if tcp_vis[0] > 0.15:
+            _draw_crosshair(im1, tcp4[0:2], (40, 245, 90), "TCP")
+
+        if state.visibility[v2_off] > 0.2:
+            _draw_dot(im2, state.pixels[v2_off:v2_off + 2] * scale2, (40, 235, 90), "L")
+        if state.visibility[v2_off + 2] > 0.2:
+            _draw_dot(im2, state.pixels[v2_off + 2:v2_off + 4] * scale2, (40, 200, 255), "R")
+        if m == 12 and state.visibility[v2_off + 4] > 0.2:
+            _draw_dot(im2, state.pixels[v2_off + 4:v2_off + 6] * scale2, (255, 220, 40), "W")
+        if tcp_vis[2] > 0.15:
+            _draw_crosshair(im2, tcp4[2:4] * scale2, (40, 245, 90), "TCP")
 
     # Draw epipolar guidance line on View 2 if previous click was rejected as cross-view hallucination
     if epipolar_line_v2 is not None:
@@ -120,20 +147,36 @@ def render_cursor_overlay(
     return np.concatenate([im1, sep, im2], axis=1)
 
 
-def parse_gui_command(text: str) -> GUICommand:
+def parse_gui_command(text: str, raw_reasoning: str = "") -> GUICommand:
     """Robustly parse a JSON GUICommand emitted by a VLM / CUA (handles markdown fences & <think>)."""
     cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
     thought_match = re.search(r"<think>(.*?)</think>", text, flags=re.DOTALL)
     thought_prefix = thought_match.group(1).strip() if thought_match else ""
+    full_reasoning = (raw_reasoning or thought_prefix).strip()
 
-    # Extract JSON block
-    match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
-    if not match:
-        raise ValueError(f"No JSON object found in VLM response: {text[:200]!r}")
-    data = json.loads(match.group(0))
+    # Extract last valid JSON object (preferring fenced json blocks)
+    data = None
+    for blob in (cleaned, text):
+        if data is not None:
+            break
+        for pat in (r"```(?:json)?\s*(\{.*?\})\s*```", r"(\{.*\})"):
+            for m in reversed(list(re.finditer(pat, blob, flags=re.DOTALL))):
+                cand = re.sub(r",\s*([\}\]])", r"\1", m.group(1))
+                try:
+                    parsed = json.loads(cand)
+                    if isinstance(parsed, dict) and "action" in parsed:
+                        data = parsed
+                        break
+                except Exception:
+                    continue
+            if data is not None:
+                break
+    if data is None:
+        raise ValueError(f"No valid GUI JSON object found in VLM response: {text[-240:]!r}")
 
     action = str(data.get("action", "")).lower().strip()
-    thought = str(data.get("thought", thought_prefix))
+    thought = str(data.get("thought", "") or thought_prefix)
+    z_offset_cm = float(np.clip(float(data.get("z_offset_cm", 0.0) or 0.0), -10.0, 25.0))
 
     if action == "click":
         return GUICommand(
@@ -141,7 +184,9 @@ def parse_gui_command(text: str) -> GUICommand:
             view1=[float(v) for v in data["view1"]],
             view2=[float(v) for v in data["view2"]],
             approach=str(data.get("approach", "direct")).lower(),  # type: ignore[arg-type]
+            z_offset_cm=z_offset_cm,
             thought=thought,
+            raw_reasoning=full_reasoning,
             raw_text=text,
         )
     if action == "pinch":
@@ -150,7 +195,9 @@ def parse_gui_command(text: str) -> GUICommand:
             pinch_view1=[[float(x) for x in pt] for pt in data["view1"]],
             pinch_view2=[[float(x) for x in pt] for pt in data["view2"]],
             approach=str(data.get("approach", "top")).lower(),  # type: ignore[arg-type]
+            z_offset_cm=z_offset_cm,
             thought=thought,
+            raw_reasoning=full_reasoning,
             raw_text=text,
         )
     if action == "drag":
@@ -160,14 +207,22 @@ def parse_gui_command(text: str) -> GUICommand:
             start_view2=[float(v) for v in data["start_view2"]],
             end_view1=[float(v) for v in data["end_view1"]],
             end_view2=[float(v) for v in data["end_view2"]],
+            z_offset_cm=z_offset_cm,
             thought=thought,
+            raw_reasoning=full_reasoning,
             raw_text=text,
         )
     if action == "gripper":
         state = str(data.get("state", "close")).lower()
-        return GUICommand(action="gripper", gripper_state=state, thought=thought, raw_text=text)  # type: ignore[arg-type]
+        return GUICommand(
+            action="gripper",
+            gripper_state=("open" if "open" in state else "close"),
+            thought=thought,
+            raw_reasoning=full_reasoning,
+            raw_text=text,
+        )
     if action == "done":
-        return GUICommand(action="done", thought=thought, raw_text=text)
+        return GUICommand(action="done", thought=thought, raw_reasoning=full_reasoning, raw_text=text)
     raise ValueError(f"Unknown GUI action {action!r} in response: {data}")
 
 
@@ -195,8 +250,8 @@ class BaseGUIAgent(ABC):
 
 class OpenAICompatibleGUIAgent(BaseGUIAgent):
     """Works out-of-the-box with:
-    - Local vLLM / SGLang serving Qwen2.5-VL, Qwen3-VL, UI-TARS, InternVL on 8xH100
-    - OpenAI API (GPT-4o / GPT-5 / Operator)
+    - Local vLLM / SGLang serving Qwen3.5-VL, Qwen3.8, Qwen2.5-VL, UI-TARS, InternVL
+    - OpenAI API (GPT-4o / GPT-5 / GPT-6)
     """
 
     def __init__(
@@ -205,18 +260,37 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         base_url: Optional[str] = None,
         api_key: Optional[str] = None,
         temperature: float = 0.0,
-        max_tokens: int = 512,
+        max_tokens: int = 2048,
+        enable_thinking: Optional[bool] = None,
         extra_body: Optional[dict] = None,
         system_prompt: Optional[str] = None,
+        timeout: float = 180.0,
     ):
         from openai import OpenAI  # type: ignore
 
         self.model = model
         self.temperature = temperature
         self.max_tokens = max_tokens
+        self.enable_thinking = enable_thinking
         self.extra_body = extra_body
         self.system_prompt = system_prompt or SYSTEM_PROMPT
+        self.timeout = timeout
         self.client = OpenAI(base_url=base_url, api_key=api_key or "EMPTY")
+        self.last_vlm_time_s: float = 0.0
+        self.last_prompt_text: str = ""
+        self.last_raw_reasoning: str = ""
+        self.last_raw_content: str = ""
+
+    @staticmethod
+    def _extract_reasoning(msg) -> str:
+        extra = getattr(msg, "model_extra", None) or {}
+        return str(
+            getattr(msg, "reasoning", None)
+            or getattr(msg, "reasoning_content", None)
+            or extra.get("reasoning")
+            or extra.get("reasoning_content")
+            or ""
+        ).strip()
 
     def predict(
         self,
@@ -227,32 +301,81 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         state: Optional[TrackingState] = None,
     ) -> GUICommand:
         b64 = _encode_image_b64(prompt_image)
-        hist_str = "\n".join(f"- {h}" for h in history[-8:]) if history else "(none yet)"
+        hist_str = "\n".join(f"- {h}" for h in history[-10:]) if history else "(none yet — initial observation)"
+
+        cursor_info = ""
+        if batch is not None and state is not None:
+            tcp4 = state.tcp_pixels()
+            c1 = pixels_to_norm1000(tcp4[0:2], batch.shape1)
+            c2 = pixels_to_norm1000(tcp4[2:4], batch.shape2)
+            cursor_info = (
+                f"Current gripper TCP cursor: VIEW 1 = [{int(round(c1[0]))}, {int(round(c1[1]))}], "
+                f"VIEW 2 = [{int(round(c2[0]))}, {int(round(c2[1]))}] (in [0..1000]).\n"
+            )
+
         user_text = (
             f"Task instruction: {instruction}\n"
+            f"{cursor_info}"
             f"Execution history:\n{hist_str}\n"
-            "Emit the next 2D GUI JSON command."
+            "Look carefully at the latest dual-view image and emit the single next 2D GUI JSON action."
         )
-        kwargs: dict = dict(
-            model=self.model,
-            temperature=self.temperature,
-            max_tokens=self.max_tokens,
-            messages=[
-                {"role": "system", "content": self.system_prompt},
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": user_text},
-                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
-                    ],
-                },
-            ],
-        )
-        if self.extra_body:
-            kwargs["extra_body"] = self.extra_body
-        resp = self.client.chat.completions.create(**kwargs)
-        text = resp.choices[0].message.content or ""
-        return parse_gui_command(text)
+        self.last_prompt_text = user_text
+
+        messages = [
+            {"role": "system", "content": self.system_prompt},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": user_text},
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+                ],
+            },
+        ]
+
+        attempts = [self.enable_thinking, False] if self.enable_thinking is True else [self.enable_thinking]
+        t0 = time.time()
+        saved_reasoning = ""
+        last_err: Optional[Exception] = None
+        last_content = ""
+
+        for think_flag in attempts:
+            kwargs: dict = dict(
+                model=self.model,
+                temperature=self.temperature,
+                max_tokens=(self.max_tokens if think_flag is not False else min(512, self.max_tokens)),
+                messages=messages,
+                timeout=self.timeout,
+            )
+            eb = dict(self.extra_body) if self.extra_body else {}
+            if think_flag is not None:
+                ctk = dict(eb.get("chat_template_kwargs", {}))
+                ctk["enable_thinking"] = think_flag
+                eb["chat_template_kwargs"] = ctk
+            if eb:
+                kwargs["extra_body"] = eb
+
+            resp = self.client.chat.completions.create(**kwargs)
+            msg = resp.choices[0].message
+            content = (msg.content or "").strip()
+            reasoning = self._extract_reasoning(msg)
+            if reasoning and not saved_reasoning:
+                saved_reasoning = reasoning
+            last_content = content
+
+            try:
+                cmd = parse_gui_command(content or reasoning, raw_reasoning=saved_reasoning or reasoning)
+                self.last_vlm_time_s = time.time() - t0
+                self.last_raw_reasoning = cmd.raw_reasoning
+                self.last_raw_content = content
+                return cmd
+            except Exception as exc:
+                last_err = exc
+                continue
+
+        self.last_vlm_time_s = time.time() - t0
+        self.last_raw_reasoning = saved_reasoning
+        self.last_raw_content = last_content
+        raise ValueError(f"Failed to parse GUI command ({last_err}); raw_content={last_content[-200:]!r}")
 
 
 class AnthropicGUIAgent(BaseGUIAgent):

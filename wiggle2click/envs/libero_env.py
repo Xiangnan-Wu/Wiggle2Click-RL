@@ -85,6 +85,7 @@ class LiberoEnvAdapter(RobotEnv):
         self._last_obs: Optional[dict] = None
         self._rot_ref: Optional[np.ndarray] = None
         self.step_count = 0
+        self.sim_steps = 0
 
     @property
     def sim(self):
@@ -98,6 +99,7 @@ class LiberoEnvAdapter(RobotEnv):
             self._last_obs = self.env.set_init_state(np.asarray(init_state, dtype=np.float64))
         self._gripper_cmd = -1.0
         self.step_count = 0
+        self.sim_steps = 0
         self._rot_ref = self._ee_rotmat()
         # Let contacts settle under level orientation hold
         for _ in range(8):
@@ -140,6 +142,16 @@ class LiberoEnvAdapter(RobotEnv):
             [grip],
         ])
         self._last_obs, _, _, _ = self.env.step(np.clip(act, -1.0, 1.0))
+        self.sim_steps += 1
+
+    def gripper_opening_m(self) -> Optional[float]:
+        """Proprioceptive parallel-jaw finger gap in meters (standard Franka joint sensor)."""
+        if self._last_obs is None or "robot0_gripper_qpos" not in self._last_obs:
+            return None
+        q = np.asarray(self._last_obs["robot0_gripper_qpos"], dtype=np.float64).ravel()
+        if q.size >= 2:
+            return float(abs(q[0] - q[1]))
+        return None
 
     def move_delta(self, delta: np.ndarray) -> StepFeedback:
         """Apply accurate Cartesian delta while actively holding gripper orientation level."""
@@ -202,7 +214,7 @@ class LiberoEnvAdapter(RobotEnv):
             self._rot_ref = self._ee_rotmat()
         for _ in range(18):
             self._inner_step(hold_pos, self._rot_ref, self._gripper_cmd)
-        return StepFeedback(contact_triggered=False)
+        return StepFeedback(contact_triggered=False, gripper_width_m=self.gripper_opening_m())
 
     def is_success(self) -> bool:
         if hasattr(self.env, "check_success"):

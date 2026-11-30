@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Optional
+from dataclasses import asdict, dataclass, field
+from typing import Callable, Optional
 import numpy as np
 
 from wiggle2click.discovery import (
     DiscoveryConfig,
     self_discover_fingertips,
+    self_discover_hand_keypoints,
     self_discover_tcp,
     self_discover_tool_tip,
 )
@@ -18,12 +19,14 @@ from wiggle2click.geometry import (
     compute_epipolar_line_view2,
     compute_hover_target,
     epipolar_consistency_check,
+    estimate_hand_lever_arms,
     extract_tcp_jacobian_4x3,
     norm1000_to_pixels,
+    pixels_to_norm1000,
     resolve_pinch_symmetry,
 )
 from wiggle2click.servo import BroydenServoConfig, WeightedBroydenServo
-from wiggle2click.tracker import BaseMultiViewTracker, LucasKanadeTracker, RigidHandFlowTracker
+from wiggle2click.tracker import BaseMultiViewTracker, LucasKanadeTracker, RigidHandFlowTracker, SAM2HandMaskTracker
 from wiggle2click.types import CameraBatch, GUICommand, ServoOutcome, TrackingState
 from wiggle2click.vlm import BaseGUIAgent, render_cursor_overlay
 
@@ -33,16 +36,45 @@ class WiggleToClickConfig:
     """Top-level agent configuration."""
 
     dof: int = 4                           # 3 (TCP / tool tip), 4 (x, y, z, yaw), or 6 (full 6-DoF)
-    mode: str = "fingertips"               # "fingertips" (bare gripper) or "tool_tip" (taped unknown tool)
+    mode: str = "fingertips"               # "fingertips", "hand_keypoints", "tcp", or "tool_tip"
     max_vlm_turns: int = 12
     tau_epi: float = 0.28                  # zero-calib SVD epipolar hallucination threshold
     hover_meters: float = 0.08             # camera-agnostic vertical pre-grasp offset via J[:, 2]
+    unocclude_yaw_deg: float = 35.0        # wrist separation angle during hand_keypoints self-discovery
     enable_epipolar_check: bool = True
     enable_self_discovery: bool = True
     draw_coord_grid: bool = False
+    early_stop_on_success: bool = False    # stop turn loop immediately once simulator reports success
     probe: ProbeConfig = field(default_factory=ProbeConfig)
     servo: BroydenServoConfig = field(default_factory=BroydenServoConfig)
     discovery: DiscoveryConfig = field(default_factory=DiscoveryConfig)
+
+
+@dataclass
+class TurnTrace:
+    """Full auditable record of a single multi-turn CUA decision + physical execution."""
+
+    turn: int
+    prompt_text: str = ""
+    raw_reasoning: str = ""
+    raw_content: str = ""
+    thought: str = ""
+    action: str = ""
+    command: dict = field(default_factory=dict)
+    cursor_before_norm1000: dict = field(default_factory=dict)
+    cursor_after_norm1000: dict = field(default_factory=dict)
+    outcome_message: str = ""
+    converged: bool = False
+    contact_triggered: bool = False
+    epipolar_rejected: bool = False
+    epipolar_residual: float = 0.0
+    servo_steps: int = 0
+    final_pixel_error: float = 0.0
+    reprobe_count: int = 0
+    vlm_time_s: float = 0.0
+    sim_steps_after: int = 0
+    is_success_after: bool = False
+    parse_error: Optional[str] = None
 
 
 @dataclass
@@ -57,6 +89,7 @@ class EpisodeLog:
     commands: list[GUICommand] = field(default_factory=list)
     outcomes: list[ServoOutcome] = field(default_factory=list)
     history: list[str] = field(default_factory=list)
+    traces: list[TurnTrace] = field(default_factory=list)
     initial_jacobian: Optional[np.ndarray] = None
     final_jacobian: Optional[np.ndarray] = None
 
@@ -91,6 +124,7 @@ class WiggleToClickAgent:
         init_kpts: Optional[tuple[np.ndarray, np.ndarray]] = None,
     ) -> tuple[np.ndarray, TrackingState]:
         """Step 1: Self-Discover gripper/tool tips (0.2s) + Active Micro-Probe initial Jacobian (0.4s)."""
+        fg_masks = None
         if init_kpts is not None:
             kpts1, kpts2 = init_kpts
             init_batch = env.read_cameras()
@@ -105,6 +139,18 @@ class WiggleToClickAgent:
                 )
                 if isinstance(self.tracker, RigidHandFlowTracker):
                     self.tracker.hand_masks = hand_masks
+            elif self.config.mode == "hand_keypoints":
+                num_kpts = 3 if self.config.dof >= 6 else 2
+                wrist_off = 0.055 if self.config.dof >= 6 else 0.085
+                kpts1, kpts2, init_batch, fg_masks = self_discover_hand_keypoints(
+                    env,
+                    num_kpts=num_kpts,
+                    dof=self.config.dof,
+                    unocclude_yaw_deg=self.config.unocclude_yaw_deg,
+                    wrist_offset_m=wrist_off,
+                    config=self.config.discovery,
+                    return_masks=True,
+                )
             else:
                 kpts1, kpts2, init_batch = self_discover_fingertips(
                     env, config=self.config.discovery
@@ -113,7 +159,10 @@ class WiggleToClickAgent:
             init_batch = env.read_cameras()
             kpts1, kpts2 = np.zeros((1, 2)), np.zeros((1, 2))
 
-        self.tracker.initialize(init_batch, kpts1, kpts2)
+        if isinstance(self.tracker, SAM2HandMaskTracker):
+            self.tracker.initialize(init_batch, kpts1, kpts2, fg_masks=fg_masks)
+        else:
+            self.tracker.initialize(init_batch, kpts1, kpts2)
         # Wire substep frame streaming into LiberoEnvAdapter / WildCamWrapper if present
         target_adapter = getattr(env, "adapter", env)
         if hasattr(target_adapter, "on_substep_callback") and isinstance(self.tracker, RigidHandFlowTracker):
@@ -134,6 +183,10 @@ class WiggleToClickAgent:
             assert cmd.gripper_state is not None
             fb = env.set_gripper(cmd.gripper_state)
             self.state = self.tracker.update(env.read_cameras())
+            gap_str = ""
+            if fb.gripper_width_m is not None:
+                gap_cm = fb.gripper_width_m * 100.0
+                gap_str = f" (measured finger gap = {gap_cm:.2f} cm)"
             return (
                 ServoOutcome(
                     converged=True,
@@ -141,21 +194,23 @@ class WiggleToClickAgent:
                     steps_taken=1,
                     final_pixel_error=0.0,
                     reprobe_count=0,
-                    message=f"Gripper set to {cmd.gripper_state}.",
+                    message=f"Gripper set to {cmd.gripper_state}{gap_str}.",
                 ),
                 None,
                 None,
             )
 
+        z_off_m = float(np.clip(cmd.z_offset_cm, -10.0, 25.0)) / 100.0
+
         if cmd.action == "click":
             assert cmd.view1 is not None and cmd.view2 is not None
             u1 = norm1000_to_pixels(cmd.view1, batch.shape1)
             u2 = norm1000_to_pixels(cmd.view2, batch.shape2)
-            u_target_tcp = np.concatenate([u1, u2])
+            u_target_raw = np.concatenate([u1, u2])
 
             if self.config.enable_epipolar_check:
                 epi = epipolar_consistency_check(
-                    self.J, u_target_tcp - self.state.tcp_pixels(), tau_epi=self.config.tau_epi
+                    self.J, u_target_raw - self.state.tcp_pixels(), tau_epi=self.config.tau_epi
                 )
                 if not epi.is_consistent:
                     line_v2 = compute_epipolar_line_view2(
@@ -166,7 +221,7 @@ class WiggleToClickAgent:
                             converged=False,
                             contact_triggered=False,
                             steps_taken=0,
-                            final_pixel_error=float(np.linalg.norm(u_target_tcp - self.state.tcp_pixels())),
+                            final_pixel_error=float(np.linalg.norm(u_target_raw - self.state.tcp_pixels())),
                             reprobe_count=0,
                             epipolar_rejected=True,
                             epipolar_residual=epi.residual,
@@ -179,10 +234,12 @@ class WiggleToClickAgent:
                         u1,
                     )
 
+            J_tcp = extract_tcp_jacobian_4x3(self.J)
+            u_target_tcp = u_target_raw + z_off_m * J_tcp[:, 2]
+
             total_steps = 0
             total_reprobes = 0
-            if cmd.approach == "top" and self.config.hover_meters > 0.0:
-                J_tcp = extract_tcp_jacobian_4x3(self.J)
+            if cmd.approach == "top" and self.config.hover_meters > 0.0 and z_off_m < self.config.hover_meters:
                 u_hover = compute_hover_target(u_target_tcp, J_tcp, hover_meters=self.config.hover_meters)
                 self.J, self.state, hover_out = self.servo.servo_to_target(
                     env, self.tracker, self.J, u_hover, tcp_only=True
@@ -201,40 +258,65 @@ class WiggleToClickAgent:
             assert cmd.pinch_view1 is not None and cmd.pinch_view2 is not None
             pts1 = [norm1000_to_pixels(pt, batch.shape1) for pt in cmd.pinch_view1]
             pts2 = [norm1000_to_pixels(pt, batch.shape2) for pt in cmd.pinch_view2]
-            u_target_full = np.concatenate([*pts1, *pts2])
-            u_target_full = resolve_pinch_symmetry(self.state.pixels, u_target_full)
-
-            # Check epipolar consistency of pinch center BEFORE moving
-            u_target_tcp = np.concatenate([
+            u_target_tcp_raw = np.concatenate([
                 0.5 * (pts1[0] + pts1[1]),
                 0.5 * (pts2[0] + pts2[1]),
             ])
+
+            # Check epipolar consistency of pinch center BEFORE moving
             if self.config.enable_epipolar_check:
                 epi = epipolar_consistency_check(
-                    self.J, u_target_tcp - self.state.tcp_pixels(), tau_epi=self.config.tau_epi
+                    self.J, u_target_tcp_raw - self.state.tcp_pixels(), tau_epi=self.config.tau_epi
                 )
                 if not epi.is_consistent:
                     line_v2 = compute_epipolar_line_view2(
-                        self.state.tcp_pixels(), u_target_tcp[0:2], epi.null_vector, batch.shape2
+                        self.state.tcp_pixels(), u_target_tcp_raw[0:2], epi.null_vector, batch.shape2
                     )
                     return (
                         ServoOutcome(
                             converged=False,
                             contact_triggered=False,
                             steps_taken=0,
-                            final_pixel_error=float(np.linalg.norm(u_target_tcp - self.state.tcp_pixels())),
+                            final_pixel_error=float(np.linalg.norm(u_target_tcp_raw - self.state.tcp_pixels())),
                             reprobe_count=0,
                             epipolar_rejected=True,
                             epipolar_residual=epi.residual,
-                            message=f"Epipolar check rejected cross-view pinch (residual={epi.residual:.2f}).",
+                            message=(
+                                f"Epipolar check rejected cross-view pinch (residual={epi.residual:.2f} > "
+                                f"{self.config.tau_epi:.2f}). Re-click View 2 along the red epipolar line."
+                            ),
                         ),
                         line_v2,
-                        u_target_tcp[0:2],
+                        u_target_tcp_raw[0:2],
                     )
+
+            # Enforce physical rigid finger span if the VLM clicked a span incompatible with the open jaw width
+            if self.state.pixels.shape[0] == 8 and len(pts1) == 2 and len(pts2) == 2:
+                J_tcp = extract_tcp_jacobian_4x3(self.J)
+                L_f, _ = estimate_hand_lever_arms(J_tcp, self.state)
+                d_px = np.concatenate([pts1[1] - pts1[0], pts2[1] - pts2[0]])
+                d_3d = np.linalg.lstsq(J_tcp, d_px, rcond=None)[0]
+                half_span_3d = 0.5 * float(np.linalg.norm(d_3d[:2]))
+                if half_span_3d > 1e-4 and (half_span_3d < 0.65 * L_f or half_span_3d > 1.45 * L_f):
+                    dxy_unit = d_3d[:2] / (float(np.linalg.norm(d_3d[:2])) + 1e-9)
+                    span_4 = J_tcp @ np.array([dxy_unit[0] * L_f, dxy_unit[1] * L_f, 0.0], dtype=np.float64)
+                    u_target_full = np.concatenate([
+                        u_target_tcp_raw[0:2] - span_4[0:2],
+                        u_target_tcp_raw[0:2] + span_4[0:2],
+                        u_target_tcp_raw[2:4] - span_4[2:4],
+                        u_target_tcp_raw[2:4] + span_4[2:4],
+                    ])
+                else:
+                    u_target_full = np.concatenate([*pts1, *pts2])
+            else:
+                u_target_full = np.concatenate([*pts1, *pts2])
+
+            u_target_full = u_target_full + z_off_m * self.J[:, 2]
+            u_target_full = resolve_pinch_symmetry(self.state.pixels, u_target_full)
 
             total_steps = 0
             total_reprobes = 0
-            if cmd.approach == "top" and self.config.hover_meters > 0.0:
+            if cmd.approach == "top" and self.config.hover_meters > 0.0 and z_off_m < self.config.hover_meters:
                 u_hover = compute_hover_target(u_target_full, self.J, hover_meters=self.config.hover_meters)
                 self.J, self.state, hover_out = self.servo.servo_to_target(
                     env, self.tracker, self.J, u_hover, tcp_only=(self.state.pixels.shape[0] == 4)
@@ -256,14 +338,43 @@ class WiggleToClickAgent:
                 cmd.start_view1 is not None and cmd.start_view2 is not None
                 and cmd.end_view1 is not None and cmd.end_view2 is not None
             )
-            u_start = np.concatenate([
-                norm1000_to_pixels(cmd.start_view1, batch.shape1),
-                norm1000_to_pixels(cmd.start_view2, batch.shape2),
-            ])
-            u_end = np.concatenate([
-                norm1000_to_pixels(cmd.end_view1, batch.shape1),
-                norm1000_to_pixels(cmd.end_view2, batch.shape2),
-            ])
+            s1 = norm1000_to_pixels(cmd.start_view1, batch.shape1)
+            s2 = norm1000_to_pixels(cmd.start_view2, batch.shape2)
+            e1 = norm1000_to_pixels(cmd.end_view1, batch.shape1)
+            e2 = norm1000_to_pixels(cmd.end_view2, batch.shape2)
+            u_start_raw = np.concatenate([s1, s2])
+            u_end_raw = np.concatenate([e1, e2])
+
+            if self.config.enable_epipolar_check:
+                for label, u_pt, u1_pt in (("drag start", u_start_raw, s1), ("drag end", u_end_raw, e1)):
+                    epi = epipolar_consistency_check(
+                        self.J, u_pt - self.state.tcp_pixels(), tau_epi=self.config.tau_epi
+                    )
+                    if not epi.is_consistent:
+                        line_v2 = compute_epipolar_line_view2(
+                            self.state.tcp_pixels(), u1_pt, epi.null_vector, batch.shape2
+                        )
+                        return (
+                            ServoOutcome(
+                                converged=False,
+                                contact_triggered=False,
+                                steps_taken=0,
+                                final_pixel_error=float(np.linalg.norm(u_pt - self.state.tcp_pixels())),
+                                reprobe_count=0,
+                                epipolar_rejected=True,
+                                epipolar_residual=epi.residual,
+                                message=(
+                                    f"Epipolar check rejected cross-view {label} (residual={epi.residual:.2f} > "
+                                    f"{self.config.tau_epi:.2f}). Re-click View 2 along the red epipolar line."
+                                ),
+                            ),
+                            line_v2,
+                            u1_pt,
+                        )
+
+            J_tcp = extract_tcp_jacobian_4x3(self.J)
+            u_start = u_start_raw + z_off_m * J_tcp[:, 2]
+            u_end = u_end_raw + z_off_m * J_tcp[:, 2]
             self.J, self.state, out1 = self.servo.servo_to_target(
                 env, self.tracker, self.J, u_start, tcp_only=True
             )
@@ -285,6 +396,7 @@ class WiggleToClickAgent:
         env,
         instruction: str,
         init_kpts: Optional[tuple[np.ndarray, np.ndarray]] = None,
+        on_turn_callback: Optional[Callable[[TurnTrace, np.ndarray], None]] = None,
     ) -> EpisodeLog:
         """Execute a complete multi-turn task episode from raw uncalibrated cameras."""
         log = EpisodeLog(instruction=instruction)
@@ -293,11 +405,22 @@ class WiggleToClickAgent:
 
         epipolar_line_v2 = None
         last_click_v1 = None
+        target_adapter = getattr(env, "adapter", env)
+
+        def _cursor_norm(batch_cur: CameraBatch, st_cur: TrackingState) -> dict:
+            tcp4 = st_cur.tcp_pixels()
+            c1 = pixels_to_norm1000(tcp4[0:2], batch_cur.shape1)
+            c2 = pixels_to_norm1000(tcp4[2:4], batch_cur.shape2)
+            return {
+                "view1": [round(float(c1[0]), 1), round(float(c1[1]), 1)],
+                "view2": [round(float(c2[0]), 1), round(float(c2[1]), 1)],
+            }
 
         for turn in range(self.config.max_vlm_turns):
             batch = env.read_cameras()
             assert self.state is not None
             self.state = self.tracker.update(batch)
+            cursor_before = _cursor_norm(batch, self.state)
             prompt_img = render_cursor_overlay(
                 batch,
                 self.state,
@@ -306,14 +429,64 @@ class WiggleToClickAgent:
                 draw_grid=self.config.draw_coord_grid,
             )
 
-            cmd = self.vlm.predict(
-                prompt_img, instruction, log.history, batch=batch, state=self.state
-            )
+            try:
+                cmd = self.vlm.predict(
+                    prompt_img, instruction, log.history, batch=batch, state=self.state
+                )
+            except Exception as exc:
+                log.turns = turn + 1
+                err_msg = f"Format error: {exc}. Output ONLY one valid JSON action object."
+                log.history.append(f"Turn {turn + 1} [PARSE_ERROR]: {err_msg}")
+                trace = TurnTrace(
+                    turn=turn + 1,
+                    prompt_text=str(getattr(self.vlm, "last_prompt_text", "")),
+                    raw_reasoning=str(getattr(self.vlm, "last_raw_reasoning", "")),
+                    raw_content=str(getattr(self.vlm, "last_raw_content", "")),
+                    action="parse_error",
+                    cursor_before_norm1000=cursor_before,
+                    cursor_after_norm1000=cursor_before,
+                    outcome_message=err_msg,
+                    vlm_time_s=round(float(getattr(self.vlm, "last_vlm_time_s", 0.0)), 2),
+                    sim_steps_after=int(getattr(target_adapter, "sim_steps", 0)),
+                    is_success_after=bool(env.is_success()) if hasattr(env, "is_success") else False,
+                    parse_error=str(exc),
+                )
+                log.traces.append(trace)
+                if on_turn_callback is not None:
+                    on_turn_callback(trace, prompt_img)
+                continue
+
             log.commands.append(cmd)
             log.turns = turn + 1
 
+            cmd_dict = {
+                k: v
+                for k, v in asdict(cmd).items()
+                if k not in ("raw_text", "raw_reasoning") and v is not None
+            }
+
             if cmd.action == "done":
                 log.history.append("Agent signaled DONE.")
+                done_ok = bool(env.is_success()) if hasattr(env, "is_success") else False
+                trace = TurnTrace(
+                    turn=turn + 1,
+                    prompt_text=str(getattr(self.vlm, "last_prompt_text", "")),
+                    raw_reasoning=cmd.raw_reasoning,
+                    raw_content=cmd.raw_text,
+                    thought=cmd.thought,
+                    action="done",
+                    command=cmd_dict,
+                    cursor_before_norm1000=cursor_before,
+                    cursor_after_norm1000=cursor_before,
+                    outcome_message="Agent signaled DONE.",
+                    converged=True,
+                    vlm_time_s=round(float(getattr(self.vlm, "last_vlm_time_s", 0.0)), 2),
+                    sim_steps_after=int(getattr(target_adapter, "sim_steps", 0)),
+                    is_success_after=done_ok,
+                )
+                log.traces.append(trace)
+                if on_turn_callback is not None:
+                    on_turn_callback(trace, prompt_img)
                 break
 
             outcome, epipolar_line_v2, last_click_v1 = self.execute_command(env, cmd, batch)
@@ -322,7 +495,50 @@ class WiggleToClickAgent:
             log.total_reprobes += outcome.reprobe_count
             if outcome.epipolar_rejected:
                 log.epipolar_rejections += 1
-            log.history.append(f"Turn {turn + 1} [{cmd.action}]: {outcome.message}")
+
+            batch_after = env.read_cameras()
+            cursor_after = _cursor_norm(batch_after, self.state)
+            is_ok = bool(env.is_success()) if hasattr(env, "is_success") else False
+
+            act_summary = f"{cmd.action}"
+            if cmd.action == "click":
+                act_summary += f"(v1={cmd.view1}, v2={cmd.view2}, z={cmd.z_offset_cm:+.0f}cm)"
+            elif cmd.action == "pinch":
+                act_summary += f"(v1={cmd.pinch_view1}, v2={cmd.pinch_view2}, z={cmd.z_offset_cm:+.0f}cm)"
+            elif cmd.action == "drag":
+                act_summary += f"(s1={cmd.start_view1}->e1={cmd.end_view1}, z={cmd.z_offset_cm:+.0f}cm)"
+            elif cmd.action == "gripper":
+                act_summary += f"({cmd.gripper_state})"
+            log.history.append(f"Turn {turn + 1} [{act_summary}]: {outcome.message}")
+
+            trace = TurnTrace(
+                turn=turn + 1,
+                prompt_text=str(getattr(self.vlm, "last_prompt_text", "")),
+                raw_reasoning=cmd.raw_reasoning,
+                raw_content=cmd.raw_text,
+                thought=cmd.thought,
+                action=cmd.action,
+                command=cmd_dict,
+                cursor_before_norm1000=cursor_before,
+                cursor_after_norm1000=cursor_after,
+                outcome_message=outcome.message,
+                converged=outcome.converged,
+                contact_triggered=outcome.contact_triggered,
+                epipolar_rejected=outcome.epipolar_rejected,
+                epipolar_residual=round(outcome.epipolar_residual, 4),
+                servo_steps=outcome.steps_taken,
+                final_pixel_error=round(outcome.final_pixel_error, 2),
+                reprobe_count=outcome.reprobe_count,
+                vlm_time_s=round(float(getattr(self.vlm, "last_vlm_time_s", 0.0)), 2),
+                sim_steps_after=int(getattr(target_adapter, "sim_steps", 0)),
+                is_success_after=is_ok,
+            )
+            log.traces.append(trace)
+            if on_turn_callback is not None:
+                on_turn_callback(trace, prompt_img)
+
+            if self.config.early_stop_on_success and is_ok:
+                break
 
         log.final_jacobian = None if self.J is None else self.J.copy()
         return log
