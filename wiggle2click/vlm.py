@@ -1,0 +1,376 @@
+"""Unified Computer-Use Agent (CUA) / VLM prompting, cursor overlay rendering, and model backends."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+import base64
+import io
+import json
+import re
+from typing import Optional
+import cv2
+import numpy as np
+from PIL import Image
+
+from wiggle2click.geometry import pixels_to_norm1000
+from wiggle2click.types import CameraBatch, GUICommand, TrackingState
+
+
+SYSTEM_PROMPT = """You are a Robot-Use Agent operating a physical robot arm through a 2D Computer-Use GUI.
+You are shown two uncalibrated camera views side-by-side: VIEW 1 (left) and VIEW 2 (right).
+- Green crosshairs mark the robot's current tracked fingertip(s) or tool tip (like a desktop mouse cursor).
+- Coordinates in EACH view independently use normalized integers in [0, 1000] x [0, 1000]:
+  (0, 0) is top-left of that view; (1000, 1000) is bottom-right of that view.
+- You DO NOT need 3D coordinates, camera calibration, or Euler angles. Simply click, pinch, or drag on both views!
+
+Respond ONLY with a single JSON object matching one of these schemas:
+1. Move TCP/tool tip to a 3D point:
+   {"thought": "...", "action": "click", "view1": [u1, v1], "view2": [u2, v2]}
+2. Align 2-finger grasp (4-DoF position + yaw) around an object (optional approach="top" for overhead pre-grasp):
+   {"thought": "...", "action": "pinch", "view1": [[uL1, vL1], [uR1, vR1]], "view2": [[uL2, vL2], [uR2, vR2]], "approach": "top"}
+3. Drag from start to end (e.g. open drawer, push object):
+   {"thought": "...", "action": "drag", "start_view1": [u1, v1], "start_view2": [u2, v2], "end_view1": [u1, v1], "end_view2": [u2, v2]}
+4. Open or close gripper:
+   {"thought": "...", "action": "gripper", "state": "open"}   // or "close"
+5. Finish task:
+   {"thought": "...", "action": "done"}
+"""
+
+
+def render_cursor_overlay(
+    batch: CameraBatch,
+    state: TrackingState,
+    epipolar_line_v2: Optional[tuple[tuple[int, int], tuple[int, int]]] = None,
+    last_click_v1: Optional[np.ndarray] = None,
+    draw_grid: bool = False,
+) -> np.ndarray:
+    """Render side-by-side dual-view image with crisp desktop-like cursor overlay on tracked tip(s)."""
+    im1 = batch.view1.copy()
+    im2 = batch.view2.copy()
+
+    # Resize view2 height to match view1 if needed
+    h1, w1 = im1.shape[:2]
+    h2, w2 = im2.shape[:2]
+    scale2 = 1.0
+    if h2 != h1:
+        scale2 = h1 / h2
+        im2 = cv2.resize(im2, (int(round(w2 * scale2)), h1), interpolation=cv2.INTER_LINEAR)
+
+    if draw_grid:
+        for img in (im1, im2):
+            hh, ww = img.shape[:2]
+            overlay = img.copy()
+            for tick in (200, 400, 600, 800):
+                tx = int(round(tick * (ww - 1) / 1000.0))
+                ty = int(round(tick * (hh - 1) / 1000.0))
+                cv2.line(overlay, (tx, 0), (tx, hh - 1), (255, 255, 255), 1)
+                cv2.line(overlay, (0, ty), (ww - 1, ty), (255, 255, 255), 1)
+            cv2.addWeighted(overlay, 0.28, img, 0.72, 0, img)
+            for tick in (200, 400, 600, 800):
+                tx = int(round(tick * (ww - 1) / 1000.0))
+                ty = int(round(tick * (hh - 1) / 1000.0))
+                cv2.putText(img, str(tick), (tx - 12, hh - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (0, 0, 0), 2, cv2.LINE_AA)
+                cv2.putText(img, str(tick), (tx - 12, hh - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (255, 255, 120), 1, cv2.LINE_AA)
+                cv2.putText(img, str(tick), (3, ty + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (0, 0, 0), 2, cv2.LINE_AA)
+                cv2.putText(img, str(tick), (3, ty + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (255, 255, 120), 1, cv2.LINE_AA)
+
+    def _draw_crosshair(img: np.ndarray, pt: np.ndarray, color: tuple[int, int, int], label: str) -> None:
+        x, y = int(round(pt[0])), int(round(pt[1]))
+        cv2.circle(img, (x, y), 7, (0, 0, 0), 2, cv2.LINE_AA)
+        cv2.circle(img, (x, y), 6, color, 2, cv2.LINE_AA)
+        cv2.line(img, (x - 12, y), (x + 12, y), color, 1, cv2.LINE_AA)
+        cv2.line(img, (x, y - 12), (x, y + 12), color, 1, cv2.LINE_AA)
+        cv2.putText(img, label, (x + 9, y - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 0, 0), 2, cv2.LINE_AA)
+        cv2.putText(img, label, (x + 9, y - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.42, color, 1, cv2.LINE_AA)
+
+    m = state.pixels.shape[0]
+    if m == 4:
+        if state.visibility[0] > 0.2:
+            _draw_crosshair(im1, state.pixels[0:2], (40, 235, 90), "TIP")
+        if state.visibility[2] > 0.2:
+            _draw_crosshair(im2, state.pixels[2:4] * scale2, (40, 235, 90), "TIP")
+    elif m == 8:
+        if state.visibility[0] > 0.2:
+            _draw_crosshair(im1, state.pixels[0:2], (40, 235, 90), "L")
+        if state.visibility[2] > 0.2:
+            _draw_crosshair(im1, state.pixels[2:4], (40, 200, 255), "R")
+        if state.visibility[4] > 0.2:
+            _draw_crosshair(im2, state.pixels[4:6] * scale2, (40, 235, 90), "L")
+        if state.visibility[6] > 0.2:
+            _draw_crosshair(im2, state.pixels[6:8] * scale2, (40, 200, 255), "R")
+
+    # Draw epipolar guidance line on View 2 if previous click was rejected as cross-view hallucination
+    if epipolar_line_v2 is not None:
+        p0 = (int(round(epipolar_line_v2[0][0] * scale2)), int(round(epipolar_line_v2[0][1] * scale2)))
+        p1 = (int(round(epipolar_line_v2[1][0] * scale2)), int(round(epipolar_line_v2[1][1] * scale2)))
+        cv2.line(im2, p0, p1, (255, 60, 60), 2, cv2.LINE_AA)
+        cv2.putText(im2, "Epipolar Line (click on red line)", (10, h1 - 12),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 60, 60), 1, cv2.LINE_AA)
+    if last_click_v1 is not None:
+        cx, cy = int(round(last_click_v1[0])), int(round(last_click_v1[1]))
+        cv2.circle(im1, (cx, cy), 6, (255, 60, 60), 2, cv2.LINE_AA)
+
+    # View banners
+    cv2.rectangle(im1, (0, 0), (110, 22), (20, 35, 60), -1)
+    cv2.putText(im1, "VIEW 1 (0..1000)", (6, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 255, 255), 1, cv2.LINE_AA)
+    cv2.rectangle(im2, (0, 0), (110, 22), (20, 35, 60), -1)
+    cv2.putText(im2, "VIEW 2 (0..1000)", (6, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 255, 255), 1, cv2.LINE_AA)
+
+    sep = np.full((h1, 4, 3), 240, dtype=np.uint8)
+    return np.concatenate([im1, sep, im2], axis=1)
+
+
+def parse_gui_command(text: str) -> GUICommand:
+    """Robustly parse a JSON GUICommand emitted by a VLM / CUA (handles markdown fences & <think>)."""
+    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+    thought_match = re.search(r"<think>(.*?)</think>", text, flags=re.DOTALL)
+    thought_prefix = thought_match.group(1).strip() if thought_match else ""
+
+    # Extract JSON block
+    match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+    if not match:
+        raise ValueError(f"No JSON object found in VLM response: {text[:200]!r}")
+    data = json.loads(match.group(0))
+
+    action = str(data.get("action", "")).lower().strip()
+    thought = str(data.get("thought", thought_prefix))
+
+    if action == "click":
+        return GUICommand(
+            action="click",
+            view1=[float(v) for v in data["view1"]],
+            view2=[float(v) for v in data["view2"]],
+            approach=str(data.get("approach", "direct")).lower(),  # type: ignore[arg-type]
+            thought=thought,
+            raw_text=text,
+        )
+    if action == "pinch":
+        return GUICommand(
+            action="pinch",
+            pinch_view1=[[float(x) for x in pt] for pt in data["view1"]],
+            pinch_view2=[[float(x) for x in pt] for pt in data["view2"]],
+            approach=str(data.get("approach", "top")).lower(),  # type: ignore[arg-type]
+            thought=thought,
+            raw_text=text,
+        )
+    if action == "drag":
+        return GUICommand(
+            action="drag",
+            start_view1=[float(v) for v in data["start_view1"]],
+            start_view2=[float(v) for v in data["start_view2"]],
+            end_view1=[float(v) for v in data["end_view1"]],
+            end_view2=[float(v) for v in data["end_view2"]],
+            thought=thought,
+            raw_text=text,
+        )
+    if action == "gripper":
+        state = str(data.get("state", "close")).lower()
+        return GUICommand(action="gripper", gripper_state=state, thought=thought, raw_text=text)  # type: ignore[arg-type]
+    if action == "done":
+        return GUICommand(action="done", thought=thought, raw_text=text)
+    raise ValueError(f"Unknown GUI action {action!r} in response: {data}")
+
+
+def _encode_image_b64(img_rgb: np.ndarray, fmt: str = "PNG") -> str:
+    pil = Image.fromarray(img_rgb)
+    buf = io.BytesIO()
+    pil.save(buf, format=fmt)
+    return base64.b64encode(buf.getvalue()).decode("utf-8")
+
+
+class BaseGUIAgent(ABC):
+    """Abstract interface for any Computer-Use Agent / VLM producing 2D GUICommands."""
+
+    @abstractmethod
+    def predict(
+        self,
+        prompt_image: np.ndarray,
+        instruction: str,
+        history: list[str],
+        batch: Optional[CameraBatch] = None,
+        state: Optional[TrackingState] = None,
+    ) -> GUICommand:
+        """Produce the next 2D GUI command given the cursor-annotated dual-view image."""
+
+
+class OpenAICompatibleGUIAgent(BaseGUIAgent):
+    """Works out-of-the-box with:
+    - Local vLLM / SGLang serving Qwen2.5-VL, Qwen3-VL, UI-TARS, InternVL on 8xH100
+    - OpenAI API (GPT-4o / GPT-5 / Operator)
+    """
+
+    def __init__(
+        self,
+        model: str = "Qwen/Qwen2.5-VL-7B-Instruct",
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+        temperature: float = 0.0,
+        max_tokens: int = 512,
+        extra_body: Optional[dict] = None,
+        system_prompt: Optional[str] = None,
+    ):
+        from openai import OpenAI  # type: ignore
+
+        self.model = model
+        self.temperature = temperature
+        self.max_tokens = max_tokens
+        self.extra_body = extra_body
+        self.system_prompt = system_prompt or SYSTEM_PROMPT
+        self.client = OpenAI(base_url=base_url, api_key=api_key or "EMPTY")
+
+    def predict(
+        self,
+        prompt_image: np.ndarray,
+        instruction: str,
+        history: list[str],
+        batch: Optional[CameraBatch] = None,
+        state: Optional[TrackingState] = None,
+    ) -> GUICommand:
+        b64 = _encode_image_b64(prompt_image)
+        hist_str = "\n".join(f"- {h}" for h in history[-8:]) if history else "(none yet)"
+        user_text = (
+            f"Task instruction: {instruction}\n"
+            f"Execution history:\n{hist_str}\n"
+            "Emit the next 2D GUI JSON command."
+        )
+        kwargs: dict = dict(
+            model=self.model,
+            temperature=self.temperature,
+            max_tokens=self.max_tokens,
+            messages=[
+                {"role": "system", "content": self.system_prompt},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": user_text},
+                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+                    ],
+                },
+            ],
+        )
+        if self.extra_body:
+            kwargs["extra_body"] = self.extra_body
+        resp = self.client.chat.completions.create(**kwargs)
+        text = resp.choices[0].message.content or ""
+        return parse_gui_command(text)
+
+
+class AnthropicGUIAgent(BaseGUIAgent):
+    """Claude Computer-Use / Claude Vision backend."""
+
+    def __init__(
+        self,
+        model: str = "claude-sonnet-4-20250514",
+        api_key: Optional[str] = None,
+        max_tokens: int = 512,
+    ):
+        import anthropic  # type: ignore
+
+        self.model = model
+        self.max_tokens = max_tokens
+        self.client = anthropic.Anthropic(api_key=api_key)
+
+    def predict(
+        self,
+        prompt_image: np.ndarray,
+        instruction: str,
+        history: list[str],
+        batch: Optional[CameraBatch] = None,
+        state: Optional[TrackingState] = None,
+    ) -> GUICommand:
+        b64 = _encode_image_b64(prompt_image)
+        hist_str = "\n".join(f"- {h}" for h in history[-8:]) if history else "(none yet)"
+        user_text = f"Task: {instruction}\nHistory:\n{hist_str}\nEmit the next JSON GUI command."
+        resp = self.client.messages.create(
+            model=self.model,
+            max_tokens=self.max_tokens,
+            system=SYSTEM_PROMPT,
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}},
+                        {"type": "text", "text": user_text},
+                    ],
+                }
+            ],
+        )
+        text = "".join(block.text for block in resp.content if getattr(block, "type", "") == "text")
+        return parse_gui_command(text)
+
+
+class ScriptedNoisyGUIAgent(BaseGUIAgent):
+    """Deterministic / noisy GUI agent for simulation unit tests & Theorem 2 / Prop 3 benchmarks.
+
+    Queries the simulator ONLY for target object 2D pixel locations (simulating a CUA with
+    configurable click noise `click_noise_px` and optional deliberate cross-view hallucination!).
+    """
+
+    def __init__(
+        self,
+        env,
+        script: list[dict],
+        click_noise_px: float = 0.0,
+        seed: int = 42,
+    ):
+        self.env = env
+        self.script = script
+        self.click_noise_px = click_noise_px
+        self.rng = np.random.default_rng(seed)
+        self._idx = 0
+
+    def _noisy_norm(self, pt_px: np.ndarray, shape: tuple[int, int]) -> list[float]:
+        noisy = pt_px + self.rng.normal(0.0, self.click_noise_px, size=2)
+        return pixels_to_norm1000(noisy, shape).tolist()
+
+    def predict(
+        self,
+        prompt_image: np.ndarray,
+        instruction: str,
+        history: list[str],
+        batch: Optional[CameraBatch] = None,
+        state: Optional[TrackingState] = None,
+    ) -> GUICommand:
+        if self._idx >= len(self.script):
+            return GUICommand(action="done", thought="Script completed.")
+        step = self.script[self._idx]
+        self._idx += 1
+
+        assert batch is not None
+        act = step["action"]
+        if act == "click":
+            p1, p2 = self.env.project_point_both_views(step["target_3d"])
+            # Optional deliberate hallucination in View 2 to test SVD epipolar rejection!
+            if "hallucinate_v2_offset_px" in step:
+                p2 = p2 + np.asarray(step["hallucinate_v2_offset_px"], dtype=np.float64)
+            return GUICommand(
+                action="click",
+                view1=self._noisy_norm(p1, batch.shape1),
+                view2=self._noisy_norm(p2, batch.shape2),
+                thought=step.get("thought", "Click 2D projection of target."),
+            )
+        if act == "pinch":
+            pts_3d = step["grasp_points_3d"]  # [left_3d, right_3d]
+            l1, l2 = self.env.project_point_both_views(pts_3d[0])
+            r1, r2 = self.env.project_point_both_views(pts_3d[1])
+            return GUICommand(
+                action="pinch",
+                pinch_view1=[self._noisy_norm(l1, batch.shape1), self._noisy_norm(r1, batch.shape1)],
+                pinch_view2=[self._noisy_norm(l2, batch.shape2), self._noisy_norm(r2, batch.shape2)],
+                approach=step.get("approach", "top"),
+                thought=step.get("thought", "Pinch target object."),
+            )
+        if act == "drag":
+            s1, s2 = self.env.project_point_both_views(step["start_3d"])
+            e1, e2 = self.env.project_point_both_views(step["end_3d"])
+            return GUICommand(
+                action="drag",
+                start_view1=self._noisy_norm(s1, batch.shape1),
+                start_view2=self._noisy_norm(s2, batch.shape2),
+                end_view1=self._noisy_norm(e1, batch.shape1),
+                end_view2=self._noisy_norm(e2, batch.shape2),
+                thought=step.get("thought", "Drag from start to end."),
+            )
+        if act == "gripper":
+            return GUICommand(action="gripper", gripper_state=step["state"], thought="Toggle gripper.")
+        return GUICommand(action="done", thought="Done.")
