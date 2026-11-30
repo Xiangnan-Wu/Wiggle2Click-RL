@@ -610,9 +610,9 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         state: TrackingState,
         J: np.ndarray,
     ) -> dict[str, Any]:
-        """Pure Free Open-Jaw VLM Grounding (no pre-drawn candidates, fast non-thinking single-image call):
-        shows ONE tight close-up with ONLY the thin cyan target box + self-calibrated cyan
-        `MAX JAW OPENING` ruler, and lets the VLM freely output open-jaw fingertip positions `(pt1, pt2)`.
+        """Minimal Zero-Magic Free VLM Grounding: shows ONE tight 2x-bbox close-up with ONLY
+        the thin cyan target box + self-calibrated cyan `MAX JAW OPENING` ruler (from probed J_tcp & L_f),
+        and lets the VLM freely output open fingertip positions `{"pt1": [x1, y1], "pt2": [x2, y2]}`.
         """
         h1, w1 = batch.shape1
         bx1 = float(bbox_v1[0]) * (w1 - 1) / 1000.0
@@ -629,16 +629,9 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         px_per_m_v1 = 0.5 * (
             float(np.linalg.norm(J_tcp[0:2, 0])) + float(np.linalg.norm(J_tcp[0:2, 1]))
         )
-        jaw_half_px = max(L_f * max(px_per_m_v1, 10.0), 16.0)
 
-        # Tight target-centered crop that still leaves room for outer fingertip on rim grasps
-        crop_r = int(
-            np.clip(
-                round(max(68.0, 0.72 * max(bw_px, bh_px) + 1.30 * jaw_half_px)),
-                64,
-                min(h1, w1) // 2 - 4,
-            )
-        )
+        # Clean 2x-bbox square crop centered on target (leaves room around target for outer finger)
+        crop_r = int(np.clip(round(max(bw_px, bh_px)), 64, min(h1, w1) // 2 - 4))
         cx0 = int(np.clip(round(c1_px[0]) - crop_r, 0, w1 - 2 * crop_r))
         cy0 = int(np.clip(round(c1_px[1]) - crop_r, 0, h1 - 2 * crop_r))
         crop_side = 2 * crop_r
@@ -649,7 +642,7 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
             interpolation=cv2.INTER_CUBIC,
         )
 
-        # Highlight ONLY the already-grounded target bbox in thin cyan (prevents jumping to duplicate neighbors)
+        # Highlight ONLY the grounded target bbox in thin cyan
         sc = float(crop_sz) / float(crop_side)
         cv2.rectangle(
             crop_hi,
@@ -683,52 +676,24 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         self.last_closeup_img = crop_hi
 
         q_clean = query.replace('"', "'").strip()
-        J_xy = J_tcp[0:2, 0:2]
-        obj_w_cm = float(np.linalg.norm(np.linalg.lstsq(J_xy, np.array([bw_px, 0.0]), rcond=None)[0])) * 100.0
-        obj_h_cm = float(np.linalg.norm(np.linalg.lstsq(J_xy, np.array([0.0, bh_px]), rcond=None)[0])) * 100.0
-        min_dim_cm = min(obj_w_cm, obj_h_cm)
-        max_dim_cm = max(obj_w_cm, obj_h_cm)
-        aspect = max_dim_cm / max(min_dim_cm, 0.1)
         jaw_cm = jaw_m * 100.0
-        fits_narrow = (min_dim_cm <= jaw_cm + 0.5) or (aspect >= 2.0 and min_dim_cm <= 1.25 * jaw_cm)
-
-        if fits_narrow:
-            geom_hint = (
-                f'Because the narrowest dimension (~{min_dim_cm:.1f} cm) fits across the open jaw (~{jaw_cm:.1f} cm, '
-                f'cyan bar length ≈ {jaw_norm_crop}/1000), choose grasp_type="across_body" and place "pt1" and "pt2" '
-                f'at the TWO OPEN FINGERTIP LANDING POSITIONS on opposite outer sides across that narrowest width '
-                f'(midpoint at the object center, distance between pt1 and pt2 ≈ {jaw_norm_crop}/1000).'
-            )
-        else:
-            geom_hint = (
-                f'Because BOTH width (~{obj_w_cm:.1f} cm) AND height (~{obj_h_cm:.1f} cm) exceed the open jaw '
-                f'(~{jaw_cm:.1f} cm), the cyan-boxed object CANNOT fit across its middle — choose grasp_type="rim_wall".\n'
-                f'Pick ONE unobstructed outer rim wall of ONLY the cyan-boxed object — strongly prefer an open LEFT or '
-                f'RIGHT outer side rim where the outside fingertip lands on clear empty surface (avoiding any neighboring '
-                f'object or the robot arm!) — and place "pt1" and "pt2" spaced ~{jaw_norm_crop}/1000 apart:\n'
-                f'- "pt1": clearly INSIDE the hollow interior of the cyan-boxed object;\n'
-                f'- "pt2": clearly OUTSIDE that chosen outer rim wall on clear empty space;\n'
-                f'- The segment pt1->pt2 MUST cross that rim wall PERPENDICULARLY (radially, NEVER tangentially), '
-                f'with midpoint (pt1+pt2)/2 squarely on the thin rim wall.'
-            )
-
         p_free = (
-            f'This close-up highlights the target "{q_clean}" with a cyan bounding box. Ignore similar objects outside '
-            f'the cyan box (only avoid colliding with them).\n'
-            f'Measured scale from robot Jacobian: cyan box ≈ {obj_w_cm:.1f} cm wide x {obj_h_cm:.1f} cm tall; '
-            f'top-left cyan bar = OPEN JAW SPAN ({jaw_cm:.1f} cm ≈ {jaw_norm_crop} units in 0..1000).\n'
-            f'Geometry guidance: {geom_hint}\n'
-            f'Output ONLY JSON with the two OPEN fingertip positions (integers 0..1000 inside this close-up):\n'
-            '{"grasp_type": "across_body"|"rim_wall", "pt1": [x1, y1], "pt2": [x2, y2]}'
+            f'This close-up shows the target "{q_clean}" inside the cyan box (ignore objects outside the cyan box).\n'
+            f'The cyan bar at the top-left shows this parallel-jaw gripper\'s exact OPEN JAW WIDTH '
+            f'({jaw_cm:.1f} cm ≈ {jaw_norm_crop} units in 0..1000).\n'
+            f'Visually compare the cyan-boxed target against the cyan bar and output the TWO OPEN FINGERTIP '
+            f'landing points "pt1" and "pt2" (integers 0..1000 inside this close-up, spaced ~{jaw_norm_crop} units apart):\n'
+            f'- If the target\'s narrow width fits inside the cyan bar, place "pt1" and "pt2" on opposite outer sides '
+            f'across that narrow width.\n'
+            f'- If the target is wider than the cyan bar (cannot fit across its middle), pick ONE unobstructed outer '
+            f'rim/edge wall of the cyan-boxed target (preferring a side facing clear empty space, away from obstacles) '
+            f'and place "pt1" clearly INSIDE the opening and "pt2" clearly OUTSIDE that wall, crossing the wall perpendicularly.\n'
+            f'Output ONLY JSON: {{"pt1": [x1, y1], "pt2": [x2, y2]}}'
         )
         d_crop, r_crop, t_crop = self._call_json_single_image(crop_hi, p_free)
 
-        grasp_type = "across_body" if fits_narrow else "rim_wall"
         pa, pb = [350.0, 500.0], [650.0, 500.0]
         if isinstance(d_crop, dict):
-            raw_gt = str(d_crop.get("grasp_type", "")).lower().strip()
-            if raw_gt in ("across_body", "rim_wall"):
-                grasp_type = raw_gt
             c_a = d_crop.get("pt1") or d_crop.get("L") or d_crop.get("p1") or d_crop.get("point1")
             c_b = d_crop.get("pt2") or d_crop.get("R") or d_crop.get("p2") or d_crop.get("point2")
             if isinstance(c_a, (list, tuple)) and len(c_a) == 2 and isinstance(c_b, (list, tuple)) and len(c_b) == 2:
@@ -745,9 +710,7 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         ], dtype=np.float64)
 
         return {
-            "pinch_mode": "free",
-            "grasp_type": grasp_type,
-            "fits_narrow_geom": bool(fits_narrow),
+            "pinch_mode": "minimal_free",
             "pt1_v1_px": p1_v1,
             "pt2_v1_px": p2_v1,
             "pt1_v1_norm1000": [round(float(v), 1) for v in pixels_to_norm1000(p1_v1, (h1, w1))],
@@ -755,7 +718,6 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
             "crop_box_v1_px": [cx0, cy0, cx0 + crop_side, cy0 + crop_side],
             "jaw_bar_px_crop": jaw_px_crop,
             "jaw_open_cm": round(jaw_cm, 2),
-            "obj_footprint_cm": [round(obj_w_cm, 1), round(obj_h_cm, 1)],
             "closeup_time_s": round(float(t_crop), 2),
             "closeup_reasoning": r_crop,
         }

@@ -273,8 +273,8 @@ def test_franka_dry_run_safety():
     env.close()
 
 
-def test_free_rim_ellipse_and_radial_projection_no_offcomp():
-    """Final pure-free grounding clamps rim shifts onto outer rim, enforces radial fingers, and applies zero off-center comp."""
+def test_minimal_zero_magic_free_pinch_transfer():
+    """Minimal zero-magic pinch directly transfers VLM's free (pt1, pt2) axis & bbox-clipped midpoint to both views."""
     import inspect
     sig = inspect.signature(OpenAICompatibleGUIAgent.__init__)
     assert sig.parameters["grounding_enable_thinking"].default is False
@@ -305,13 +305,13 @@ def test_free_rim_ellipse_and_radial_projection_no_offcomp():
             }
 
         def ground_pinch_contacts_closeup(self, query, bbox_v1, b, st, J):
+            # Free VLM outputs a vertical radial rim straddle (pt1 inside, pt2 outside front rim)
             cx = 0.535 * (b.shape1[1] - 1)
-            cy = 0.535 * (b.shape1[0] - 1) - 8.0
+            cy_rim = 0.610 * (b.shape1[0] - 1)
             return {
-                "pinch_mode": "free",
-                "grasp_type": "rim_wall",
-                "pt1_v1_px": np.array([cx - 8.0, cy]),
-                "pt2_v1_px": np.array([cx + 8.0, cy]),
+                "pinch_mode": "minimal_free",
+                "pt1_v1_px": np.array([cx, cy_rim - 14.0]),
+                "pt2_v1_px": np.array([cx, cy_rim + 14.0]),
             }
 
     agent.vlm = _StubFreeVLM(env, [], seed=33)
@@ -322,7 +322,8 @@ def test_free_rim_ellipse_and_radial_projection_no_offcomp():
     assert gi is not None and "target_lr_v1_norm1000" in gi
     pL, pR = np.array(gi["target_lr_v1_norm1000"][0]), np.array(gi["target_lr_v1_norm1000"][1])
     v_lr = pR - pL
-    assert abs(v_lr[1]) > abs(v_lr[0]), f"Expected vertical radial straddle across top rim, got v_lr={v_lr}"
-    assert 3.0 < gi["pinch_shift_cm"] < 14.0, f"Unexpected rim shift: {gi['pinch_shift_cm']}cm"
-    # Verify NO off-center placement compensation state exists
+    assert abs(v_lr[1]) > abs(v_lr[0]), f"Expected vertical radial axis preserved from VLM, got v_lr={v_lr}"
+    # Midpoint stays inside target bbox [450..620]
+    mid = gi["pinch_center_v1_norm1000"]
+    assert 450.0 <= mid[0] <= 620.0 and 450.0 <= mid[1] <= 620.0
     assert not hasattr(agent, "_held_grasp_offset_xy")

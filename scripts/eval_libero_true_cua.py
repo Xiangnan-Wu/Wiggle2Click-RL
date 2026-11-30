@@ -446,7 +446,7 @@ def run_true_cua_episode(
 
         res = {
             "mode": "true_multiturn_cua_zero_hack",
-            "pinch_experiment": "v7_final_free_no_offcomp",
+            "pinch_experiment": "v8_minimal_zero_magic",
             "suite": suite_name,
             "task_id": task_id,
             "trial": trial,
