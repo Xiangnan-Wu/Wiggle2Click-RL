@@ -36,7 +36,7 @@ from wiggle2click.vlm import OpenAICompatibleGUIAgent
 class MultiTurnVideoRecorder:
     """Streams dual-view H.264 rollout video with SAM 2.1 masks, cyan bbox_2d grounding, and red-green L-R alignment."""
 
-    def __init__(self, out_path: Path, size: int = 512, fps: int = 16, header: str = ""):
+    def __init__(self, out_path: Path, size: int = 512, fps: int = 16, header: str = "", crf: int = 23):
         self.out_path = out_path
         self.size = size
         self.header = header
@@ -56,7 +56,7 @@ class MultiTurnVideoRecorder:
             "ffmpeg", "-y", "-loglevel", "error",
             "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "rgb24",
             "-s", f"{self.out_w}x{self.out_h}", "-r", str(fps), "-i", "-",
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", str(crf),
             "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out_path),
         ]
         self._proc: Optional[subprocess.Popen] = subprocess.Popen(cmd, stdin=subprocess.PIPE)
@@ -248,18 +248,33 @@ def run_true_cua_episode(
     max_tokens: int = 2048,
     render_size: int = 512,
     device: str = "cuda",
+    suite_obj: Any = None,
+    init_states: Any = None,
+    episode_dir: Optional[Path] = None,
+    result_json_path: Optional[Path] = None,
+    video_mode: str = "all",
+    fail_video_path: Optional[Path] = None,
+    video_crf: int = 23,
+    video_substep_stride: int = 2,
+    save_turn_pngs: bool = True,
+    save_final_frame: bool = True,
+    final_frame_path: Optional[Path] = None,
+    vlm_timeout: float = 180.0,
+    verbose: bool = True,
 ) -> dict:
     from libero.libero import benchmark, get_libero_path  # type: ignore
     from libero.libero.envs import OffScreenRenderEnv  # type: ignore
 
     t0 = time.time()
-    suite = benchmark.get_benchmark_dict()[suite_name]()
+    suite = suite_obj if suite_obj is not None else benchmark.get_benchmark_dict()[suite_name]()
     task = suite.get_task(task_id)
-    inits = suite.get_task_init_states(task_id)
+    inits = init_states if init_states is not None else suite.get_task_init_states(task_id)
     init_state = inits[trial % len(inits)]
 
-    ep_dir = out_dir / f"{suite_name}_t{task_id:02d}_tr{trial:02d}"
+    ep_dir = episode_dir if episode_dir is not None else (out_dir / f"{suite_name}_t{task_id:02d}_tr{trial:02d}")
     ep_dir.mkdir(parents=True, exist_ok=True)
+    res_json_p = result_json_path if result_json_path is not None else (ep_dir / "trajectory.json")
+    res_json_p.parent.mkdir(parents=True, exist_ok=True)
 
     bddl = Path(get_libero_path("bddl_files")) / task.problem_folder / task.bddl_file
     raw = OffScreenRenderEnv(bddl_file_name=str(bddl), camera_heights=render_size, camera_widths=render_size)
@@ -276,6 +291,14 @@ def run_true_cua_episode(
     )
     tracker: Optional[SAM2HandMaskTracker] = None
     rec: Optional[MultiTurnVideoRecorder] = None
+    record_video = video_mode in ("all", "fail_only")
+    tmp_video_path: Optional[Path] = None
+    if video_mode == "all":
+        tmp_video_path = ep_dir / "rollout.mp4"
+    elif video_mode == "fail_only":
+        target_vid = fail_video_path if fail_video_path is not None else (ep_dir / f"fail_trial_{trial:02d}.mp4")
+        target_vid.parent.mkdir(parents=True, exist_ok=True)
+        tmp_video_path = target_vid.parent / f"_tmp_{os.getpid()}_{target_vid.name}"
 
     try:
         adapter.reset(init_state=init_state)
@@ -290,22 +313,25 @@ def run_true_cua_episode(
             adapter.sim.forward()
             sideview_adjusted = True
 
-        rec = MultiTurnVideoRecorder(
-            ep_dir / "rollout.mp4",
-            size=render_size,
-            fps=16,
-            header=f"True-CUA ({model}) | {suite_name} T{task_id:02d} tr{trial}",
-        )
-        tick = [0]
+        if record_video and tmp_video_path is not None:
+            rec = MultiTurnVideoRecorder(
+                tmp_video_path,
+                size=render_size,
+                fps=16,
+                header=f"True-CUA ({model}) | {suite_name} T{task_id:02d} tr{trial}",
+                crf=video_crf,
+            )
+            tick = [0]
+            stride = max(1, int(video_substep_stride))
 
-        def _on_substep(b: CameraBatch) -> None:
-            tick[0] += 1
-            if tick[0] % 2 == 0 and rec is not None:
-                rec.add_frame(b, tracker=tracker)
+            def _on_substep(b: CameraBatch) -> None:
+                tick[0] += 1
+                if tick[0] % stride == 0 and rec is not None:
+                    rec.add_frame(b, tracker=tracker)
 
-        adapter.on_substep_callback = _on_substep
-        rec.phase = "INIT: SELF-DISCOVERY & PROBING"
-        rec.add_frame(adapter.read_cameras(), repeat=6)
+            adapter.on_substep_callback = _on_substep
+            rec.phase = "INIT: SELF-DISCOVERY & PROBING"
+            rec.add_frame(adapter.read_cameras(), repeat=4 if stride > 2 else 6)
 
         tracker = SAM2HandMaskTracker(checkpoint=sam2_ckpt, device=device, predictor=shared_predictor)
         vlm = OpenAICompatibleGUIAgent(
@@ -319,7 +345,7 @@ def run_true_cua_episode(
             grounding_max_tokens=512,
             enable_thinking=enable_thinking,
             grounding_enable_thinking=False,
-            timeout=180.0,
+            timeout=vlm_timeout,
         )
         cfg = WiggleToClickConfig(
             dof=4,
@@ -403,30 +429,38 @@ def run_true_cua_episode(
                 if isinstance(g_info, dict) and g_info.get("query"):
                     lbl += f" | '{str(g_info['query'])[:26]}'"
                 rec.set_target(lbl, target_px, g_info)
-                # Hold 10 frames (~0.6s) so viewer clearly sees grounded cyan bbox + red L*--R* target before arm moves!
-                rec.add_frame(adapter.read_cameras(), tracker=tracker, repeat=(10 if target_px is not None else 4))
+                # Hold frames so viewer clearly sees grounded cyan bbox + red L*--R* target before arm moves!
+                hold_n = (6 if video_substep_stride > 2 else 10) if target_px is not None else 3
+                rec.add_frame(adapter.read_cameras(), tracker=tracker, repeat=hold_n)
 
         def _on_turn(trace: TurnTrace, prompt_img: np.ndarray) -> None:
             turn_counter[0] = trace.turn
-            Image.fromarray(prompt_img).save(ep_dir / f"turn_{trace.turn:02d}_obs.png")
-            b_now = adapter.read_cameras()
-            if b_now.wrist is not None:
-                Image.fromarray(b_now.wrist).save(ep_dir / f"turn_{trace.turn:02d}_wrist.png")
-            if isinstance(trace.grounding_info, dict) and "bbox_v1" in trace.grounding_info:
-                g_img = _render_grounding_overlay(prompt_img, trace.grounding_info, render_size)
-                Image.fromarray(g_img).save(ep_dir / f"turn_{trace.turn:02d}_grounded.png")
-            if trace.action == "pinch" and getattr(vlm, "last_closeup_img", None) is not None:
-                Image.fromarray(vlm.last_closeup_img).save(ep_dir / f"turn_{trace.turn:02d}_closeup.png")
+            b_now: Optional[CameraBatch] = None
+            if save_turn_pngs:
+                Image.fromarray(prompt_img).save(ep_dir / f"turn_{trace.turn:02d}_obs.png")
+                b_now = adapter.read_cameras()
+                if b_now.wrist is not None:
+                    Image.fromarray(b_now.wrist).save(ep_dir / f"turn_{trace.turn:02d}_wrist.png")
+                if isinstance(trace.grounding_info, dict) and "bbox_v1" in trace.grounding_info:
+                    g_img = _render_grounding_overlay(prompt_img, trace.grounding_info, render_size)
+                    Image.fromarray(g_img).save(ep_dir / f"turn_{trace.turn:02d}_grounded.png")
+                if trace.action == "pinch" and getattr(vlm, "last_closeup_img", None) is not None:
+                    Image.fromarray(vlm.last_closeup_img).save(ep_dir / f"turn_{trace.turn:02d}_closeup.png")
+                    vlm.last_closeup_img = None
+            elif getattr(vlm, "last_closeup_img", None) is not None:
                 vlm.last_closeup_img = None
             if rec is not None:
+                if b_now is None:
+                    b_now = adapter.read_cameras()
                 rec.phase = f"T{trace.turn}: {trace.action.upper()} | {trace.outcome_message[:48]}"
-                rec.add_frame(b_now, tracker=tracker, repeat=12)
+                rec.add_frame(b_now, tracker=tracker, repeat=(8 if video_substep_stride > 2 else 12))
                 rec.set_target(rec.phase, None, None)
-            print(
-                f"  [Turn {trace.turn:02d}] action={trace.action} cmd={json.dumps(trace.command, ensure_ascii=False)} "
-                f"-> {trace.outcome_message} | ok={trace.is_success_after} ({trace.vlm_time_s:.1f}s)",
-                flush=True,
-            )
+            if verbose:
+                print(
+                    f"  [Turn {trace.turn:02d}] action={trace.action} cmd={json.dumps(trace.command, ensure_ascii=False)} "
+                    f"-> {trace.outcome_message} | ok={trace.is_success_after} ({trace.vlm_time_s:.1f}s)",
+                    flush=True,
+                )
 
         log = agent.run_episode(
             adapter,
@@ -435,18 +469,37 @@ def run_true_cua_episode(
             on_servo_target_callback=_on_servo_target,
         )
         success = bool(adapter.is_success())
+        saved_video_path: Optional[str] = None
         if rec is not None:
             rec.phase = f"FINAL: {'SUCCESS' if success else 'FAIL'} ({log.turns} turns)"
-            rec.add_frame(adapter.read_cameras(), tracker=tracker, repeat=20)
+            rec.add_frame(adapter.read_cameras(), tracker=tracker, repeat=(12 if video_substep_stride > 2 else 20))
             rec.close()
             rec = None
 
-        b_end = adapter.read_cameras()
-        Image.fromarray(np.concatenate([b_end.view1, b_end.view2], axis=1)).save(ep_dir / "final_frame.png")
+        if tmp_video_path is not None and tmp_video_path.exists():
+            if video_mode == "all":
+                saved_video_path = str(tmp_video_path)
+            elif video_mode == "fail_only":
+                if success:
+                    tmp_video_path.unlink(missing_ok=True)
+                else:
+                    target_vid = fail_video_path if fail_video_path is not None else (ep_dir / f"fail_trial_{trial:02d}.mp4")
+                    os.replace(tmp_video_path, target_vid)
+                    saved_video_path = str(target_vid)
+
+        if save_final_frame:
+            b_end = adapter.read_cameras()
+            ff_p = final_frame_path if final_frame_path is not None else (ep_dir / "final_frame.png")
+            ff_p.parent.mkdir(parents=True, exist_ok=True)
+            img_end = Image.fromarray(np.concatenate([b_end.view1, b_end.view2], axis=1))
+            if ff_p.suffix.lower() in (".jpg", ".jpeg"):
+                img_end.save(ff_p, format="JPEG", quality=82, optimize=True)
+            else:
+                img_end.save(ff_p)
 
         res = {
             "mode": "true_multiturn_cua_zero_hack",
-            "pinch_experiment": "v8_minimal_zero_magic",
+            "pinch_experiment": "v9.3_hold_reanchor",
             "suite": suite_name,
             "task_id": task_id,
             "trial": trial,
@@ -455,6 +508,7 @@ def run_true_cua_episode(
             "enable_thinking": enable_thinking,
             "sideview_height_adjusted": sideview_adjusted,
             "success": success,
+            "error": None,
             "turns": log.turns,
             "total_servo_steps": log.total_servo_steps,
             "total_sim_steps": adapter.sim_steps,
@@ -462,14 +516,21 @@ def run_true_cua_episode(
             "epipolar_rejections": log.epipolar_rejections,
             "total_vlm_time_s": round(sum(t.vlm_time_s for t in log.traces), 2),
             "total_time_s": round(time.time() - t0, 2),
-            "video_path": str(ep_dir / "rollout.mp4"),
+            "video_path": saved_video_path,
             "traces": [asdict(t) for t in log.traces],
         }
-        (ep_dir / "trajectory.json").write_text(json.dumps(res, indent=2, ensure_ascii=False))
+        tmp_json = res_json_p.with_suffix(res_json_p.suffix + f".tmp.{os.getpid()}")
+        tmp_json.write_text(json.dumps(res, indent=2, ensure_ascii=False))
+        os.replace(tmp_json, res_json_p)
         return res
     finally:
         if rec is not None:
             rec.close()
+        if video_mode == "fail_only" and tmp_video_path is not None and tmp_video_path.exists():
+            try:
+                tmp_video_path.unlink(missing_ok=True)
+            except Exception:
+                pass
         if tracker is not None:
             tracker.release_streams()
         try:
