@@ -25,10 +25,11 @@ from wiggle2click.types import CameraBatch, GUICommand, TrackingState
 
 
 SYSTEM_PROMPT = """You are a general-purpose Robot-Use Agent operating a robot arm through a 2D Computer-Use GUI.
-Every turn you receive TWO separate uncalibrated RGB camera images — Image 1 (VIEW 1) and Image 2 (VIEW 2) — plus the current gripper TCP cursor coordinates and proprioceptive gripper state (OPEN / CLOSED and finger gap in cm).
-- The green crosshair (TCP) marks the gripper center; L and R dots mark the two parallel fingers (max jaw opening ~8 cm).
+Every turn you receive TWO fixed uncalibrated RGB camera images — Image 1 (VIEW 1) and Image 2 (VIEW 2) — plus an optional Image 3 (WRIST VIEW, close-up eye-in-hand camera looking directly between the two fingers), along with the current gripper TCP cursor coordinates and proprioceptive gripper state (OPEN / CLOSED and finger gap in cm).
+- The green crosshair (TCP) marks the gripper center; L and R dots connected by a green bar mark the two parallel fingers (max jaw opening ~8 cm).
+- Use WRIST VIEW (when shown) to closely verify pre-grasp alignment and whether an object is truly held between the fingers; use VIEW 1 and VIEW 2 for scene layout and targets.
 - You do NOT need 3D coordinates, camera calibration, or Euler angles. Operate the robot strictly through 2D GUI actions!
-- For any action that accepts a "target" description, our built-in visual grounder locates its exact 2D bounding box in both clean camera views and verifies 3D cross-view consistency automatically. Always write clear, unambiguous target descriptions that preserve spatial qualifiers (e.g., "the object between X and Y", "the left container", "the open interior of the container").
+- For any action that accepts a "target" description, our built-in visual grounder locates its exact 2D bounding box in both clean fixed views and verifies 3D cross-view consistency automatically. Always write clear, unambiguous target descriptions that preserve spatial qualifiers (e.g., "the object between X and Y", "the left container", "the open interior of the container").
 
 Respond with ONE concise JSON object (inside ```json ... ```) matching ONE of these 5 atomic GUI actions (keep "thought" to 1 short sentence):
 1. PINCH (4-DoF position + yaw alignment — USE THIS TO GRASP/PICK UP AN OBJECT):
@@ -656,20 +657,26 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         q_clean = query.replace('"', "'").strip()
         obj_w_cm = bw_px / max(px_per_m_v1, 10.0) * 100.0
         obj_h_cm = bh_px / max(px_per_m_v1, 10.0) * 100.0
+        min_dim_cm = min(obj_w_cm, obj_h_cm)
         jaw_cm = jaw_m * 100.0
+        fits_narrow = min_dim_cm <= (jaw_cm + 0.5)
+        geom_hint = (
+            f'Because the NARROWEST dimension ({min_dim_cm:.1f} cm) FITS INSIDE the {jaw_cm:.1f} cm jaw opening, '
+            f'choose grasp_type="across_body" and place "pt1" and "pt2" on the two opposite outer sides across that '
+            f'NARROW width (near the object middle, perpendicular to its long axis).'
+            if fits_narrow
+            else f'Because BOTH width ({obj_w_cm:.1f} cm) AND height ({obj_h_cm:.1f} cm) exceed the {jaw_cm:.1f} cm '
+            f'jaw opening, the object CANNOT fit between the jaws across its center — choose grasp_type="rim_wall" '
+            f'and place "pt1" and "pt2" closely straddling ONE single thin outer side rim wall (preferring left or right '
+            f'rim: one point just outside that rim wall and one point just inside that same rim wall).'
+        )
         p_pinch = (
             f'This close-up shows "{q_clean}" to be grasped from above by a parallel-jaw gripper.\n'
-            f'Measured scale from robot Jacobian: object bbox is ~{obj_w_cm:.1f} cm x {obj_h_cm:.1f} cm; '
-            f'the cyan bar in the top-left shows the gripper\'s MAXIMUM jaw opening ({jaw_cm:.1f} cm).\n'
-            f'Keep reasoning under 100 words, then choose TWO 2D finger contact points "pt1" and "pt2" (integers 0..1000 inside this close-up):\n'
-            f'- Compare the object\'s NARROWEST graspable dimension against MAX JAW OPENING ({jaw_cm:.1f} cm):\n'
-            f'  1) "across_body": if the object\'s narrow width fits INSIDE {jaw_cm:.1f} cm (e.g. a narrow bottle, slender box, bar), '
-            f'place "pt1" and "pt2" on the two opposite outer sides across its NARROW width (perpendicular to any long axis).\n'
-            f'  2) "rim_wall": if the object is a hollow container/rim whose width AND height BOTH exceed {jaw_cm:.1f} cm, '
-            f'it CANNOT fit between the jaws across its center — you MUST place "pt1" and "pt2" closely straddling ONE single thin '
-            f'side rim wall (preferring the left or right outer rim edge: one point just outside that rim wall and one point just inside '
-            f'that same rim wall, separated by less than half the cyan bar).\n'
-            'Output ONLY JSON: {"grasp_type": "across_body"|"rim_wall", "pt1": [x1, y1], "pt2": [x2, y2]}'
+            f'Measured scale from robot Jacobian: bbox is ~{obj_w_cm:.1f} cm wide x {obj_h_cm:.1f} cm tall '
+            f'(NARROWEST dimension = {min_dim_cm:.1f} cm); cyan bar in top-left = MAX JAW OPENING ({jaw_cm:.1f} cm).\n'
+            f'Geometry guidance: {geom_hint}\n'
+            f'Keep reasoning under 80 words, then output ONLY JSON with two 2D finger contact points (integers 0..1000 inside this close-up):\n'
+            '{"grasp_type": "across_body"|"rim_wall", "pt1": [x1, y1], "pt2": [x2, y2]}'
         )
         d_crop, r_crop, t_crop = self._call_json_single_image(crop_hi, p_pinch)
 
@@ -748,8 +755,13 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
                 {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{_encode_image_b64(im1_rgb)}"}},
                 {"type": "text", "text": "Image 2 — VIEW 2 (side view):"},
                 {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{_encode_image_b64(im2_rgb)}"}},
-                {"type": "text", "text": user_text},
             ]
+            if batch.wrist is not None:
+                user_content.extend([
+                    {"type": "text", "text": "Image 3 — WRIST VIEW (close-up eye-in-hand camera looking directly between the fingers):"},
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{_encode_image_b64(batch.wrist)}"}},
+                ])
+            user_content.append({"type": "text", "text": user_text})
         else:
             b64 = _encode_image_b64(prompt_image)
             user_content = [

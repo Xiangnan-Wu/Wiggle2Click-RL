@@ -20,6 +20,7 @@ class CameraBatch:
     view1: np.ndarray  # (H, W, 3) uint8 RGB
     view2: np.ndarray  # (H, W, 3) uint8 RGB
     layout: CameraLayout = "dual_fixed"
+    wrist: Optional[np.ndarray] = None  # Optional 3rd eye-in-hand close-up RGB view for VLM verification only
 
     @property
     def shape1(self) -> tuple[int, int]:

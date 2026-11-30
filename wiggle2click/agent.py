@@ -122,6 +122,8 @@ class WiggleToClickAgent:
         self.state: Optional[TrackingState] = None
         self._gripper_cmd_state: str = "open"
         self._was_holding: bool = False
+        self._pending_grasp_offset_xy: np.ndarray = np.zeros(2, dtype=np.float64)
+        self._held_grasp_offset_xy: np.ndarray = np.zeros(2, dtype=np.float64)
         self._target_cb: Optional[Callable[[str, Optional[np.ndarray], Optional[dict]], None]] = None
 
     def _emit_target(
@@ -246,14 +248,21 @@ class WiggleToClickAgent:
                 gap_cm = fb.gripper_width_m * 100.0
                 if cmd.gripper_state == "close":
                     if gap_cm < 0.35:
+                        self._held_grasp_offset_xy = np.zeros(2, dtype=np.float64)
                         gap_str = (
                             f" (finger gap = {gap_cm:.2f} cm -> EMPTY GRASP: fingers closed on air; "
                             "nothing is held! Open gripper first and retry pinch at z_offset_cm=-2)"
                         )
                     else:
+                        self._held_grasp_offset_xy = self._pending_grasp_offset_xy.copy()
                         gap_str = f" (finger gap = {gap_cm:.2f} cm -> OBJECT GRASPED!)"
                 else:
+                    self._held_grasp_offset_xy = np.zeros(2, dtype=np.float64)
+                    self._pending_grasp_offset_xy = np.zeros(2, dtype=np.float64)
                     gap_str = f" (finger gap = {gap_cm:.2f} cm, open)"
+            elif cmd.gripper_state == "open":
+                self._held_grasp_offset_xy = np.zeros(2, dtype=np.float64)
+                self._pending_grasp_offset_xy = np.zeros(2, dtype=np.float64)
             return (
                 ServoOutcome(
                     converged=True,
@@ -296,14 +305,27 @@ class WiggleToClickAgent:
                     )
                     u1, u2 = g["center_v1_px"], g["center_v2_px"]
                     u_target_raw = np.concatenate([u1, u2])
-                    cmd.view1 = g["center_v1_norm1000"]
-                    cmd.view2 = g["center_v2_norm1000"]
-                    cmd.grounding_info = {"mode": "dual_view_bbox", **_json_safe_ground(g)}
+                    # Pure rigid-body off-center grasp compensation (zero task/object-name hacks!):
+                    # When carrying an object pinched off-center (x_tcp = x_obj + dxy_shift), placing the
+                    # object's center at x_dst requires x_tcp_new = x_dst + 0.85 * dxy_shift!
+                    off_comp_cm = 0.0
+                    if self._is_holding_object(env) and float(np.linalg.norm(self._held_grasp_offset_xy)) >= 0.025:
+                        comp_xy = 0.85 * self._held_grasp_offset_xy
+                        u_target_raw = u_target_raw + (J_tcp[:, :2] @ comp_xy)
+                        off_comp_cm = round(float(np.linalg.norm(comp_xy)) * 100.0, 2)
+                    cmd.view1 = [round(float(v), 1) for v in pixels_to_norm1000(u_target_raw[0:2], batch.shape1)]
+                    cmd.view2 = [round(float(v), 1) for v in pixels_to_norm1000(u_target_raw[2:4], batch.shape2)]
+                    cmd.grounding_info = {
+                        "mode": "dual_view_bbox",
+                        **_json_safe_ground(g),
+                        "offcenter_comp_cm": off_comp_cm,
+                    }
                     epi_res_val = float(g["epipolar_residual"])
                     skip_epi = True  # Grounder already verified & disambiguated via SVD epipolar line
+                    comp_tag = f", offcenter-comp={off_comp_cm:.1f}cm" if off_comp_cm > 0.0 else ""
                     grounded_note = (
                         f" [grounded '{cmd.target}' -> v1={cmd.view1}, v2={cmd.view2}, "
-                        f"epi={epi_res_val:.2f}{', epipolar-disambiguated' if g['epipolar_disambiguated'] else ''}]"
+                        f"epi={epi_res_val:.2f}{comp_tag}{', epipolar-disambiguated' if g['epipolar_disambiguated'] else ''}]"
                     )
             else:
                 assert cmd.view1 is not None and cmd.view2 is not None
@@ -399,9 +421,18 @@ class WiggleToClickAgent:
 
                 dxy_shift = np.linalg.solve(J_tcp[0:2, 0:2], g_center_v1 - c1_src)
                 shift_norm = float(np.linalg.norm(dxy_shift))
-                # Pure-physics consistency guard: if the VLM itself chose "rim_wall" yet placed the midpoint
-                # near the hollow center (<2.5cm shift), slide onto the cleaner outer edge along dxy_unit!
-                if p_info.get("grasp_type") == "rim_wall" and shift_norm < 0.025:
+                jaw_open_m = 2.0 * L_f
+                is_narrow_fit = obj_min_m <= (jaw_open_m + 0.005)
+                # Pure-physics consistency guards (zero object-name hacks!):
+                # (1) Narrow objects that fit inside the jaw cannot shift off the body into empty space;
+                # (2) Wide objects where VLM chose "rim_wall" yet centered in hollow interior slide onto outer rim!
+                if is_narrow_fit:
+                    max_narrow_shift = float(np.clip(0.35 * obj_min_m, 0.015, 0.035))
+                    if shift_norm > max_narrow_shift:
+                        dxy_shift = dxy_shift * (max_narrow_shift / shift_norm)
+                        g_center_v1 = c1_src + J_tcp[0:2, 0:2] @ dxy_shift
+                        shift_norm = float(np.linalg.norm(dxy_shift))
+                elif p_info.get("grasp_type") == "rim_wall" and shift_norm < 0.025:
                     rim_r = float(np.clip(0.42 * obj_min_m, 0.040, 0.056))
                     h1, w1 = batch.shape1
                     cand_pos = c1_src + rim_r * (J_tcp[0:2, 0:2] @ dxy_unit)
@@ -415,6 +446,10 @@ class WiggleToClickAgent:
                 elif shift_norm > max_shift_m:
                     dxy_shift = dxy_shift * (max_shift_m / shift_norm)
                     g_center_v1 = c1_src + J_tcp[0:2, 0:2] @ dxy_shift
+                    shift_norm = float(np.linalg.norm(dxy_shift))
+                self._pending_grasp_offset_xy = (
+                    dxy_shift.copy() if (not is_narrow_fit and shift_norm >= 0.025) else np.zeros(2, dtype=np.float64)
+                )
                 g_center_v2 = c2_src + J_tcp[2:4, 0:2] @ dxy_shift
                 u_grasp_c4 = np.concatenate([g_center_v1, g_center_v2])
 
@@ -652,6 +687,8 @@ class WiggleToClickAgent:
         """Execute a complete multi-turn task episode from raw uncalibrated cameras."""
         log = EpisodeLog(instruction=instruction)
         self._was_holding = False
+        self._pending_grasp_offset_xy = np.zeros(2, dtype=np.float64)
+        self._held_grasp_offset_xy = np.zeros(2, dtype=np.float64)
         self._target_cb = on_servo_target_callback
         J0, _ = self.initialize(env, init_kpts=init_kpts)
         log.initial_jacobian = J0.copy()
@@ -676,6 +713,7 @@ class WiggleToClickAgent:
             cursor_before = _cursor_norm(batch, self.state)
             cur_holding = self._is_holding_object(env)
             if self._was_holding and not cur_holding and self._gripper_cmd_state == "close":
+                self._held_grasp_offset_xy = np.zeros(2, dtype=np.float64)
                 log.history.append(
                     "PROPRIOCEPTIVE ALERT: Finger gap dropped to empty — the held object SLIPPED OUT during movement! "
                     "You are NO LONGER holding it. Open the gripper and re-grasp the target object."

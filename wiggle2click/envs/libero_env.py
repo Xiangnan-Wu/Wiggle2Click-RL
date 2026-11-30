@@ -62,6 +62,9 @@ class LiberoEnvAdapter(RobotEnv):
         cam1_name: str = "agentview",
         cam2_name: Optional[str] = None,
         render_size: int = 384,
+        include_wrist: bool = False,
+        wrist_cam_name: str = "robot0_eye_in_hand",
+        wrist_render_size: int = 256,
         max_inner_steps: int = 24,
         pos_tol_m: float = 0.0018,
         on_substep_callback: Optional[Callable[[CameraBatch], None]] = None,
@@ -73,6 +76,9 @@ class LiberoEnvAdapter(RobotEnv):
             "robot0_eye_in_hand" if layout == "fixed_wrist" else "sideview"
         )
         self.render_size = int(render_size)
+        self.include_wrist = bool(include_wrist)
+        self.wrist_cam_name = wrist_cam_name
+        self.wrist_render_size = int(wrist_render_size)
         self.max_inner_steps = int(max_inner_steps)
         self.pos_tol_m = float(pos_tol_m)
         self.on_substep_callback = on_substep_callback
@@ -107,16 +113,23 @@ class LiberoEnvAdapter(RobotEnv):
         self._rot_ref = self._ee_rotmat()
         return self.read_cameras()
 
-    def _render_cam(self, cam_name: str) -> np.ndarray:
+    def _render_cam(self, cam_name: str, size: Optional[int] = None) -> np.ndarray:
         # MuJoCo sim.render returns upside-down OpenGL buffer -> [::-1] makes it right-side-up!
-        img = self.sim.render(camera_name=cam_name, width=self.render_size, height=self.render_size)
+        sz = int(size or self.render_size)
+        img = self.sim.render(camera_name=cam_name, width=sz, height=sz)
         return img[::-1].copy()
 
     def read_cameras(self) -> CameraBatch:
+        wrist_img = (
+            self._render_cam(self.wrist_cam_name, size=self.wrist_render_size)
+            if self.include_wrist
+            else None
+        )
         return CameraBatch(
             view1=self._render_cam(self.cam1_name),
             view2=self._render_cam(self.cam2_name),
             layout=self.layout,
+            wrist=wrist_img,
         )
 
     def _ee_pos(self) -> np.ndarray:

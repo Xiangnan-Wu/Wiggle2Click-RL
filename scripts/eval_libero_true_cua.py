@@ -202,6 +202,15 @@ class MultiTurnVideoRecorder:
             batch.view2, c2, v2, m2, "VIEW 2 (sideview)",
             tgt_pts=self.target_pts_v2, bbox_norm=self.bbox_v2, epi_seg=self.epipolar_line_v2,
         )
+        # Optional live WRIST CAM Picture-in-Picture inset in top-right of View 2!
+        if batch.wrist is not None:
+            pip = 148
+            w_rs = cv2.resize(batch.wrist, (pip, pip), interpolation=cv2.INTER_AREA)
+            x0, y0 = self.size - pip - 8, 8
+            cv2.rectangle(im2, (x0 - 2, y0 - 2), (x0 + pip + 2, y0 + pip + 2), (60, 220, 255), 2)
+            im2[y0:y0 + pip, x0:x0 + pip] = w_rs
+            cv2.rectangle(im2, (x0, y0), (x0 + 82, y0 + 18), (16, 26, 42), -1)
+            cv2.putText(im2, "WRIST CAM", (x0 + 4, y0 + 13), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (120, 240, 255), 1, cv2.LINE_AA)
         sep = np.full((self.size, self.sep_w, 3), 235, dtype=np.uint8)
         canvas = np.full((self.out_h, self.out_w, 3), 24, dtype=np.uint8)
         canvas[self.header_h:, :] = np.concatenate([im1, sep, im2], axis=1)
@@ -256,7 +265,15 @@ def run_true_cua_episode(
     raw = OffScreenRenderEnv(bddl_file_name=str(bddl), camera_heights=render_size, camera_widths=render_size)
     raw.seed(42 + trial)
 
-    adapter = LiberoEnvAdapter(raw, layout="dual_fixed", cam1_name="agentview", cam2_name="sideview", render_size=render_size)
+    adapter = LiberoEnvAdapter(
+        raw,
+        layout="dual_fixed",
+        cam1_name="agentview",
+        cam2_name="sideview",
+        render_size=render_size,
+        include_wrist=True,
+        wrist_render_size=256,
+    )
     tracker: Optional[SAM2HandMaskTracker] = None
     rec: Optional[MultiTurnVideoRecorder] = None
 
@@ -299,7 +316,7 @@ def run_true_cua_episode(
             presence_penalty=0.5,
             repetition_penalty=1.08,
             max_tokens=max_tokens,
-            grounding_max_tokens=1024,
+            grounding_max_tokens=768,
             enable_thinking=enable_thinking,
             timeout=180.0,
         )
@@ -391,12 +408,15 @@ def run_true_cua_episode(
         def _on_turn(trace: TurnTrace, prompt_img: np.ndarray) -> None:
             turn_counter[0] = trace.turn
             Image.fromarray(prompt_img).save(ep_dir / f"turn_{trace.turn:02d}_obs.png")
+            b_now = adapter.read_cameras()
+            if b_now.wrist is not None:
+                Image.fromarray(b_now.wrist).save(ep_dir / f"turn_{trace.turn:02d}_wrist.png")
             if isinstance(trace.grounding_info, dict) and "bbox_v1" in trace.grounding_info:
                 g_img = _render_grounding_overlay(prompt_img, trace.grounding_info, render_size)
                 Image.fromarray(g_img).save(ep_dir / f"turn_{trace.turn:02d}_grounded.png")
             if rec is not None:
                 rec.phase = f"T{trace.turn}: {trace.action.upper()} | {trace.outcome_message[:48]}"
-                rec.add_frame(adapter.read_cameras(), tracker=tracker, repeat=12)
+                rec.add_frame(b_now, tracker=tracker, repeat=12)
                 rec.set_target(rec.phase, None, None)
             print(
                 f"  [Turn {trace.turn:02d}] action={trace.action} cmd={json.dumps(trace.command, ensure_ascii=False)} "
