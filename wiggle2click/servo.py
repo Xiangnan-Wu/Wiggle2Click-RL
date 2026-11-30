@@ -187,7 +187,7 @@ class WeightedBroydenServo:
             else:
                 u_curr = state.pixels
                 vis = state.visibility
-                e = u_curr - u_target
+                e = self._pinch_error(u_curr, u_target, vis)
                 J_eff = J_curr
                 active_dof = self.dof
 
@@ -223,7 +223,9 @@ class WeightedBroydenServo:
 
             if fb.contact_triggered:
                 err_after = self.weighted_rms_error(
-                    (state.tcp_pixels(locked_modes=locked_modes) - u_target) if tcp_only else (state.pixels - u_target),
+                    (state.tcp_pixels(locked_modes=locked_modes) - u_target)
+                    if tcp_only
+                    else self._pinch_error(state.pixels, u_target, state.visibility),
                     state.tcp_visibility(locked_modes=locked_modes) if tcp_only else state.visibility,
                 )
                 traj_errors.append(err_after)
@@ -278,7 +280,9 @@ class WeightedBroydenServo:
                 J_curr = self.broyden_update(J_curr, dx_actual, du_full, vis_joint)
 
         final_err = self.weighted_rms_error(
-            (state.tcp_pixels(locked_modes=locked_modes) - u_target) if tcp_only else (state.pixels - u_target),
+            (state.tcp_pixels(locked_modes=locked_modes) - u_target)
+            if tcp_only
+            else self._pinch_error(state.pixels, u_target, state.visibility),
             state.tcp_visibility(locked_modes=locked_modes) if tcp_only else state.visibility,
         )
         traj_errors.append(final_err)
@@ -295,6 +299,47 @@ class WeightedBroydenServo:
                 trajectory_errors=traj_errors,
             ),
         )
+
+    def _pinch_error(
+        self,
+        u_curr: np.ndarray,
+        u_target: np.ndarray,
+        visibility: np.ndarray,
+    ) -> np.ndarray:
+        """Span-scale-invariant 4-DoF pinch error decomposition (zero magic constants).
+
+        For 4-DoF dual-fingertip targets (m=8), decomposes residual into TCP midpoint error `c_err`
+        (drives x, y, z) and pure perpendicular orientation error `s_err` (drives yaw only),
+        orthogonally projecting out the parallel radial span-length component along `(R - L)` so
+        perspective/Jacobian span-scale mismatch can NEVER leak into `+z` lift-off or stall convergence.
+        """
+        if self.dof != 4 or u_curr.shape[0] != 8 or u_target.shape[0] != 8:
+            return u_curr - u_target
+
+        e = np.empty(8, dtype=np.float64)
+        for off in (0, 4):
+            if float(visibility[off]) > 0.2 and float(visibility[off + 2]) > 0.2:
+                c_curr = 0.5 * (u_curr[off:off + 2] + u_curr[off + 2:off + 4])
+                c_tgt = 0.5 * (u_target[off:off + 2] + u_target[off + 2:off + 4])
+                c_err = c_curr - c_tgt
+
+                s_curr = 0.5 * (u_curr[off + 2:off + 4] - u_curr[off:off + 2])
+                s_tgt = 0.5 * (u_target[off + 2:off + 4] - u_target[off:off + 2])
+                n_c = float(np.linalg.norm(s_curr))
+                n_t = float(np.linalg.norm(s_tgt))
+                if n_c > 1.0 and n_t > 1.0:
+                    s_hat = s_curr / n_c
+                    s_tgt_matched = s_tgt * (n_c / n_t)
+                    s_err_raw = s_curr - s_tgt_matched
+                    s_err = s_err_raw - float(np.dot(s_err_raw, s_hat)) * s_hat
+                else:
+                    s_err = np.zeros(2, dtype=np.float64)
+
+                e[off:off + 2] = c_err - s_err
+                e[off + 2:off + 4] = c_err + s_err
+            else:
+                e[off:off + 4] = u_curr[off:off + 4] - u_target[off:off + 4]
+        return e
 
     @staticmethod
     def _tcp_rows(

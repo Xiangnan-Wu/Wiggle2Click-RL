@@ -122,6 +122,8 @@ class WiggleToClickAgent:
         self.state: Optional[TrackingState] = None
         self._gripper_cmd_state: str = "open"
         self._was_holding: bool = False
+        self._last_pinch_height_m: float = 0.0
+        self._held_height_m: float = 0.0
         self._target_cb: Optional[Callable[[str, Optional[np.ndarray], Optional[dict]], None]] = None
 
     def _emit_target(
@@ -143,14 +145,133 @@ class WiggleToClickAgent:
             return True
         return float(w_m) >= 0.0035
 
-    def _safe_hover_z(self, env, J_tcp: np.ndarray, u_target_raw: np.ndarray, z_off_m: float) -> float:
-        """Compute vertical hover clearance purely from `config.hover_meters` (preserving current lift when carrying)."""
+    @staticmethod
+    def _estimate_bbox_height_m(
+        bbox_v1: Optional[list[float]],
+        bbox_v2: Optional[list[float]],
+        shape1: tuple[int, int],
+        shape2: tuple[int, int],
+        J_tcp: np.ndarray,
+    ) -> float:
+        """Zero-calibration multi-view upper bound on an object's 3D vertical height purely via J_tcp[:, 2]."""
+        ests: list[float] = []
+        for bbox, shape, jz in (
+            (bbox_v1, shape1, J_tcp[0:2, 2]),
+            (bbox_v2, shape2, J_tcp[2:4, 2]),
+        ):
+            if bbox is None or len(bbox) != 4:
+                continue
+            jz_norm = float(np.linalg.norm(jz))
+            if jz_norm < 1e-3:
+                continue
+            h_img, w_img = shape
+            bw_px = abs(float(bbox[2]) - float(bbox[0])) * (w_img - 1) / 1000.0
+            bh_px = abs(float(bbox[3]) - float(bbox[1])) * (h_img - 1) / 1000.0
+            n_hat = jz / jz_norm
+            proj_px = abs(float(n_hat[0])) * bw_px + abs(float(n_hat[1])) * bh_px
+            ests.append(proj_px / jz_norm)
+        return float(min(ests)) if ests else 0.0
+
+    @staticmethod
+    def _clamp_vertical_lift(
+        u_base4: np.ndarray,
+        j_z: np.ndarray,
+        dz_req: float,
+        shape1: tuple[int, int],
+        shape2: tuple[int, int],
+        margin: float = 16.0,
+    ) -> float:
+        """Analytically clamp a vertical lift along J_tcp[:, 2] so TCP remains visible in both frames."""
+        if dz_req <= 0.0:
+            return 0.0
+        h1, w1 = shape1
+        h2, w2 = shape2
+        bounds = (
+            (margin, float(w1) - margin),
+            (margin, float(h1) - margin),
+            (margin, float(w2) - margin),
+            (margin, float(h2) - margin),
+        )
+        dz_max = float(dz_req)
+        for i, (lo, hi) in enumerate(bounds):
+            v = float(j_z[i])
+            if v > 1e-6:
+                dz_max = min(dz_max, (hi - float(u_base4[i])) / v)
+            elif v < -1e-6:
+                dz_max = min(dz_max, (lo - float(u_base4[i])) / v)
+        return float(max(0.0, dz_max))
+
+    def _safe_hover_z(
+        self,
+        env,
+        J_tcp: np.ndarray,
+        u_target_raw: np.ndarray,
+        z_off_m: float,
+        dest_height_m: float = 0.0,
+    ) -> float:
+        """Self-measured vertical clearance purely from `config.hover_meters` and Jacobian-measured bbox heights."""
         base_hover = max(self.config.hover_meters, z_off_m)
         if not self._is_holding_object(env):
             return base_hover
         assert self.state is not None
         d_curr = np.linalg.lstsq(J_tcp, self.state.tcp_pixels() - u_target_raw, rcond=None)[0]
-        return float(max(base_hover, float(d_curr[2])))
+        clearance_z = max(base_hover, self._held_height_m + 0.5 * max(0.0, dest_height_m))
+        return float(max(clearance_z, float(d_curr[2])))
+
+    def _measure_held_object_offset_xy(
+        self,
+        batch_live: CameraBatch,
+        J_tcp: np.ndarray,
+    ) -> tuple[np.ndarray, Optional[dict]]:
+        """Option A: Pure 2D visual closed-loop measurement of the held object's live horizontal offset
+        from the tracked TCP (`d_held_xy = p_held_xy - p_tcp_xy`) across both uncalibrated fixed views.
+
+        Zero hardcoded magic numbers: validated purely by SVD epipolar consistency and the rigid
+        physical attachment invariant `||p_held - p_tcp|| <= D_held` (the held object's own visual diameter).
+        """
+        if not hasattr(self.vlm, "ground_target_dual_view") or self.state is None or self.J is None:
+            return np.zeros(2, dtype=np.float64), None
+        query = (
+            "the object currently grasped and held by the robot gripper fingers "
+            "(tight box around the held object only, excluding the robot arm)"
+        )
+        try:
+            g_held = self.vlm.ground_target_dual_view(
+                query, batch_live, self.state, self.J, tau_epi=self.config.tau_epi
+            )
+        except Exception:
+            return np.zeros(2, dtype=np.float64), None
+
+        if not g_held.get("epipolar_consistent", False) or float(np.linalg.cond(J_tcp)) >= 1e3:
+            return np.zeros(2, dtype=np.float64), {**g_held, "accepted": False}
+
+        u_held4 = np.concatenate([g_held["center_v1_px"], g_held["center_v2_px"]])
+        u_tcp4 = self.state.tcp_pixels()
+        d_held_3d = np.linalg.lstsq(J_tcp, u_held4 - u_tcp4, rcond=None)[0]
+
+        J_xy = J_tcp[0:2, 0:2]
+        bw1 = abs(float(g_held["bbox_v1"][2]) - float(g_held["bbox_v1"][0])) * (batch_live.shape1[1] - 1) / 1000.0
+        bh1 = abs(float(g_held["bbox_v1"][3]) - float(g_held["bbox_v1"][1])) * (batch_live.shape1[0] - 1) / 1000.0
+        if float(np.linalg.cond(J_xy)) < 1e3:
+            w_m = float(np.linalg.norm(np.linalg.lstsq(J_xy, np.array([bw1, 0.0]), rcond=None)[0]))
+            h_m = float(np.linalg.norm(np.linalg.lstsq(J_xy, np.array([0.0, bh1]), rcond=None)[0]))
+            d_obj_xy = max(w_m, h_m)
+        else:
+            d_obj_xy = 0.0
+        h_obj_z = self._estimate_bbox_height_m(
+            g_held.get("bbox_v1"), g_held.get("bbox_v2"), batch_live.shape1, batch_live.shape2, J_tcp
+        )
+        diam_m = float(np.hypot(d_obj_xy, h_obj_z))
+        accepted = diam_m > 1e-3 and float(np.linalg.norm(d_held_3d)) <= diam_m
+        meta = {
+            **g_held,
+            "accepted": bool(accepted),
+            "d_held_cm": [round(float(x) * 100.0, 2) for x in d_held_3d],
+            "diam_cm": round(diam_m * 100.0, 2),
+        }
+        if not accepted:
+            return np.zeros(2, dtype=np.float64), meta
+        return d_held_3d[:2].copy(), meta
 
     def _gripper_status_str(self, env) -> str:
         """Proprioceptive gripper status string shown to the CUA Planner every turn."""
@@ -175,6 +296,8 @@ class WiggleToClickAgent:
     ) -> tuple[np.ndarray, TrackingState]:
         """Step 1: Self-Discover gripper/tool tips (0.2s) + Active Micro-Probe initial Jacobian (0.4s)."""
         self._gripper_cmd_state = "open"
+        self._last_pinch_height_m = 0.0
+        self._held_height_m = 0.0
         fg_masks = None
         if init_kpts is not None:
             kpts1, kpts2 = init_kpts
@@ -236,6 +359,10 @@ class WiggleToClickAgent:
             self._gripper_cmd_state = cmd.gripper_state
             fb = env.set_gripper(cmd.gripper_state)
             self.state = self.tracker.update(env.read_cameras())
+            if cmd.gripper_state == "open":
+                self._held_height_m = 0.0
+            else:
+                self._held_height_m = self._last_pinch_height_m if self._is_holding_object(env) else 0.0
             gap_str = ""
             if fb.gripper_width_m is not None:
                 gap_cm = fb.gripper_width_m * 100.0
@@ -275,6 +402,7 @@ class WiggleToClickAgent:
             grounded_note = ""
             skip_epi = False
             epi_res_val = 0.0
+            dest_height_m = 0.0
             if cmd.target is not None:
                 tgt_l = cmd.target.strip().lower()
                 if tgt_l in ("current", "current_tcp", "here", "self"):
@@ -291,6 +419,9 @@ class WiggleToClickAgent:
                     )
                     u1, u2 = g["center_v1_px"], g["center_v2_px"]
                     u_target_raw = np.concatenate([u1, u2])
+                    dest_height_m = self._estimate_bbox_height_m(
+                        g.get("bbox_v1"), g.get("bbox_v2"), batch.shape1, batch.shape2, J_tcp
+                    )
                     cmd.view1 = [round(float(v), 1) for v in pixels_to_norm1000(u_target_raw[0:2], batch.shape1)]
                     cmd.view2 = [round(float(v), 1) for v in pixels_to_norm1000(u_target_raw[2:4], batch.shape2)]
                     cmd.grounding_info = {
@@ -341,41 +472,96 @@ class WiggleToClickAgent:
             total_steps = 0
             total_reprobes = 0
             is_cur_tgt = (cmd.target or "").strip().lower() in ("current", "current_tcp", "here", "self")
+            did_hover = False
+            moved_to_target = False
+            u_hover = u_target_tcp.copy()
+            outcome: Optional[ServoOutcome] = None
+
             if cmd.approach == "top" and self.config.hover_meters > 0.0 and not is_cur_tgt:
-                hover_z = self._safe_hover_z(env, J_tcp, u_target_raw, z_off_m)
-                # Lift straight up to hover_z before lateral transit when carrying an object
+                hover_z = self._safe_hover_z(env, J_tcp, u_target_raw, z_off_m, dest_height_m=dest_height_m)
+                # Stage 1: Lift straight up to self-measured hover_z before lateral transit when carrying an object
                 if self._is_holding_object(env):
                     u_curr4 = self.state.tcp_pixels()
                     d_curr = np.linalg.lstsq(J_tcp, u_curr4 - u_target_raw, rcond=None)[0]
-                    dz_need = hover_z - float(d_curr[2])
+                    dz_need = self._clamp_vertical_lift(
+                        u_curr4, J_tcp[:, 2], hover_z - float(d_curr[2]), batch.shape1, batch.shape2
+                    )
                     if dz_need > 0.02:
                         u_lift = u_curr4 + dz_need * J_tcp[:, 2]
-                        h1, w1 = batch.shape1
-                        h2, w2 = batch.shape2
-                        if (
-                            0 <= u_lift[0] < w1 and 0 <= u_lift[1] < h1
-                            and 0 <= u_lift[2] < w2 and 0 <= u_lift[3] < h2
-                        ):
-                            self._emit_target("CLICK CARRY LIFT", u_lift, cmd.grounding_info)
-                            self.J, self.state, lift_out = self.servo.servo_to_target(
-                                env, self.tracker, self.J, u_lift, tcp_only=True
-                            )
-                            total_steps += lift_out.steps_taken
-                            total_reprobes += lift_out.reprobe_count
-                            J_tcp = extract_tcp_jacobian_4x3(self.J)
-                if z_off_m < hover_z - 0.02:
-                    u_hover = u_target_raw + hover_z * J_tcp[:, 2]
+                        self._emit_target("CLICK CARRY LIFT", u_lift, cmd.grounding_info)
+                        self.J, self.state, lift_out = self.servo.servo_to_target(
+                            env, self.tracker, self.J, u_lift, tcp_only=True
+                        )
+                        total_steps += lift_out.steps_taken
+                        total_reprobes += lift_out.reprobe_count
+                        J_tcp = extract_tcp_jacobian_4x3(self.J)
+                # Stage 2: Transit laterally above target at hover_z (clamped in-frame)
+                hover_z_vis = self._clamp_vertical_lift(
+                    u_target_raw, J_tcp[:, 2], hover_z, batch.shape1, batch.shape2
+                )
+                if z_off_m < hover_z_vis - 0.02:
+                    u_hover = u_target_raw + hover_z_vis * J_tcp[:, 2]
                     self._emit_target("CLICK HOVER ALIGN", u_hover, cmd.grounding_info)
                     self.J, self.state, hover_out = self.servo.servo_to_target(
                         env, self.tracker, self.J, u_hover, tcp_only=True
                     )
                     total_steps += hover_out.steps_taken
                     total_reprobes += hover_out.reprobe_count
+                    J_tcp = extract_tcp_jacobian_4x3(self.J)
+                    did_hover = True
+                elif self._is_holding_object(env) and cmd.target is not None:
+                    # Target itself is already at/above hover_z -> move above target first before visual held-obj check
+                    u_target_tcp = u_target_raw + z_off_m * J_tcp[:, 2]
+                    self._emit_target("CLICK MOVE ALIGN", u_target_tcp, cmd.grounding_info)
+                    self.J, self.state, outcome = self.servo.servo_to_target(
+                        env, self.tracker, self.J, u_target_tcp, tcp_only=True
+                    )
+                    total_steps += outcome.steps_taken
+                    total_reprobes += outcome.reprobe_count
+                    J_tcp = extract_tcp_jacobian_4x3(self.J)
+                    moved_to_target = True
 
-            self._emit_target("CLICK MOVE ALIGN", u_target_tcp, cmd.grounding_info)
-            self.J, self.state, outcome = self.servo.servo_to_target(
-                env, self.tracker, self.J, u_target_tcp, tcp_only=True
-            )
+            # Stage 3 (Option A): Pure 2D visual closed-loop alignment of the HELD OBJECT itself over destination
+            if (
+                self._is_holding_object(env)
+                and cmd.target is not None
+                and not is_cur_tgt
+                and hasattr(self.vlm, "ground_target_dual_view")
+            ):
+                batch_live = env.read_cameras() if (did_hover or moved_to_target or total_steps > 0) else batch
+                d_held_xy, g_held = self._measure_held_object_offset_xy(batch_live, J_tcp)
+                if isinstance(cmd.grounding_info, dict) and g_held is not None:
+                    cmd.grounding_info["held_object_align"] = _json_safe_ground(g_held)
+                if float(np.linalg.norm(d_held_xy)) > 0.010:
+                    u_shift_xy = -(J_tcp[:, 0:2] @ d_held_xy)
+                    grounded_note += (
+                        f" [visual held-obj align: dxy=({d_held_xy[0]*100:+.1f},{d_held_xy[1]*100:+.1f})cm]"
+                    )
+                    if moved_to_target:
+                        u_aligned = u_target_tcp + u_shift_xy
+                        self._emit_target("CLICK OBJECT ALIGN", u_aligned, cmd.grounding_info)
+                        self.J, self.state, outcome = self.servo.servo_to_target(
+                            env, self.tracker, self.J, u_aligned, tcp_only=True
+                        )
+                        J_tcp = extract_tcp_jacobian_4x3(self.J)
+                    else:
+                        if did_hover:
+                            u_hover_aligned = u_hover + u_shift_xy
+                            self._emit_target("CLICK OBJECT ALIGN", u_hover_aligned, cmd.grounding_info)
+                            self.J, self.state, align_out = self.servo.servo_to_target(
+                                env, self.tracker, self.J, u_hover_aligned, tcp_only=True
+                            )
+                            total_steps += align_out.steps_taken
+                            total_reprobes += align_out.reprobe_count
+                            J_tcp = extract_tcp_jacobian_4x3(self.J)
+                        u_target_tcp = u_target_raw + z_off_m * J_tcp[:, 2] + u_shift_xy
+
+            if not moved_to_target:
+                self._emit_target("CLICK MOVE ALIGN", u_target_tcp, cmd.grounding_info)
+                self.J, self.state, outcome = self.servo.servo_to_target(
+                    env, self.tracker, self.J, u_target_tcp, tcp_only=True
+                )
+            assert outcome is not None
             outcome.steps_taken += total_steps
             outcome.reprobe_count += total_reprobes
             outcome.epipolar_residual = epi_res_val
@@ -392,6 +578,9 @@ class WiggleToClickAgent:
                     raise ValueError("VLM backend does not implement dual-view & close-up pinch grounding.")
                 g = self.vlm.ground_target_dual_view(
                     cmd.target, batch, self.state, self.J, tau_epi=self.config.tau_epi
+                )
+                self._last_pinch_height_m = self._estimate_bbox_height_m(
+                    g.get("bbox_v1"), g.get("bbox_v2"), batch.shape1, batch.shape2, J_tcp
                 )
                 p_info = self.vlm.ground_pinch_contacts_closeup(
                     cmd.target, g["bbox_v1"], batch, self.state, self.J
@@ -839,7 +1028,7 @@ class WiggleToClickAgent:
             if isinstance(g_info, dict):
                 g_time += float(g_info.get("ground_time_s", 0.0) or 0.0)
                 g_time += float(g_info.get("closeup_time_s", 0.0) or 0.0)
-                for sub_k in ("start", "end"):
+                for sub_k in ("start", "end", "held_object_align"):
                     sub = g_info.get(sub_k)
                     if isinstance(sub, dict):
                         g_time += float(sub.get("ground_time_s", 0.0) or 0.0)

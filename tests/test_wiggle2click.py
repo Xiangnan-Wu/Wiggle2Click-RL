@@ -327,3 +327,127 @@ def test_minimal_zero_magic_free_pinch_transfer():
     mid = gi["pinch_center_v1_norm1000"]
     assert 450.0 <= mid[0] <= 620.0 and 450.0 <= mid[1] <= 620.0
     assert not hasattr(agent, "_held_grasp_offset_xy")
+
+
+def test_span_invariant_4dof_pinch_error_and_visual_held_align():
+    """Verify (1) span-scale-invariant 4-DoF pinch error has zero z-leakage under inflated span,
+    (2) Jacobian-based bbox height estimation separates tall vs flat objects, and
+    (3) Option A pure 2D visual held-object alignment shifts TCP so the held object lands on destination."""
+    servo = WeightedBroydenServo(dof=4)
+    # 1. Exact same midpoint & orientation, but target span is 1.5x wider -> error MUST be identically 0!
+    u_curr = np.array([100.0, 200.0, 140.0, 200.0, 210.0, 180.0, 220.0, 190.0])
+    u_infl = np.array([90.0, 200.0, 150.0, 200.0, 205.0, 175.0, 225.0, 195.0])
+    vis = np.ones(8, dtype=np.float64)
+    err_zero = servo._pinch_error(u_curr, u_infl, vis)
+    assert float(np.linalg.norm(err_zero)) < 1e-9
+
+    # 90-deg rotated target -> midpoint error still 0, finger error purely perpendicular (no radial component!)
+    u_rot = np.array([120.0, 170.0, 120.0, 230.0, 215.0, 185.0, 215.0, 185.0])
+    err_rot = servo._pinch_error(u_curr, u_rot, vis)
+    assert np.allclose(0.5 * (err_rot[0:2] + err_rot[2:4]), 0.0)
+    assert abs(err_rot[0]) < 1e-9 and abs(err_rot[2]) < 1e-9  # zero radial x-component!
+    assert err_rot[3] < -10.0 and err_rot[1] > 10.0          # pure CCW y-torque on R and L
+
+    # 2. Pure J_tcp[:, 2] multi-view height upper bound
+    J_tcp = np.array([
+        [500.0, 0.0, 0.0],
+        [0.0, 500.0, -400.0],
+        [0.0, 500.0, 0.0],
+        [0.0, 0.0, -500.0],
+    ], dtype=np.float64)
+    # Tall bottle (~15cm tall in both views) vs flat plate (tall in oblique v1, thin in side v2)
+    h_bottle = WiggleToClickAgent._estimate_bbox_height_m(
+        [450, 400, 550, 540], [450, 400, 550, 550], (512, 512), (512, 512), J_tcp
+    )
+    h_plate = WiggleToClickAgent._estimate_bbox_height_m(
+        [400, 400, 600, 560], [400, 500, 600, 530], (512, 512), (512, 512), J_tcp
+    )
+    assert 0.12 <= h_bottle <= 0.19, f"Unexpected bottle height: {h_bottle}"
+    assert h_plate < 0.04, f"Flat plate height should use tighter side view: {h_plate}"
+
+    # 3. Option A pure visual closed-loop held-object alignment
+    env = SyntheticTabletopEnv(TabletopConfig(seed=42))
+    env.reset(
+        ee_pos=np.array([0.0, 0.0, 0.22]),
+        obj_pos=np.array([0.0, 0.0, 0.025]),
+        goal_pos=np.array([0.08, 0.04, 0.025]),
+    )
+    tracker = GroundTruthNoisyTracker(env, mode="fingertips", sigma_pix=0.0)
+    agent = WiggleToClickAgent(
+        vlm=ScriptedNoisyGUIAgent(env, [], seed=42),
+        tracker=tracker,
+        config=WiggleToClickConfig(dof=4, mode="fingertips", enable_self_discovery=False),
+    )
+    agent.initialize(env)
+    agent._gripper_cmd_state = "close"  # simulate holding an object
+
+    # Rim-grasped wide bowl whose body center hangs 5.5 cm in -x from TCP
+    rim_offset_3d = np.array([-0.055, 0.0, -0.02])
+    dest_3d = np.array([0.08, 0.04, 0.05])
+
+    class _StubVisualAlignVLM(ScriptedNoisyGUIAgent):
+        def __init__(self, e, reject_far=False):
+            super().__init__(e, [], seed=42)
+            self.reject_far = reject_far
+
+        def ground_target_dual_view(self, query, b, st, J, tau_epi=0.28):
+            if "currently grasped" in query:
+                # Live held bowl position = current TCP + rim_offset (or fake duplicate 35cm away)
+                p3 = (self.env.ee_pos + np.array([0.35, 0.0, -0.10])) if self.reject_far else (self.env.ee_pos + rim_offset_3d)
+                r_box = 0.07  # 14 cm bowl diameter
+            else:
+                p3 = dest_3d
+                r_box = 0.06
+            u1, u2 = self.env.project_point_both_views(p3)
+            # Project realistic bbox corners around p3
+            pts1 = np.array([self.env.project_point_both_views(p3 + d)[0] for d in (
+                np.array([-r_box, -r_box, -0.02]), np.array([r_box, r_box, 0.02]),
+                np.array([-r_box, r_box, 0.02]), np.array([r_box, -r_box, -0.02]),
+            )])
+            pts2 = np.array([self.env.project_point_both_views(p3 + d)[1] for d in (
+                np.array([-r_box, -r_box, -0.02]), np.array([r_box, r_box, 0.02]),
+                np.array([-r_box, r_box, 0.02]), np.array([r_box, -r_box, -0.02]),
+            )])
+            h1, w1 = b.shape1
+            h2, w2 = b.shape2
+            b1 = [
+                float(np.min(pts1[:, 0]) * 1000.0 / (w1 - 1)),
+                float(np.min(pts1[:, 1]) * 1000.0 / (h1 - 1)),
+                float(np.max(pts1[:, 0]) * 1000.0 / (w1 - 1)),
+                float(np.max(pts1[:, 1]) * 1000.0 / (h1 - 1)),
+            ]
+            b2 = [
+                float(np.min(pts2[:, 0]) * 1000.0 / (w2 - 1)),
+                float(np.min(pts2[:, 1]) * 1000.0 / (h2 - 1)),
+                float(np.max(pts2[:, 0]) * 1000.0 / (w2 - 1)),
+                float(np.max(pts2[:, 1]) * 1000.0 / (h2 - 1)),
+            ]
+            return {
+                "query": query,
+                "bbox_v1": b1,
+                "bbox_v2": b2,
+                "center_v1_px": u1,
+                "center_v2_px": u2,
+                "epipolar_residual": 0.02,
+                "epipolar_consistent": True,
+                "epipolar_disambiguated": False,
+                "epipolar_line_v2": None,
+                "ground_time_s": 1.0,
+            }
+
+    from wiggle2click.types import GUICommand
+    agent.vlm = _StubVisualAlignVLM(env, reject_far=False)
+    cmd = GUICommand(action="click", target="the stove", approach="top", z_offset_cm=0.0)
+    outcome, _, _ = agent.execute_command(env, cmd, env.read_cameras())
+    # Held bowl body center (ee_pos + rim_offset_3d) MUST land directly on dest_3d in XY!
+    held_bowl_xy = (env.ee_pos + rim_offset_3d)[:2]
+    assert float(np.linalg.norm(held_bowl_xy - dest_3d[:2])) < 0.015, (
+        f"Held bowl failed to align over dest: bowl_xy={held_bowl_xy}, dest_xy={dest_3d[:2]}, ee={env.ee_pos}"
+    )
+    assert cmd.grounding_info["held_object_align"]["accepted"] is True
+
+    # Physical attachment invariant MUST reject a distractor bowl 35 cm away!
+    agent.vlm = _StubVisualAlignVLM(env, reject_far=True)
+    d_bad, meta_bad = agent._measure_held_object_offset_xy(env.read_cameras(), agent.J[:4, :3])
+    assert np.allclose(d_bad, 0.0)
+    assert meta_bad is not None and meta_bad["accepted"] is False

@@ -58,11 +58,11 @@ General operating principles:
 - Emit ONE atomic action per turn and ALWAYS trust the latest live images and proprioceptive gripper state over earlier history (e.g., if the gripper became CLOSED — EMPTY after moving, the object slipped out: open the gripper and re-grasp!).
 - Standard pick-and-place flow:
   (a) Ensure gripper is OPEN (if CLOSED and empty, call gripper "open" first!).
-  (b) Call `pinch` on the target object with "approach": "top", "z_offset_cm": 0.
+  (b) To grasp an object, call `pinch` DIRECTLY on the target object with "approach": "top", "z_offset_cm": 0 (it automatically hovers above first and descends cleanly — do NOT call `click` to park above a small object before `pinch`, because the gripper body would occlude the object from the fixed cameras!).
   (c) Visually verify the fingers straddle the object (or its thin rim wall), then call `gripper` "close". Check feedback: if EMPTY GRASP, open the gripper and retry `pinch` slightly lower (e.g. "z_offset_cm": -2).
   (d) Once HOLDING OBJECT is confirmed, lift straight up with `click` ("target": "current", "approach": "direct", "z_offset_cm": 15).
-  (e) Carry above the destination with `click` ("target": "<destination>", "approach": "top", "z_offset_cm": 10).
-  (f) Inspect the fresh images: verify the HELD OBJECT itself (not only the TCP crosshair — remember a rim-grasped object hangs slightly off-center from TCP!) is directly above the destination. Lower gently if high (e.g. `click` "target": "current", "z_offset_cm": -5, or lateral fine-adjust), then call `gripper` "open".
+  (e) Carry above the destination with `click` ("target": "<destination>", "approach": "top", "z_offset_cm": 10) — while holding an object, `click` automatically lifts clear and visually aligns the held object itself over the destination.
+  (f) Inspect the fresh images: verify the HELD OBJECT itself is centered directly above the destination. Lower gently if high (e.g. `click` "target": "current", "z_offset_cm": -5, or `click` destination at `z_offset_cm`: 0), then call `gripper` "open".
   (g) Visually confirm the object rests stably at the goal, then call `done`.
 """
 
@@ -677,15 +677,28 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
 
         q_clean = query.replace('"', "'").strip()
         jaw_cm = jaw_m * 100.0
+        J_xy = J_tcp[0:2, 0:2]
+        if float(np.linalg.cond(J_xy)) < 1e3:
+            obj_w_cm = float(np.linalg.norm(np.linalg.lstsq(J_xy, np.array([bw_px, 0.0]), rcond=None)[0])) * 100.0
+            obj_h_cm = float(np.linalg.norm(np.linalg.lstsq(J_xy, np.array([0.0, bh_px]), rcond=None)[0])) * 100.0
+            scale_line = (
+                f'Measured scale from robot Jacobian: cyan box ≈ {obj_w_cm:.1f} cm wide x {obj_h_cm:.1f} cm tall; '
+                f'top-left cyan bar = OPEN JAW WIDTH ({jaw_cm:.1f} cm ≈ {jaw_norm_crop} units in 0..1000).\n'
+            )
+        else:
+            obj_w_cm, obj_h_cm = 0.0, 0.0
+            scale_line = (
+                f'The cyan bar at the top-left shows this parallel-jaw gripper\'s exact OPEN JAW WIDTH '
+                f'({jaw_cm:.1f} cm ≈ {jaw_norm_crop} units in 0..1000).\n'
+            )
         p_free = (
             f'This close-up shows the target "{q_clean}" inside the cyan box (ignore objects outside the cyan box).\n'
-            f'The cyan bar at the top-left shows this parallel-jaw gripper\'s exact OPEN JAW WIDTH '
-            f'({jaw_cm:.1f} cm ≈ {jaw_norm_crop} units in 0..1000).\n'
-            f'Visually compare the cyan-boxed target against the cyan bar and output the TWO OPEN FINGERTIP '
+            f'{scale_line}'
+            f'Compare the cyan-boxed target against the open jaw width and output the TWO OPEN FINGERTIP '
             f'landing points "pt1" and "pt2" (integers 0..1000 inside this close-up, spaced ~{jaw_norm_crop} units apart):\n'
-            f'- If the target\'s narrow width fits inside the cyan bar, place "pt1" and "pt2" on opposite outer sides '
+            f'- If the target\'s narrow width fits inside the open jaw ({jaw_cm:.1f} cm), place "pt1" and "pt2" on opposite outer sides '
             f'across that narrow width.\n'
-            f'- If the target is wider than the cyan bar (cannot fit across its middle), pick ONE unobstructed outer '
+            f'- If BOTH width and height exceed the open jaw ({jaw_cm:.1f} cm, cannot fit across its middle), pick ONE unobstructed outer '
             f'rim/edge wall of the cyan-boxed target (preferring a side facing clear empty space, away from obstacles) '
             f'and place "pt1" clearly INSIDE the opening and "pt2" clearly OUTSIDE that wall, crossing the wall perpendicularly.\n'
             f'Output ONLY JSON: {{"pt1": [x1, y1], "pt2": [x2, y2]}}'
@@ -718,6 +731,7 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
             "crop_box_v1_px": [cx0, cy0, cx0 + crop_side, cy0 + crop_side],
             "jaw_bar_px_crop": jaw_px_crop,
             "jaw_open_cm": round(jaw_cm, 2),
+            "obj_footprint_cm": [round(obj_w_cm, 1), round(obj_h_cm, 1)],
             "closeup_time_s": round(float(t_crop), 2),
             "closeup_reasoning": r_crop,
         }
