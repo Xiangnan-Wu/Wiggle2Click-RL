@@ -401,6 +401,7 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         self.last_prompt_text: str = ""
         self.last_raw_reasoning: str = ""
         self.last_raw_content: str = ""
+        self.last_closeup_img: Optional[np.ndarray] = None
 
     @staticmethod
     def _extract_reasoning(msg) -> str:
@@ -599,6 +600,169 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
             "v2_reasoning": r2 + (f"\n[Epipolar Disambiguation]\n{r3}" if r3 else ""),
         }
 
+    @staticmethod
+    def build_som_grasp_candidates_and_sheet(
+        view1_rgb: np.ndarray,
+        bbox_v1: list[float],
+        state: TrackingState,
+        J: np.ndarray,
+        tile_sz: int = 256,
+    ) -> tuple[dict[str, dict[str, Any]], np.ndarray, dict[str, Any]]:
+        """Generate 6 physically scale-accurate open-jaw grasp candidates (A..F) and a 2x3 visual sheet.
+
+        100% zero-calibration & zero object-name hacks:
+        - Uses only the grounded target `bbox_v1`, probed translation Jacobian `J_tcp`, and
+          self-discovered fingertip half-span `L_f` to project exact physical open-finger landing
+          positions `(L, R)` into View 1 pixels:
+            A: center horizontal (across_body)
+            B: center vertical   (across_body)
+            C: left outer rim    (rim_wall, strictly radial: L outside, R inside)
+            D: right outer rim   (rim_wall, strictly radial: L inside,  R outside)
+            E: front/bottom rim  (rim_wall, strictly radial: one inside, one outside)
+            F: back/top rim      (rim_wall, strictly radial: one inside, one outside)
+        """
+        h1, w1 = view1_rgb.shape[:2]
+        bx1 = float(bbox_v1[0]) * (w1 - 1) / 1000.0
+        by1 = float(bbox_v1[1]) * (h1 - 1) / 1000.0
+        bx2 = float(bbox_v1[2]) * (w1 - 1) / 1000.0
+        by2 = float(bbox_v1[3]) * (h1 - 1) / 1000.0
+        c1_px = np.array([0.5 * (bx1 + bx2), 0.5 * (by1 + by2)], dtype=np.float64)
+        bw_px = max(bx2 - bx1, 12.0)
+        bh_px = max(by2 - by1, 12.0)
+        rx, ry = 0.5 * bw_px, 0.5 * bh_px
+
+        J_tcp = extract_tcp_jacobian_4x3(J)
+        J_xy = J_tcp[0:2, 0:2]
+        L_f, _ = estimate_hand_lever_arms(J_tcp, state)
+        jaw_m = 2.0 * L_f
+        px_per_m_v1 = 0.5 * (
+            float(np.linalg.norm(J_tcp[0:2, 0])) + float(np.linalg.norm(J_tcp[0:2, 1]))
+        )
+        jaw_half_px = max(L_f * max(px_per_m_v1, 10.0), 16.0)
+
+        crop_r = int(
+            np.clip(
+                round(max(68.0, 0.72 * max(bw_px, bh_px) + 1.35 * jaw_half_px)),
+                64,
+                min(h1, w1) // 2 - 4,
+            )
+        )
+        cx0 = int(np.clip(round(c1_px[0]) - crop_r, 0, w1 - 2 * crop_r))
+        cy0 = int(np.clip(round(c1_px[1]) - crop_r, 0, h1 - 2 * crop_r))
+        crop_side = 2 * crop_r
+        base_tile = cv2.resize(
+            view1_rgb[cy0:cy0 + crop_side, cx0:cx0 + crop_side],
+            (tile_sz, tile_sz),
+            interpolation=cv2.INTER_CUBIC,
+        )
+
+        scale = float(tile_sz) / float(crop_side)
+
+        def _to_tile(pt_v1: np.ndarray) -> tuple[int, int]:
+            return (
+                int(round((float(pt_v1[0]) - cx0) * scale)),
+                int(round((float(pt_v1[1]) - cy0) * scale)),
+            )
+
+        def _make_candidate(
+            key: str,
+            label: str,
+            grasp_type: str,
+            center_v1: np.ndarray,
+            axis_v1: np.ndarray,
+        ) -> dict[str, Any]:
+            dxy_u = np.linalg.solve(J_xy, axis_v1)
+            dxy_u = dxy_u / (float(np.linalg.norm(dxy_u)) + 1e-9)
+            half_span_v1 = J_xy @ (L_f * dxy_u)
+            if float(np.dot(half_span_v1, axis_v1)) < 0.0:
+                dxy_u = -dxy_u
+                half_span_v1 = -half_span_v1
+            pL = center_v1 - half_span_v1
+            pR = center_v1 + half_span_v1
+            dxy_shift = np.linalg.solve(J_xy, center_v1 - c1_px)
+            return {
+                "key": key,
+                "label": label,
+                "grasp_type": grasp_type,
+                "center_v1_px": center_v1.astype(np.float64),
+                "pt1_v1_px": pL.astype(np.float64),
+                "pt2_v1_px": pR.astype(np.float64),
+                "dxy_unit": dxy_u.astype(np.float64),
+                "dxy_shift": dxy_shift.astype(np.float64),
+            }
+
+        specs = [
+            ("A", "A: CENTER HORIZ", "across_body", c1_px.copy(), np.array([1.0, 0.0])),
+            ("B", "B: CENTER VERT", "across_body", c1_px.copy(), np.array([0.0, 1.0])),
+            ("C", "C: LEFT RIM", "rim_wall", np.array([c1_px[0] - 0.90 * rx, c1_px[1] - 0.05 * ry]), np.array([1.0, 0.0])),
+            ("D", "D: RIGHT RIM", "rim_wall", np.array([c1_px[0] + 0.90 * rx, c1_px[1] - 0.05 * ry]), np.array([1.0, 0.0])),
+            ("E", "E: FRONT RIM", "rim_wall", np.array([c1_px[0], c1_px[1] + 0.58 * ry]), np.array([0.0, 1.0])),
+            ("F", "F: BACK RIM", "rim_wall", np.array([c1_px[0], c1_px[1] - 0.72 * ry]), np.array([0.0, 1.0])),
+        ]
+        candidates: dict[str, dict[str, Any]] = {}
+        tiles: list[np.ndarray] = []
+
+        t_bx1, t_by1 = _to_tile(np.array([bx1, by1]))
+        t_bx2, t_by2 = _to_tile(np.array([bx2, by2]))
+
+        for key, label, gtype, c_v1, ax_v1 in specs:
+            cand = _make_candidate(key, label, gtype, c_v1, ax_v1)
+            candidates[key] = cand
+
+            tile = base_tile.copy()
+            # Thin cyan target box so the exact grounded object is unmistakable
+            cv2.rectangle(tile, (t_bx1, t_by1), (t_bx2, t_by2), (40, 220, 255), 1, cv2.LINE_AA)
+
+            pL_t = _to_tile(cand["pt1_v1_px"])
+            pR_t = _to_tile(cand["pt2_v1_px"])
+            c_t = _to_tile(cand["center_v1_px"])
+
+            # High-contrast physical open-jaw L--R bar + midpoint X
+            cv2.line(tile, pL_t, pR_t, (15, 15, 15), 5, cv2.LINE_AA)
+            cv2.line(tile, pL_t, pR_t, (255, 55, 55), 3, cv2.LINE_AA)
+            # Midpoint X marker (where fingers close together)
+            cv2.line(tile, (c_t[0] - 5, c_t[1] - 5), (c_t[0] + 5, c_t[1] + 5), (255, 235, 60), 2, cv2.LINE_AA)
+            cv2.line(tile, (c_t[0] - 5, c_t[1] + 5), (c_t[0] + 5, c_t[1] - 5), (255, 235, 60), 2, cv2.LINE_AA)
+            for pt_t, flbl in ((pL_t, "L"), (pR_t, "R")):
+                cv2.circle(tile, pt_t, 8, (15, 15, 15), -1, cv2.LINE_AA)
+                cv2.circle(tile, pt_t, 6, (255, 55, 55), -1, cv2.LINE_AA)
+                cv2.circle(tile, pt_t, 6, (255, 255, 255), 1, cv2.LINE_AA)
+                cv2.putText(
+                    tile,
+                    flbl,
+                    (pt_t[0] - 4, pt_t[1] + 4),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.35,
+                    (255, 255, 255),
+                    1,
+                    cv2.LINE_AA,
+                )
+
+            # Bold panel header badge
+            cv2.rectangle(tile, (0, 0), (tile_sz, 24), (16, 22, 34), -1)
+            badge_col = (120, 240, 255) if gtype == "across_body" else (255, 210, 100)
+            cv2.putText(tile, label, (8, 17), cv2.FONT_HERSHEY_SIMPLEX, 0.48, badge_col, 1, cv2.LINE_AA)
+            tiles.append(tile)
+
+        sep = 4
+        sheet_h = 2 * tile_sz + sep
+        sheet_w = 3 * tile_sz + 2 * sep
+        sheet = np.full((sheet_h, sheet_w, 3), 24, dtype=np.uint8)
+        for idx, tile in enumerate(tiles):
+            r_i, c_i = divmod(idx, 3)
+            y0 = r_i * (tile_sz + sep)
+            x0 = c_i * (tile_sz + sep)
+            sheet[y0:y0 + tile_sz, x0:x0 + tile_sz] = tile
+
+        obj_w_cm = bw_px / max(px_per_m_v1, 10.0) * 100.0
+        obj_h_cm = bh_px / max(px_per_m_v1, 10.0) * 100.0
+        meta = {
+            "crop_box_v1_px": [cx0, cy0, cx0 + crop_side, cy0 + crop_side],
+            "jaw_open_cm": round(jaw_m * 100.0, 2),
+            "obj_footprint_cm": [round(obj_w_cm, 1), round(obj_h_cm, 1)],
+        }
+        return candidates, sheet, meta
+
     def ground_pinch_contacts_closeup(
         self,
         query: str,
@@ -607,110 +771,82 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         state: TrackingState,
         J: np.ndarray,
     ) -> dict[str, Any]:
-        """Zoom into clean View-1 bbox with an embodiment-calibrated jaw-width ruler and ground 2 contact points.
-
-        100% zero calibration & zero object-name hacks: the cyan "MAX JAW OPENING" scale bar is
-        computed purely from the robot's own probed translation Jacobian `J_tcp` and self-discovered
-        fingertip half-span `L_f`!
+        """Option A (Embodied Grasp SoM): project 6 physically scale-accurate open-jaw placements (A..F)
+        from self-calibrated `(J_tcp, L_f)` onto a 2x3 contact sheet and let the VLM pick the best grasp.
         """
         h1, w1 = batch.shape1
-        c1_px = norm1000_to_pixels([0.5 * (bbox_v1[0] + bbox_v1[2]), 0.5 * (bbox_v1[1] + bbox_v1[3])], (h1, w1))
-        bw_px = max((bbox_v1[2] - bbox_v1[0]) * (w1 - 1) / 1000.0, 12.0)
-        bh_px = max((bbox_v1[3] - bbox_v1[1]) * (h1 - 1) / 1000.0, 12.0)
-        crop_r = int(np.clip(round(max(72.0, 1.15 * max(bw_px, bh_px))), 64, min(h1, w1) // 2 - 4))
-        cx0 = int(np.clip(round(c1_px[0]) - crop_r, 0, w1 - 2 * crop_r))
-        cy0 = int(np.clip(round(c1_px[1]) - crop_r, 0, h1 - 2 * crop_r))
-
-        crop_side = 2 * crop_r
-        crop_img = batch.view1[cy0:cy0 + crop_side, cx0:cx0 + crop_side]
-        crop_sz = 384
-        crop_hi = cv2.resize(crop_img, (crop_sz, crop_sz), interpolation=cv2.INTER_CUBIC)
-
-        # Self-calibrated physical max jaw opening ruler (purely from probed J_tcp & L_f!)
-        J_tcp = extract_tcp_jacobian_4x3(J)
-        L_f, _ = estimate_hand_lever_arms(J_tcp, state)
-        jaw_m = 2.0 * L_f
-        px_per_m_v1 = 0.5 * (
-            float(np.linalg.norm(J_tcp[0:2, 0])) + float(np.linalg.norm(J_tcp[0:2, 1]))
+        candidates, sheet, meta = self.build_som_grasp_candidates_and_sheet(
+            batch.view1, bbox_v1, state, J, tile_sz=256
         )
-        jaw_px_crop = int(np.clip(round(jaw_m * max(px_per_m_v1, 10.0) * (crop_sz / float(crop_side))), 18, 280))
-
-        # Draw non-intrusive cyan ruler pill at the top-left border of the close-up
-        pill_w = min(crop_sz - 12, max(jaw_px_crop + 24, 175))
-        cv2.rectangle(crop_hi, (6, 6), (6 + pill_w, 44), (16, 24, 38), -1)
-        cv2.rectangle(crop_hi, (6, 6), (6 + pill_w, 44), (60, 220, 255), 1)
-        x_bar0, x_bar1, y_bar = 14, 14 + jaw_px_crop, 20
-        cv2.line(crop_hi, (x_bar0, y_bar), (x_bar1, y_bar), (60, 240, 255), 3, cv2.LINE_AA)
-        cv2.line(crop_hi, (x_bar0, y_bar - 5), (x_bar0, y_bar + 5), (60, 240, 255), 2, cv2.LINE_AA)
-        cv2.line(crop_hi, (x_bar1, y_bar - 5), (x_bar1, y_bar + 5), (60, 240, 255), 2, cv2.LINE_AA)
-        cv2.putText(
-            crop_hi,
-            f"MAX JAW OPENING ({jaw_m * 100:.1f} cm)",
-            (12, 39),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.38,
-            (180, 245, 255),
-            1,
-            cv2.LINE_AA,
-        )
+        self.last_closeup_img = sheet
 
         q_clean = query.replace('"', "'").strip()
-        obj_w_cm = bw_px / max(px_per_m_v1, 10.0) * 100.0
-        obj_h_cm = bh_px / max(px_per_m_v1, 10.0) * 100.0
-        min_dim_cm = min(obj_w_cm, obj_h_cm)
-        jaw_cm = jaw_m * 100.0
-        fits_narrow = min_dim_cm <= (jaw_cm + 0.5)
-        geom_hint = (
-            f'Because the NARROWEST dimension ({min_dim_cm:.1f} cm) FITS INSIDE the {jaw_cm:.1f} cm jaw opening, '
-            f'choose grasp_type="across_body" and place "pt1" and "pt2" on the two opposite outer sides across that '
-            f'NARROW width (near the object middle, perpendicular to its long axis).'
-            if fits_narrow
-            else f'Because BOTH width ({obj_w_cm:.1f} cm) AND height ({obj_h_cm:.1f} cm) exceed the {jaw_cm:.1f} cm '
-            f'jaw opening, the object CANNOT fit between the jaws across its center — choose grasp_type="rim_wall" '
-            f'and place "pt1" and "pt2" closely straddling ONE single thin outer side rim wall (preferring left or right '
-            f'rim: one point just outside that rim wall and one point just inside that same rim wall).'
+        p_som = (
+            f'Choose the single best parallel-jaw top-down grasp for "{q_clean}" (outlined by the thin cyan box).\n'
+            f'This 2x3 grid shows 6 physically scale-accurate OPEN gripper placements (A through F), using this robot\'s '
+            f'actual measured max jaw opening ({meta["jaw_open_cm"]:.1f} cm):\n'
+            f'- In each panel, the two red circles (L and R) show where the two OPEN fingertips will land BEFORE closing, '
+            f'and the yellow X shows where they squeeze together.\n'
+            f'- Panels A and B grip ACROSS the whole object center (A = horizontal, B = vertical).\n'
+            f'- Panels C, D, E, F straddle ONE outer rim/edge wall radially (one circle INSIDE the top opening/cavity, '
+            f'the other OUTSIDE in open air, yellow X right on the rim wall): C = left, D = right, E = front, F = back.\n\n'
+            f'Strict physical rules:\n'
+            f'1. FIRST check A and B: if EITHER A or B has BOTH red circles (L and R) cleanly OUTSIDE the solid object\'s '
+            f'opposite edges (meaning the object fits completely between the open jaws), ALWAYS pick that panel (A or B)!\n'
+            f'2. ONLY if BOTH A and B have red circles trapped INSIDE the wider object (cannot fit between the jaws), '
+            f'pick the best rim-wall panel among C, D, E, F where one red circle sits inside the opening, the other sits '
+            f'in CLEAR empty space outside the wall (avoiding the robot arm and neighboring objects), and the yellow X '
+            f'sits squarely on the rim wall.\n'
+            f'3. Grasp ONLY the object inside the thin cyan box; treat outside objects as collision obstacles to avoid.\n\n'
+            f'Briefly compare the viable panels in under 90 words, then output ONLY JSON:\n'
+            '{"choice": "A"|"B"|"C"|"D"|"E"|"F", "reason": "short physical justification"}'
         )
-        p_pinch = (
-            f'This close-up shows "{q_clean}" to be grasped from above by a parallel-jaw gripper.\n'
-            f'Measured scale from robot Jacobian: bbox is ~{obj_w_cm:.1f} cm wide x {obj_h_cm:.1f} cm tall '
-            f'(NARROWEST dimension = {min_dim_cm:.1f} cm); cyan bar in top-left = MAX JAW OPENING ({jaw_cm:.1f} cm).\n'
-            f'Geometry guidance: {geom_hint}\n'
-            f'Keep reasoning under 80 words, then output ONLY JSON with two 2D finger contact points (integers 0..1000 inside this close-up):\n'
-            '{"grasp_type": "across_body"|"rim_wall", "pt1": [x1, y1], "pt2": [x2, y2]}'
-        )
-        d_crop, r_crop, t_crop = self._call_json_single_image(crop_hi, p_pinch)
+        d_sel, r_sel, t_sel = self._call_json_single_image(sheet, p_som)
 
-        grasp_type = "across_body"
-        pa, pb = [350.0, 500.0], [650.0, 500.0]
-        if isinstance(d_crop, dict):
-            grasp_type = str(d_crop.get("grasp_type", "across_body")).lower().strip()
-            c_a = d_crop.get("pt1") or d_crop.get("p1") or d_crop.get("point1")
-            c_b = d_crop.get("pt2") or d_crop.get("p2") or d_crop.get("point2")
-            if isinstance(c_a, (list, tuple)) and len(c_a) == 2 and isinstance(c_b, (list, tuple)) and len(c_b) == 2:
-                pa = [float(c_a[0]), float(c_a[1])]
-                pb = [float(c_b[0]), float(c_b[1])]
+        choice = ""
+        reason = ""
+        if isinstance(d_sel, dict):
+            raw_c = str(d_sel.get("choice") or d_sel.get("panel") or d_sel.get("best") or "").strip().upper()
+            if raw_c:
+                # Extract first valid letter A-F
+                for ch in raw_c:
+                    if ch in candidates:
+                        choice = ch
+                        break
+            reason = str(d_sel.get("reason") or "").strip()
 
-        p1_v1 = np.array([
-            cx0 + np.clip(pa[0], 0.0, 1000.0) * (crop_side - 1) / 1000.0,
-            cy0 + np.clip(pa[1], 0.0, 1000.0) * (crop_side - 1) / 1000.0,
-        ], dtype=np.float64)
-        p2_v1 = np.array([
-            cx0 + np.clip(pb[0], 0.0, 1000.0) * (crop_side - 1) / 1000.0,
-            cy0 + np.clip(pb[1], 0.0, 1000.0) * (crop_side - 1) / 1000.0,
-        ], dtype=np.float64)
+        if choice not in candidates:
+            # Pure-geometry fallback if VLM failed to output a valid A-F letter
+            obj_w_cm, obj_h_cm = meta["obj_footprint_cm"]
+            jaw_cm = meta["jaw_open_cm"]
+            if min(obj_w_cm, obj_h_cm) <= jaw_cm + 1.0:
+                choice = "A" if obj_w_cm <= obj_h_cm else "B"
+            else:
+                choice = "D"
+
+        chosen = candidates[choice]
+        p1_v1 = chosen["pt1_v1_px"]
+        p2_v1 = chosen["pt2_v1_px"]
+        c_v1 = chosen["center_v1_px"]
 
         return {
-            "grasp_type": grasp_type,
+            "pinch_mode": "som",
+            "som_choice": choice,
+            "som_label": chosen["label"],
+            "som_reason": reason,
+            "grasp_type": chosen["grasp_type"],
             "pt1_v1_px": p1_v1,
             "pt2_v1_px": p2_v1,
+            "pinch_center_v1_px": c_v1,
+            "dxy_unit": chosen["dxy_unit"],
+            "dxy_shift": chosen["dxy_shift"],
             "pt1_v1_norm1000": [round(float(v), 1) for v in pixels_to_norm1000(p1_v1, (h1, w1))],
             "pt2_v1_norm1000": [round(float(v), 1) for v in pixels_to_norm1000(p2_v1, (h1, w1))],
-            "crop_box_v1_px": [cx0, cy0, cx0 + crop_side, cy0 + crop_side],
-            "jaw_bar_px_crop": jaw_px_crop,
-            "jaw_open_cm": round(jaw_cm, 2),
-            "obj_footprint_cm": [round(obj_w_cm, 1), round(obj_h_cm, 1)],
-            "closeup_time_s": round(float(t_crop), 2),
-            "closeup_reasoning": r_crop,
+            "crop_box_v1_px": meta["crop_box_v1_px"],
+            "jaw_open_cm": meta["jaw_open_cm"],
+            "obj_footprint_cm": meta["obj_footprint_cm"],
+            "closeup_time_s": round(float(t_sel), 2),
+            "closeup_reasoning": r_sel,
         }
 
     def predict(

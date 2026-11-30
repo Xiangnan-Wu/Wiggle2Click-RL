@@ -22,7 +22,13 @@ from wiggle2click.rl.grpo_train import GRPOConfig, run_dry_run_smoke_test
 from wiggle2click.rl.rollout_env import RURLRolloutEnv, compute_grpo_advantages
 from wiggle2click.servo import BroydenServoConfig, WeightedBroydenServo
 from wiggle2click.tracker import GroundTruthNoisyTracker, LucasKanadeTracker
-from wiggle2click.vlm import ScriptedNoisyGUIAgent, _extract_bbox_from_parsed, parse_gui_command, render_cursor_overlay
+from wiggle2click.vlm import (
+    OpenAICompatibleGUIAgent,
+    ScriptedNoisyGUIAgent,
+    _extract_bbox_from_parsed,
+    parse_gui_command,
+    render_cursor_overlay,
+)
 
 
 def test_central_diff_probing_matches_true_jacobian():
@@ -265,3 +271,29 @@ def test_franka_dry_run_safety():
     assert fb.applied_delta is not None
     assert float(np.linalg.norm(fb.applied_delta[:3])) <= 0.03 + 1e-6
     env.close()
+
+
+def test_som_grasp_candidates_strictly_radial_and_calibrated():
+    """Option A Grasp SoM generates 6 calibrated open-jaw candidates with strictly radial rim grasps."""
+    env = SyntheticTabletopEnv(TabletopConfig(seed=31))
+    env.reset()
+    batch = env.read_cameras()
+    tracker = GroundTruthNoisyTracker(env, mode="fingertips", sigma_pix=0.0)
+    state = tracker.update(batch)
+    J = env.true_jacobian_at_current_pose(dof=4, mode="fingertips")
+
+    cands, sheet, meta = OpenAICompatibleGUIAgent.build_som_grasp_candidates_and_sheet(
+        batch.view1, [350.0, 350.0, 650.0, 650.0], state, J, tile_sz=256
+    )
+    assert set(cands.keys()) == {"A", "B", "C", "D", "E", "F"}
+    assert sheet.shape == (516, 776, 3)
+    assert meta["jaw_open_cm"] > 4.0
+    # A & B are centered across_body; C, D, E, F are strictly radial rim_wall grasps
+    assert cands["A"]["grasp_type"] == "across_body" and float(np.linalg.norm(cands["A"]["dxy_shift"])) < 1e-6
+    assert cands["B"]["grasp_type"] == "across_body" and float(np.linalg.norm(cands["B"]["dxy_shift"])) < 1e-6
+    for k in ("C", "D", "E", "F"):
+        assert cands[k]["grasp_type"] == "rim_wall"
+        s = cands[k]["dxy_shift"]
+        u = cands[k]["dxy_unit"]
+        cos_radial = abs(float(np.dot(s / (np.linalg.norm(s) + 1e-9), u)))
+        assert cos_radial > 0.90, f"Rim candidate {k} is not radial: |cos|={cos_radial:.3f}"

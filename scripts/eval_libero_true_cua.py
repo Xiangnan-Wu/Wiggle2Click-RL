@@ -316,7 +316,7 @@ def run_true_cua_episode(
             presence_penalty=0.5,
             repetition_penalty=1.08,
             max_tokens=max_tokens,
-            grounding_max_tokens=768,
+            grounding_max_tokens=1536,
             enable_thinking=enable_thinking,
             timeout=180.0,
         )
@@ -414,6 +414,9 @@ def run_true_cua_episode(
             if isinstance(trace.grounding_info, dict) and "bbox_v1" in trace.grounding_info:
                 g_img = _render_grounding_overlay(prompt_img, trace.grounding_info, render_size)
                 Image.fromarray(g_img).save(ep_dir / f"turn_{trace.turn:02d}_grounded.png")
+            if trace.action == "pinch" and getattr(vlm, "last_closeup_img", None) is not None:
+                Image.fromarray(vlm.last_closeup_img).save(ep_dir / f"turn_{trace.turn:02d}_closeup.png")
+                vlm.last_closeup_img = None
             if rec is not None:
                 rec.phase = f"T{trace.turn}: {trace.action.upper()} | {trace.outcome_message[:48]}"
                 rec.add_frame(b_now, tracker=tracker, repeat=12)
@@ -442,6 +445,7 @@ def run_true_cua_episode(
 
         res = {
             "mode": "true_multiturn_cua_zero_hack",
+            "pinch_experiment": "expA_som",
             "suite": suite_name,
             "task_id": task_id,
             "trial": trial,

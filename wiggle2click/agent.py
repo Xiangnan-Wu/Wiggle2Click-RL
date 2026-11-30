@@ -311,8 +311,12 @@ class WiggleToClickAgent:
                     off_comp_cm = 0.0
                     if self._is_holding_object(env) and float(np.linalg.norm(self._held_grasp_offset_xy)) >= 0.025:
                         comp_xy = 0.85 * self._held_grasp_offset_xy
+                        comp_norm = float(np.linalg.norm(comp_xy))
+                        if comp_norm > 0.065:
+                            comp_xy = comp_xy * (0.065 / comp_norm)
+                            comp_norm = 0.065
                         u_target_raw = u_target_raw + (J_tcp[:, :2] @ comp_xy)
-                        off_comp_cm = round(float(np.linalg.norm(comp_xy)) * 100.0, 2)
+                        off_comp_cm = round(comp_norm * 100.0, 2)
                     cmd.view1 = [round(float(v), 1) for v in pixels_to_norm1000(u_target_raw[0:2], batch.shape1)]
                     cmd.view2 = [round(float(v), 1) for v in pixels_to_norm1000(u_target_raw[2:4], batch.shape2)]
                     cmd.grounding_info = {
@@ -407,49 +411,59 @@ class WiggleToClickAgent:
 
                 # Pure zero-calibration differential geometry via probed J_tcp & L_f (zero object-name hacks!)
                 L_f, _ = estimate_hand_lever_arms(J_tcp, self.state)
-                bw_px = max((g["bbox_v1"][2] - g["bbox_v1"][0]) * (batch.shape1[1] - 1) / 1000.0, 10.0)
-                bh_px = max((g["bbox_v1"][3] - g["bbox_v1"][1]) * (batch.shape1[0] - 1) / 1000.0, 10.0)
-                px_per_m = 0.5 * (float(np.linalg.norm(J_tcp[0:2, 0])) + float(np.linalg.norm(J_tcp[0:2, 1])))
-                obj_min_m = min(bw_px, bh_px) / max(px_per_m, 1.0)
-                max_shift_m = float(np.clip(0.65 * max(bw_px, bh_px) / max(px_per_m, 1.0), 0.02, 0.12))
+                if p_info.get("pinch_mode") == "som":
+                    # Option A (Embodied Grasp SoM): candidate center, radial/across axis & offset are already
+                    # physically calibrated to `(J_tcp, L_f)` directly from the target bbox_v1!
+                    g_center_v1 = np.asarray(p_info["pinch_center_v1_px"], dtype=np.float64)
+                    dxy_unit = np.asarray(p_info["dxy_unit"], dtype=np.float64)
+                    dxy_unit = dxy_unit / (float(np.linalg.norm(dxy_unit)) + 1e-9)
+                    dxy_shift = np.asarray(p_info["dxy_shift"], dtype=np.float64)
+                    shift_norm = float(np.linalg.norm(dxy_shift))
+                    is_rim = p_info.get("grasp_type") == "rim_wall"
+                    self._pending_grasp_offset_xy = (
+                        dxy_shift.copy() if (is_rim and shift_norm >= 0.025) else np.zeros(2, dtype=np.float64)
+                    )
+                else:
+                    bw_px = max((g["bbox_v1"][2] - g["bbox_v1"][0]) * (batch.shape1[1] - 1) / 1000.0, 10.0)
+                    bh_px = max((g["bbox_v1"][3] - g["bbox_v1"][1]) * (batch.shape1[0] - 1) / 1000.0, 10.0)
+                    px_per_m = 0.5 * (float(np.linalg.norm(J_tcp[0:2, 0])) + float(np.linalg.norm(J_tcp[0:2, 1])))
+                    obj_min_m = min(bw_px, bh_px) / max(px_per_m, 1.0)
+                    max_shift_m = float(np.clip(0.65 * max(bw_px, bh_px) / max(px_per_m, 1.0), 0.02, 0.12))
 
-                v_pinch_v1 = p2_v1 - p1_v1
-                if float(np.linalg.norm(v_pinch_v1)) < 3.0:
-                    v_pinch_v1 = np.array([20.0, 0.0], dtype=np.float64)
-                dxy_unit = np.linalg.solve(J_tcp[0:2, 0:2], v_pinch_v1)
-                dxy_unit = dxy_unit / (float(np.linalg.norm(dxy_unit)) + 1e-9)
+                    v_pinch_v1 = p2_v1 - p1_v1
+                    if float(np.linalg.norm(v_pinch_v1)) < 3.0:
+                        v_pinch_v1 = np.array([20.0, 0.0], dtype=np.float64)
+                    dxy_unit = np.linalg.solve(J_tcp[0:2, 0:2], v_pinch_v1)
+                    dxy_unit = dxy_unit / (float(np.linalg.norm(dxy_unit)) + 1e-9)
 
-                dxy_shift = np.linalg.solve(J_tcp[0:2, 0:2], g_center_v1 - c1_src)
-                shift_norm = float(np.linalg.norm(dxy_shift))
-                jaw_open_m = 2.0 * L_f
-                is_narrow_fit = obj_min_m <= (jaw_open_m + 0.005)
-                # Pure-physics consistency guards (zero object-name hacks!):
-                # (1) Narrow objects that fit inside the jaw cannot shift off the body into empty space;
-                # (2) Wide objects where VLM chose "rim_wall" yet centered in hollow interior slide onto outer rim!
-                if is_narrow_fit:
-                    max_narrow_shift = float(np.clip(0.35 * obj_min_m, 0.015, 0.035))
-                    if shift_norm > max_narrow_shift:
-                        dxy_shift = dxy_shift * (max_narrow_shift / shift_norm)
+                    dxy_shift = np.linalg.solve(J_tcp[0:2, 0:2], g_center_v1 - c1_src)
+                    shift_norm = float(np.linalg.norm(dxy_shift))
+                    jaw_open_m = 2.0 * L_f
+                    is_narrow_fit = obj_min_m <= (jaw_open_m + 0.005)
+                    if is_narrow_fit:
+                        max_narrow_shift = float(np.clip(0.35 * obj_min_m, 0.015, 0.035))
+                        if shift_norm > max_narrow_shift:
+                            dxy_shift = dxy_shift * (max_narrow_shift / shift_norm)
+                            g_center_v1 = c1_src + J_tcp[0:2, 0:2] @ dxy_shift
+                            shift_norm = float(np.linalg.norm(dxy_shift))
+                    elif p_info.get("grasp_type") == "rim_wall" and shift_norm < 0.025:
+                        rim_r = float(np.clip(0.42 * obj_min_m, 0.040, 0.056))
+                        h1, w1 = batch.shape1
+                        cand_pos = c1_src + rim_r * (J_tcp[0:2, 0:2] @ dxy_unit)
+                        cand_neg = c1_src - rim_r * (J_tcp[0:2, 0:2] @ dxy_unit)
+                        m_pos = min(cand_pos[0], w1 - cand_pos[0], cand_pos[1], h1 - cand_pos[1])
+                        m_neg = min(cand_neg[0], w1 - cand_neg[0], cand_neg[1], h1 - cand_neg[1])
+                        rim_sign = 1.0 if m_pos >= m_neg else -1.0
+                        dxy_shift = rim_sign * rim_r * dxy_unit
                         g_center_v1 = c1_src + J_tcp[0:2, 0:2] @ dxy_shift
                         shift_norm = float(np.linalg.norm(dxy_shift))
-                elif p_info.get("grasp_type") == "rim_wall" and shift_norm < 0.025:
-                    rim_r = float(np.clip(0.42 * obj_min_m, 0.040, 0.056))
-                    h1, w1 = batch.shape1
-                    cand_pos = c1_src + rim_r * (J_tcp[0:2, 0:2] @ dxy_unit)
-                    cand_neg = c1_src - rim_r * (J_tcp[0:2, 0:2] @ dxy_unit)
-                    m_pos = min(cand_pos[0], w1 - cand_pos[0], cand_pos[1], h1 - cand_pos[1])
-                    m_neg = min(cand_neg[0], w1 - cand_neg[0], cand_neg[1], h1 - cand_neg[1])
-                    rim_sign = 1.0 if m_pos >= m_neg else -1.0
-                    dxy_shift = rim_sign * rim_r * dxy_unit
-                    g_center_v1 = c1_src + J_tcp[0:2, 0:2] @ dxy_shift
-                    shift_norm = float(np.linalg.norm(dxy_shift))
-                elif shift_norm > max_shift_m:
-                    dxy_shift = dxy_shift * (max_shift_m / shift_norm)
-                    g_center_v1 = c1_src + J_tcp[0:2, 0:2] @ dxy_shift
-                    shift_norm = float(np.linalg.norm(dxy_shift))
-                self._pending_grasp_offset_xy = (
-                    dxy_shift.copy() if (not is_narrow_fit and shift_norm >= 0.025) else np.zeros(2, dtype=np.float64)
-                )
+                    elif shift_norm > max_shift_m:
+                        dxy_shift = dxy_shift * (max_shift_m / shift_norm)
+                        g_center_v1 = c1_src + J_tcp[0:2, 0:2] @ dxy_shift
+                        shift_norm = float(np.linalg.norm(dxy_shift))
+                    self._pending_grasp_offset_xy = (
+                        dxy_shift.copy() if (not is_narrow_fit and shift_norm >= 0.025) else np.zeros(2, dtype=np.float64)
+                    )
                 g_center_v2 = c2_src + J_tcp[2:4, 0:2] @ dxy_shift
                 u_grasp_c4 = np.concatenate([g_center_v1, g_center_v2])
 
@@ -473,8 +487,9 @@ class WiggleToClickAgent:
                     "pinch_center_v2_norm1000": [round(float(v), 1) for v in pixels_to_norm1000(g_center_v2, batch.shape2)],
                     "pinch_shift_cm": round(float(np.linalg.norm(dxy_shift)) * 100.0, 2),
                 }
+                som_tag = f" {p_info['som_label']}," if p_info.get("som_label") else ""
                 grounded_note = (
-                    f" [grounded '{cmd.target}' ({p_info['grasp_type']}, shift={np.linalg.norm(dxy_shift)*100:.1f}cm, "
+                    f" [grounded '{cmd.target}' ({p_info['grasp_type']},{som_tag} shift={np.linalg.norm(dxy_shift)*100:.1f}cm, "
                     f"epi={epi_res_val:.2f}{', epipolar-disambiguated' if g['epipolar_disambiguated'] else ''})]"
                 )
             else:
