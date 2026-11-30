@@ -518,3 +518,11 @@ def test_span_invariant_4dof_pinch_error_and_visual_held_align():
     _, _, out_p = servo_p.servo_to_target(env, tracker, J_true, u_inconsistent, tcp_only=True)
     assert out_p.converged is True
     assert out_p.steps_taken < 30, f"Plateau early-stop failed to exit early: steps={out_p.steps_taken}"
+
+    # 7. Verify hold-safe translation-wiggle re-anchor NEVER opens gripper and locates moving hand in both views!
+    from wiggle2click.discovery import reanchor_held_hand_by_wiggle
+    pos_before = env.ee_pos.copy()
+    k1_h, k2_h, _, (m1_h, m2_h) = reanchor_held_hand_by_wiggle(env, dof=4, num_kpts=2, wiggle_m=0.025)
+    assert k1_h.shape == (2, 2) and k2_h.shape == (2, 2)
+    assert float(np.linalg.norm(env.ee_pos - pos_before)) < 1e-6  # exact return to origin!
+    assert int(np.count_nonzero(m1_h)) > 0 and int(np.count_nonzero(m2_h)) > 0

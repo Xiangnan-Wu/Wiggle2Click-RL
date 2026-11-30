@@ -8,6 +8,7 @@ import numpy as np
 
 from wiggle2click.discovery import (
     DiscoveryConfig,
+    reanchor_held_hand_by_wiggle,
     self_discover_fingertips,
     self_discover_hand_keypoints,
     self_discover_tcp,
@@ -303,6 +304,20 @@ class WiggleToClickAgent:
             )
         return f"CLOSED — HOLDING OBJECT (finger gap = {gap_cm:.2f} cm)"
 
+    def _reanchor_while_holding(self, env) -> bool:
+        """Hold-safe tracker recovery: re-anchors SAM2/tracker via tiny translation wiggles (zero gripper opening!)."""
+        assert self.J is not None
+        num_kpts = 3 if self.config.dof >= 6 else (1 if self.config.mode in ("tcp", "tool_tip") else 2)
+        k1, k2, b_restored, fg_masks = reanchor_held_hand_by_wiggle(
+            env, dof=self.config.dof, num_kpts=num_kpts, wiggle_m=float(self.config.probe.delta_trans)
+        )
+        if isinstance(self.tracker, SAM2HandMaskTracker):
+            self.state = self.tracker.initialize(b_restored, k1, k2, fg_masks=fg_masks)
+        else:
+            self.state = self.tracker.initialize(b_restored, k1, k2)
+        self.J, self.state = self.prober.probe_translation(env, self.tracker, self.J)
+        return float(np.sum(self.state.tcp_visibility())) > 0.1
+
     def initialize(
         self,
         env,
@@ -422,6 +437,17 @@ class WiggleToClickAgent:
             }
 
         if cmd.action == "click":
+            # If SAM 2.1 lost closed-fingertip visibility right after grasping, recover BEFORE moving (zero gripper open!)
+            if (
+                self._is_holding_object(env)
+                and self.config.enable_self_discovery
+                and float(np.sum(self.state.tcp_visibility())) < 0.1
+            ):
+                try:
+                    self._reanchor_while_holding(env)
+                    J_tcp = extract_tcp_jacobian_4x3(self.J)
+                except Exception:
+                    pass
             grounded_note = ""
             skip_epi = False
             epi_res_val = 0.0
@@ -1028,17 +1054,24 @@ class WiggleToClickAgent:
                 not np.isfinite(outcome.final_pixel_error)
                 and self.config.mode == "hand_keypoints"
                 and self.config.enable_self_discovery
-                and not self._is_holding_object(env)
             ):
-                # Tracker lost both fingertips under occlusion -> lift slightly and re-discover cleanly!
-                try:
-                    lift_d = np.zeros(self.config.dof, dtype=np.float64)
-                    lift_d[2] = 0.06
-                    env.move_delta(lift_d)
-                    self.initialize(env)
-                    outcome.message += " [Tracker lost visibility -> auto re-anchored hand keypoints!]"
-                except Exception:
-                    pass
+                if not self._is_holding_object(env):
+                    # Open gripper lost visibility -> lift slightly and run full self-discovery!
+                    try:
+                        lift_d = np.zeros(self.config.dof, dtype=np.float64)
+                        lift_d[2] = 0.06
+                        env.move_delta(lift_d)
+                        self.initialize(env)
+                        outcome.message += " [Tracker lost visibility -> auto re-anchored hand keypoints!]"
+                    except Exception:
+                        pass
+                else:
+                    # Holding object lost closed-fingertip visibility -> hold-safe translation-wiggle re-anchor!
+                    try:
+                        if self._reanchor_while_holding(env):
+                            outcome.message += " [Tracker lost held hand -> hold-safe translation-wiggle re-anchored!]"
+                    except Exception:
+                        pass
 
             log.outcomes.append(outcome)
             log.total_servo_steps += outcome.steps_taken

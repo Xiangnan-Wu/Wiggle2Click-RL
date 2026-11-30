@@ -437,7 +437,7 @@ class ActiveJacobianProber:
         carrying a rim-grasped object!). Uses central difference on x, y and upward-only (+delta, -delta)
         on z so the robot never dips below its current height.
         """
-        step_mag = float(delta_trans if delta_trans is not None else min(self.config.delta_trans, 0.016))
+        step_mag = float(delta_trans if delta_trans is not None else self.config.delta_trans)
         J = J_prev.copy()
         state0 = tracker.update(env.read_cameras())
 
@@ -457,7 +457,9 @@ class ActiveJacobianProber:
                     denom = actual_span if abs(actual_span) > 1e-6 else step_mag
                 else:
                     denom = step_mag
-                J[:, axis] = (s_pos.pixels - s_neg.pixels) / denom
+                col = (s_pos.pixels - s_neg.pixels) / denom
+                vis_ok = np.minimum(s_pos.visibility, s_neg.visibility) > 0.2
+                J[vis_ok, axis] = col[vis_ok]
             else:
                 # Upward-only z micro-wiggle (+step, -step) so a carried object never bumps the table
                 s_base = state0
@@ -470,7 +472,9 @@ class ActiveJacobianProber:
                     if (fb_pos.applied_delta is not None and abs(fb_pos.applied_delta[axis]) > 1e-6)
                     else step_mag
                 )
-                J[:, axis] = (s_pos.pixels - s_base.pixels) / denom
+                col = (s_pos.pixels - s_base.pixels) / denom
+                vis_ok = np.minimum(s_pos.visibility, s_base.visibility) > 0.2
+                J[vis_ok, axis] = col[vis_ok]
 
         return J, state0
 

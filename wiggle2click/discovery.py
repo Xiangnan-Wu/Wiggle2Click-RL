@@ -646,3 +646,73 @@ def self_discover_hand_keypoints(
     if return_masks:
         return tips1, tips2, b_now, (fg1, fg2)
     return tips1, tips2, b_now
+
+
+def reanchor_held_hand_by_wiggle(
+    env,
+    dof: int = 4,
+    num_kpts: int = 2,
+    wiggle_m: float = 0.025,
+) -> tuple[np.ndarray, np.ndarray, CameraBatch, tuple[np.ndarray, np.ndarray]]:
+    """Hold-safe tracker recovery (ZERO gripper opening, ZERO wrist twist).
+
+    When SAM 2.1 loses closed-fingertip visibility while holding an object (e.g., dark fingers
+    merged with a grasped dark object), performs two tiny return-to-origin translation wiggles
+    (+z upward-only and +x lateral) whose intersection `min(|I_0 - I_z|, |I_0 - I_x|)` cleanly
+    isolates ONLY the moving closed gripper + held object in both uncalibrated views.
+    """
+    b0 = env.read_cameras()
+
+    dz = np.zeros(dof, dtype=np.float64)
+    dz[2] = float(wiggle_m)
+    env.move_delta(dz)
+    b_z = env.read_cameras()
+    env.move_delta(-dz)
+
+    dx = np.zeros(dof, dtype=np.float64)
+    dx[0] = float(wiggle_m)
+    env.move_delta(dx)
+    b_x = env.read_cameras()
+    env.move_delta(-dx)
+    b_restored = env.read_cameras()
+
+    def _locate_moving_tip(img0: np.ndarray, img_z: np.ndarray, img_x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        g0 = cv2.cvtColor(img0, cv2.COLOR_RGB2GRAY)
+        gz = cv2.cvtColor(img_z, cv2.COLOR_RGB2GRAY)
+        gx = cv2.cvtColor(img_x, cv2.COLOR_RGB2GRAY)
+        fg = np.minimum(cv2.absdiff(g0, gz), cv2.absdiff(g0, gx))
+        h_img, w_img = g0.shape
+        fmax = float(fg.max())
+        thresh = max(12, int(0.22 * fmax)) if fmax > 0 else 12
+        binary = (fg >= thresh).astype(np.uint8) * 255
+        binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        ys, xs = np.nonzero(binary)
+        if len(xs) < 12:
+            fg_any = np.maximum(cv2.absdiff(g0, gz), cv2.absdiff(g0, gx))
+            binary = (fg_any >= max(10, int(0.25 * float(fg_any.max())))).astype(np.uint8) * 255
+            ys, xs = np.nonzero(binary)
+        if len(xs) == 0:
+            c = np.array([0.5 * w_img, 0.5 * h_img], dtype=np.float64)
+            return np.tile(c, (num_kpts, 1)), binary
+
+        # Locate the distal (bottom-most) moving tip band of the gripper + held object
+        v_bot = int(np.percentile(ys, 92))
+        band = (ys >= v_bot - 22) & (ys <= v_bot + 4)
+        bx, by = (xs[band], ys[band]) if int(np.sum(band)) >= 12 else (xs, ys)
+        w_pix = fg[by, bx].astype(np.float64) + 1.0
+        cx = float(np.average(bx, weights=w_pix))
+        cy = float(np.average(by, weights=w_pix))
+        if num_kpts == 1:
+            return np.array([[cx, cy]], dtype=np.float64), binary
+        spread = float(np.clip(0.25 * (float(np.percentile(bx, 85)) - float(np.percentile(bx, 15))), 3.0, 14.0))
+        pts = [
+            np.array([np.clip(cx - spread, 2.0, w_img - 3.0), np.clip(cy, 2.0, h_img - 3.0)], dtype=np.float64),
+            np.array([np.clip(cx + spread, 2.0, w_img - 3.0), np.clip(cy, 2.0, h_img - 3.0)], dtype=np.float64),
+        ]
+        while len(pts) < num_kpts:
+            pts.append(np.array([cx, max(2.0, cy - 28.0)], dtype=np.float64))
+        return np.stack(pts[:num_kpts], axis=0), binary
+
+    k1, m1 = _locate_moving_tip(b0.view1, b_z.view1, b_x.view1)
+    k2, m2 = _locate_moving_tip(b0.view2, b_z.view2, b_x.view2)
+    return k1, k2, b_restored, (m1, m2)
