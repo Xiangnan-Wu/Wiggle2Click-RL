@@ -1877,15 +1877,18 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
                 )
                 ix = int(np.clip(round(float(pts[i, 0])), 0, mw - 1))
                 iy = int(np.clip(round(float(pts[i, 1])), 0, mh - 1))
-                inside_w = (n_pred >= 12.0) and bool(masks[2][iy, ix])
+                e_i = float(np.linalg.norm(pts[i] - pred_pts[i]))
+                e_w = float(np.linalg.norm(pts[2] - pred_pts[2]))
+                # Only trigger inside_w / overlap_w if fingertip actually moved toward W or off prediction
+                # (never kill a healthy fingertip on prediction just because W mask bled downward onto it!)
+                shifted_toward_w = (n_obs < 0.72 * n_pred) or (e_i > 12.0)
+                inside_w = (n_pred >= 12.0) and shifted_toward_w and bool(masks[2][iy, ix])
                 inter_w = int(np.count_nonzero(masks[i] & masks[2]))
                 union_w = int(np.count_nonzero(masks[i] | masks[2]))
-                overlap_w = (n_pred >= 12.0) and (union_w > 0) and ((float(inter_w) / float(union_w)) > 0.30)
+                overlap_w = (n_pred >= 12.0) and shifted_toward_w and (union_w > 0) and ((float(inter_w) / float(union_w)) > 0.35)
                 if collapsed or inverted or inside_w or overlap_w:
                     had_bleed = True
                     self.rigid_collapse_blocked_count += 1
-                    e_i = float(np.linalg.norm(pts[i] - pred_pts[i]))
-                    e_w = float(np.linalg.norm(pts[2] - pred_pts[2]))
                     if e_w > 1.35 * e_i + 6.0:
                         vis[2] = 0.0
                     else:
@@ -1980,8 +1983,10 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
             if self.rigid_3pt_guard and k >= 3 and i < 2 and vis[2] > 0.25:
                 px_p = int(np.clip(round(float(pred_pts[i, 0])), 0, w_img - 1))
                 py_p = int(np.clip(round(float(pred_pts[i, 1])), 0, h_img - 1))
-                in_w_mask = bool(m1[2][py_p, px_p])
-                too_close_w = float(np.linalg.norm(pred_pts[i] - pts[2])) < 10.0
+                dist_pred_w = float(np.linalg.norm(pred_pts[i] - pts[2]))
+                w_compact = int(np.count_nonzero(m1[2])) <= int(round(1.45 * float(init_areas[2])))
+                in_w_mask = bool(m1[2][py_p, px_p]) and w_compact and (dist_pred_w < 20.0)
+                too_close_w = dist_pred_w < 10.0
                 if in_w_mask or too_close_w:
                     pre_suppressed_ids.append(i)
                     self.guided_rejected_count += 1
@@ -2077,10 +2082,11 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
                     n_obs = float(np.linalg.norm(dw_obs))
                     ix = int(np.clip(round(float(pts2[i, 0])), 0, w_img - 1))
                     iy = int(np.clip(round(float(pts2[i, 1])), 0, h_img - 1))
+                    shifted_w2 = (n_obs < 0.72 * n_pred) or (float(np.linalg.norm(pts2[i] - pred_pts[i])) > 12.0)
                     if n_pred >= 14.0 and (
                         n_obs < 0.42 * n_pred
                         or (n_obs >= 3.0 and float(np.dot(dw_obs, dw_pred)) / (n_obs * n_pred) < 0.15)
-                        or bool(m1[2][iy, ix])
+                        or (shifted_w2 and bool(m1[2][iy, ix]))
                     ):
                         pair_ok = False
                         self.rigid_collapse_blocked_count += 1

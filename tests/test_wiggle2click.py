@@ -1141,5 +1141,14 @@ def test_v98_pure_prompt_mode_and_holding_servo_no_yaw_reprobe():
     assert calls["trans"] <= 1, f"Holding tcp_only servo capped at <=1 translation reprobe, got {calls}"
     assert abs(float(env.ee_yaw) - yaw0) < 1e-9
 
+    # Verify 4-DoF pinch on m=12 NEVER falsely returns err=0.00px when L/R are occluded and only W is visible!
+    u_curr12 = np.array([100.0, 100.0, 140.0, 100.0, 120.0, 70.0, 200.0, 100.0, 240.0, 100.0, 220.0, 70.0])
+    u_tgt12 = u_curr12 + 40.0
+    vis_only_w = np.array([0.0, 0.0, 0.0, 0.0, 0.9, 0.9, 0.0, 0.0, 0.0, 0.0, 0.9, 0.9])
+    e12 = servo._pinch_error(u_curr12, u_tgt12, vis_only_w)
+    rms12 = servo.weighted_rms_error(e12, vis_only_w)
+    assert rms12 > 30.0, f"4-DoF pinch on m=12 with occluded L/R must use W error, got rms={rms12:.2f}"
+
+
 
 

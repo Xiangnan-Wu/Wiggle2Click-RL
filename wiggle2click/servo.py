@@ -196,7 +196,13 @@ class WeightedBroydenServo:
                 active_dof = 3
             else:
                 u_curr = state.pixels
-                vis = state.visibility
+                vis = state.visibility.copy()
+                # For 4-DoF pinch on m=12 (L, R, W): prevent healthy W from diluting/zeroing err_rms when
+                # L & R are visible, while letting W drive translation to u_target[W] if L & R are occluded!
+                if self.dof == 4 and u_curr.shape[0] == 12:
+                    for off in (0, 6):
+                        if float(vis[off]) > 0.2 or float(vis[off + 2]) > 0.2:
+                            vis[off + 4:off + 6] = 0.0
                 e = self._pinch_error(u_curr, u_target, vis)
                 J_eff = J_curr
                 active_dof = self.dof
@@ -432,6 +438,8 @@ class WeightedBroydenServo:
                 e[off + 2:off + 4] = c_err + s_err
             else:
                 e[off:off + 4] = u_curr[off:off + 4] - u_target[off:off + 4]
+            if m == 12:
+                e[off + 4:off + 6] = u_curr[off + 4:off + 6] - u_target[off + 4:off + 6]
         return e
 
     @staticmethod
