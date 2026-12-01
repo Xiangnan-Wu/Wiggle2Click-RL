@@ -1150,5 +1150,122 @@ def test_v98_pure_prompt_mode_and_holding_servo_no_yaw_reprobe():
     assert rms12 > 30.0, f"4-DoF pinch on m=12 with occluded L/R must use W error, got rms={rms12:.2f}"
 
 
+def test_v982_perspective_magnification_immunity_and_pure_api_prompt():
+    """Verify v9.8.2 fixes:
+    1. Perspective magnification (1.75x in View 1, 0.85x in View 2) NEVER false-triggers cross-view audit
+       or kills healthy landmarks (`cross_view_audit_fixes == 0`), keeps exact fingertip midpoint TCP,
+       and adapts `_view_scale` so subsequent L/R occlusion still anchors fingertips accurately;
+    2. True single-view collapse/inversion is STILL immediately caught;
+    3. Magnified palm mask area scales cleanly with `s^2` instead of false area rejection;
+    4. `PURE_SYSTEM_PROMPT` stays 100% zero-SOP / zero-LIBERO while clarifying click vs pinch vs drag."""
+    from wiggle2click.tracker import SAM2HandMaskTracker
+    from wiggle2click.vlm import PURE_SYSTEM_PROMPT
+
+    tr = SAM2HandMaskTracker(action_guided=True, rigid_3pt_guard=True)
+    tr._n_kpts = 3
+    J_tcp = np.array([
+        [400.0, 0.0, 0.0],
+        [0.0, 120.0, -400.0],
+        [0.0, 400.0, 0.0],
+        [-120.0, 0.0, -400.0],
+    ], dtype=np.float64)
+    tr._last_J_tcp = J_tcp.copy()
+
+    tcp1 = np.array([250.0, 300.0])
+    tcp2 = np.array([240.0, 310.0])
+    rL = np.array([-0.04, 0.0, 0.0])
+    rR = np.array([+0.04, 0.0, 0.0])
+    rW = np.array([0.0, 0.0, +0.085])  # ||dw_pred|| = 34 px at s=1.0
+    pts1_0 = np.stack([tcp1 + (J_tcp @ r)[0:2] for r in (rL, rR, rW)], axis=0)
+    pts2_0 = np.stack([tcp2 + (J_tcp @ r)[2:4] for r in (rL, rR, rW)], axis=0)
+    vis_ok = np.array([0.92, 0.92, 0.95], dtype=np.float64)
+    tr._init_or_refresh_levers(J_tcp, pts1_0, pts2_0, vis_ok, vis_ok, gripper_width_m=0.08, ema=False)
+    tr._init_dw_norm = np.array([34.0, 34.0], dtype=np.float64)
+
+    # 1. Simulate moving to front of table: View 1 magnifies 1.75x (||dw|| = 59.5px, err1 = 25.5px -> 29px at 1.85x),
+    #    View 2 shrinks 0.85x (||dw|| = 28.9px). Previously BOTH Step-1 and Step-2 killed healthy landmarks!
+    s1, s2 = 1.80, 0.85
+    tcp1_f = np.array([320.0, 360.0])
+    tcp2_f = np.array([210.0, 340.0])
+    pts1_mag = np.stack([tcp1_f + s1 * (J_tcp @ r)[0:2] for r in (rL, rR, rW)], axis=0)
+    pts2_mag = np.stack([tcp2_f + s2 * (J_tcp @ r)[2:4] for r in (rL, rR, rW)], axis=0)
+    h, w = 512, 512
+    m1 = np.zeros((3, h, w), dtype=bool)
+    m2 = np.zeros((3, h, w), dtype=bool)
+    for i in range(3):
+        x1, y1 = int(round(pts1_mag[i, 0])), int(round(pts1_mag[i, 1]))
+        x2, y2 = int(round(pts2_mag[i, 0])), int(round(pts2_mag[i, 1]))
+        m1[i, max(0, y1 - 6):y1 + 6, max(0, x1 - 6):x1 + 6] = True
+        m2[i, max(0, y2 - 6):y2 + 6, max(0, x2 - 6):x2 + 6] = True
+
+    # Run several frames under 1.80x / 0.85x differential magnification
+    for _ in range(12):
+        v1 = vis_ok.copy()
+        v2 = vis_ok.copy()
+        tcp_rig, vis_rig = tr._cross_view_audit_and_consensus(pts1_mag, v1, m1, pts2_mag, v2, m2, pts1_mag, pts2_mag)
+        assert tr.cross_view_audit_fixes == 0, f"Perspective magnification must NEVER trigger audit fixes! got {tr.cross_view_audit_fixes}"
+        assert bool(np.all(v1 > 0.85)) and bool(np.all(v2 > 0.85)), f"All healthy landmarks must stay visible: {v1}, {v2}"
+        assert tcp_rig is not None and vis_rig is not None
+        assert float(np.linalg.norm(tcp_rig[0:2] - tcp1_f)) < 1e-6, f"Exact midpoint TCP must have ZERO scale bias: {tcp_rig[0:2]} vs {tcp1_f}"
+        assert float(np.linalg.norm(tcp_rig[2:4] - tcp2_f)) < 1e-6
+
+    # `_view_scale` should now accurately reflect (1.80, 0.85)!
+    assert abs(float(tr._view_scale[0]) - s1) < 0.10, f"Expected view1 scale ~{s1}, got {tr._view_scale[0]}"
+    assert abs(float(tr._view_scale[1]) - s2) < 0.08, f"Expected view2 scale ~{s2}, got {tr._view_scale[1]}"
+
+    # 2. Now occlude BOTH L & R in View 1 at 1.80x magnification -> palm W must still anchor true fingertips (< 3px error)!
+    v1_occ = np.array([0.0, 0.0, 0.95], dtype=np.float64)
+    v2_all = vis_ok.copy()
+    tcp_occ, vis_occ = tr._cross_view_audit_and_consensus(pts1_mag, v1_occ, m1, pts2_mag, v2_all, m2, pts1_mag, pts2_mag)
+    assert tcp_occ is not None and vis_occ is not None
+    assert float(np.linalg.norm(tcp_occ[0:2] - tcp1_f)) < 3.5, f"Scaled W anchor drifted under magnification: {tcp_occ[0:2]} vs {tcp1_f}"
+    assert float(vis_occ[0]) >= 0.90
+
+    # 3. Verify magnified healthy palm mask (2.6x initial area at 1.8x zoom) is NOT rejected when area_scale is applied!
+    a_sc = tr._current_area_scale(0)
+    assert a_sc > 2.5, f"Expected area_scale > 2.5 at 1.8x zoom, got {a_sc}"
+    m1_big = np.zeros((3, h, w), dtype=bool)
+    for i, rad in ((0, 7), (1, 7), (2, 24)):  # palm area ~ 48*48 = 2304 px^2 = 2.88 * 800
+        cx, cy = int(round(pts1_mag[i, 0])), int(round(pts1_mag[i, 1]))
+        m1_big[i, cy - rad:cy + rad, cx - rad:cx + rad] = True
+    _, v_ext, _, _ = tr._extract_view_state(
+        m1_big, vis_ok, pts1_mag, vis_ok,
+        init_areas=np.array([140.0, 140.0, 800.0]),
+        max_pair=np.full((3, 3), 160.0),
+        init_pts=pts1_0,
+        pred_pts=pts1_mag,
+        du_pred=np.zeros((3, 2)),
+        area_scale=a_sc,
+    )
+    assert v_ext[2] >= 0.90, f"Healthy magnified palm must not be rejected by area cap: vis={v_ext}"
+
+    # 4. Verify true single-view collapse (L/R jumped onto W) IS still caught immediately!
+    pts1_col = pts1_mag.copy()
+    pts1_col[0] = pts1_mag[2] + np.array([-4.0, 3.0])
+    pts1_col[1] = pts1_mag[2] + np.array([+4.0, 3.0])
+    v1_c, v2_c = vis_ok.copy(), vis_ok.copy()
+    tr._cross_view_audit_and_consensus(pts1_col, v1_c, m1, pts2_mag, v2_c, m2, pts1_mag, pts2_mag)
+    assert tr.cross_view_audit_fixes >= 1
+    assert v1_c[0] == 0.0 and v1_c[1] == 0.0 and v1_c[2] >= 0.90
+
+    # 5. Pure zero-SOP API prompt checks (ZERO LIBERO object names or task SOPs!)
+    for forbidden in (
+        "Standard tabletop pick-and-place flow",
+        "Side/horizontal handle",
+        "LEFT side of VIEW 1",
+        "hollow_wide_rim",
+        "bowl",
+        "bottle",
+        "cabinet",
+        "drawer",
+        "plate",
+        "basket",
+    ):
+        assert forbidden.lower() not in PURE_SYSTEM_PROMPT.lower(), f"Forbidden term in PURE_SYSTEM_PROMPT: {forbidden}"
+    assert "do NOT use `drag` to grasp or carry" in PURE_SYSTEM_PROMPT
+    assert "PRIMARY ACTION FOR POSITIONING, LIFTING, CARRYING" in PURE_SYSTEM_PROMPT
+
+
+
 
 

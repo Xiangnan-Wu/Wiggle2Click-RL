@@ -1317,6 +1317,8 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
         self._pending_rot_rad: float = 0.0
         self._rigid_tcp_px: Optional[np.ndarray] = None      # (4,) consensus fingertip TCP [u1,v1,u2,v2]
         self._rigid_tcp_vis: Optional[np.ndarray] = None     # (4,) consensus visibility
+        self._view_scale: np.ndarray = np.ones(2, dtype=np.float64)  # live per-view perspective scale vs _last_J_tcp
+        self._init_dw_norm: Optional[np.ndarray] = None      # (2,) initial ||u_W - u_tcp|| per view at t=0
         # Telemetry counters for clean A/B diagnostics
         self.guided_reprompt_count: int = 0
         self.guided_recovered_count: int = 0
@@ -1581,6 +1583,32 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
         elif self._last_grip_w_m is None and lr_norm >= 0.012:
             self._last_grip_w_m = lr_norm
 
+    def _scaled_lever_offset(self, J_tcp: np.ndarray, lever_3d: np.ndarray) -> np.ndarray:
+        """Project 3D hand lever arm through `J_tcp` with live per-view perspective scale compensation."""
+        off4 = (J_tcp @ lever_3d).astype(np.float64)
+        if self.rigid_3pt_guard:
+            off4[0:2] *= float(self._view_scale[0])
+            off4[2:4] *= float(self._view_scale[1])
+        return off4
+
+    def _current_area_scale(self, view_idx: int) -> float:
+        """Return perspective area magnification factor (>= 1.0) relative to t=0 for view `view_idx`."""
+        if (
+            (not self.rigid_3pt_guard)
+            or self._init_dw_norm is None
+            or self._last_J_tcp is None
+            or self._lever_3d is None
+            or self._n_kpts < 3
+        ):
+            return 1.0
+        n0 = float(self._init_dw_norm[view_idx])
+        if n0 < 8.0:
+            return 1.0
+        sl = slice(0, 2) if view_idx == 0 else slice(2, 4)
+        n_now = float(np.linalg.norm(self._scaled_lever_offset(self._last_J_tcp, self._lever_3d[2])[sl]))
+        lin = float(np.clip(n_now / n0, 1.0, 1.85))
+        return lin * lin
+
     def sync_kinematics(
         self,
         J: Optional[np.ndarray],
@@ -1596,6 +1624,7 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
         if float(np.linalg.cond(J_tcp)) >= 500.0:
             return
         self._last_J_tcp = J_tcp.copy()
+        self._view_scale = np.ones(2, dtype=np.float64)
         if gripper_width_m is not None:
             self._last_grip_w_m = float(gripper_width_m)
         if (
@@ -1673,7 +1702,7 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
             est1, w1_l = [], []
             est2, w2_l = [], []
             for j in range(k):
-                off4 = J_tcp @ self._lever_3d[j]
+                off4 = self._scaled_lever_offset(J_tcp, self._lever_3d[j])
                 if vis_mask1[j]:
                     est1.append(base1[j] - off4[0:2])
                     w1_l.append(float(max(self._last_vis1[j], 0.25)))
@@ -1700,12 +1729,12 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
                     ja = R @ self._jaw_axis_3d
                     self._jaw_axis_3d = ja / (float(np.linalg.norm(ja)) + 1e-9)
 
-            du_tcp4 = J_tcp @ dp
+            du_tcp4 = self._scaled_lever_offset(J_tcp, dp)
             for i in range(k):
                 if levers_old is not None and self._lever_3d is not None:
                     dr_i = self._lever_3d[i] - levers_old[i]
-                    du4 = J_tcp @ (dp + dr_i)
-                    off4_new = J_tcp @ self._lever_3d[i]
+                    du4 = self._scaled_lever_offset(J_tcp, dp + dr_i)
+                    off4_new = self._scaled_lever_offset(J_tcp, self._lever_3d[i])
                     if vis_mask1[i]:
                         pred1[i] = base1[i] + du4[0:2]
                     elif tcp1_anchor is not None:
@@ -1734,24 +1763,28 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
             rR_old = self._lever_3d[1].copy()
             rL_new = -half_new * self._jaw_axis_3d
             rR_new = +half_new * self._jaw_axis_3d
-            duL4 = J_tcp @ (rL_new - rL_old)
-            duR4 = J_tcp @ (rR_new - rR_old)
+            duL4 = self._scaled_lever_offset(J_tcp, rL_new - rL_old)
+            duR4 = self._scaled_lever_offset(J_tcp, rR_new - rR_old)
             self._lever_3d[0] = rL_new
             self._lever_3d[1] = rR_new
             self._last_grip_w_m = float(gripper_width_m)
 
             # Anchor fingertips symmetrically around live/predicted TCP when jaw opens or closes
+            dp_now = delta_x[:3] if (delta_x is not None and len(delta_x) >= 3) else np.zeros(3)
+            du_dp_now = self._scaled_lever_offset(J_tcp, dp_now)
+            offL_now = self._scaled_lever_offset(J_tcp, rL_new)
+            offR_now = self._scaled_lever_offset(J_tcp, rR_new)
             if tcp1_anchor is not None:
-                tcp1_now = tcp1_anchor + (J_tcp @ (delta_x[:3] if (delta_x is not None and len(delta_x) >= 3) else np.zeros(3)))[0:2]
-                pred1[0] = tcp1_now + (J_tcp @ rL_new)[0:2]
-                pred1[1] = tcp1_now + (J_tcp @ rR_new)[0:2]
+                tcp1_now = tcp1_anchor + du_dp_now[0:2]
+                pred1[0] = tcp1_now + offL_now[0:2]
+                pred1[1] = tcp1_now + offR_now[0:2]
             else:
                 pred1[0] += duL4[0:2]
                 pred1[1] += duR4[0:2]
             if tcp2_anchor is not None:
-                tcp2_now = tcp2_anchor + (J_tcp @ (delta_x[:3] if (delta_x is not None and len(delta_x) >= 3) else np.zeros(3)))[2:4]
-                pred2[0] = tcp2_now + (J_tcp @ rL_new)[2:4]
-                pred2[1] = tcp2_now + (J_tcp @ rR_new)[2:4]
+                tcp2_now = tcp2_anchor + du_dp_now[2:4]
+                pred2[0] = tcp2_now + offL_now[2:4]
+                pred2[1] = tcp2_now + offR_now[2:4]
             else:
                 pred2[0] += duL4[2:4]
                 pred2[1] += duR4[2:4]
@@ -1779,6 +1812,7 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
         prev_img: Optional[np.ndarray] = None,
         curr_img: Optional[np.ndarray] = None,
         score_thresh_override: Optional[float] = None,
+        area_scale: float = 1.0,
     ) -> tuple[np.ndarray, np.ndarray, bool, list[Optional[np.ndarray]]]:
         k = masks.shape[0]
         pts = prev_pts.copy()
@@ -1786,6 +1820,7 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
         raw_centroids: list[Optional[np.ndarray]] = [None] * k
         had_bleed = False
         s_thr = float(score_thresh_override if score_thresh_override is not None else self.score_thresh)
+        a_scale = float(np.clip(area_scale, 1.0, 3.5))
 
         fdiff: Optional[np.ndarray] = None
         if prev_img is not None and curr_img is not None and du_pred is not None:
@@ -1799,7 +1834,7 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
             ia = float(init_areas[i])
             min_frac = 0.08 if (ia >= 800.0 and float(scores[i]) >= 0.78) else self.min_area_frac
             min_area = max(20, int(round(min_frac * ia)))
-            max_mult = 2.1 if (self.rigid_3pt_guard and i >= 2) else 2.6
+            max_mult = (2.2 if (self.rigid_3pt_guard and i >= 2) else 2.6) * a_scale
             max_area = max(480, int(round(max_mult * ia)))
             du_i = du_pred[i] if du_pred is not None else None
             pred_i = pred_pts[i] if pred_pts is not None else None
@@ -1934,12 +1969,13 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
         init_pts: np.ndarray,
         pred_pts: Optional[np.ndarray],
         du_pred: Optional[np.ndarray],
+        area_scale: float = 1.0,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
         """Run single-encode Pass-1 tracking + selective Pass-2 action-guided SAM 2.1 re-prompting."""
         if (not self.action_guided) or (pred_pts is None):
             (m1, sc1), fidx = stream.step(img_rgb)
             pts, vis, bleed, _ = self._extract_view_state(
-                m1, sc1, prev_pts, prev_vis, init_areas, max_pair, init_pts
+                m1, sc1, prev_pts, prev_vis, init_areas, max_pair, init_pts, area_scale=area_scale
             )
             if bleed:
                 stream.discard_memory_frame(fidx)
@@ -1962,6 +1998,7 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
             du_pred=du_pred,
             prev_img=prev_img,
             curr_img=img_rgb,
+            area_scale=area_scale,
         )
         k = self._n_kpts
         bad_ids = [i for i in range(k) if vis[i] <= 0.05]
@@ -1984,7 +2021,7 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
                 px_p = int(np.clip(round(float(pred_pts[i, 0])), 0, w_img - 1))
                 py_p = int(np.clip(round(float(pred_pts[i, 1])), 0, h_img - 1))
                 dist_pred_w = float(np.linalg.norm(pred_pts[i] - pts[2]))
-                w_compact = int(np.count_nonzero(m1[2])) <= int(round(1.45 * float(init_areas[2])))
+                w_compact = int(np.count_nonzero(m1[2])) <= int(round(1.45 * float(np.clip(area_scale, 1.0, 3.5)) * float(init_areas[2])))
                 in_w_mask = bool(m1[2][py_p, px_p]) and w_compact and (dist_pred_w < 20.0)
                 too_close_w = dist_pred_w < 10.0
                 if in_w_mask or too_close_w:
@@ -2062,6 +2099,7 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
             prev_img=prev_img,
             curr_img=img_rgb,
             score_thresh_override=min(0.45, self.score_thresh),
+            area_scale=area_scale,
         )
 
         masks_final = m1.copy()
@@ -2173,6 +2211,16 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
         self._pending_rot_rad = 0.0
         self._rigid_tcp_px = None
         self._rigid_tcp_vis = None
+        self._view_scale = np.ones(2, dtype=np.float64)
+        if self._n_kpts >= 3:
+            tcp1_0 = 0.5 * (c1[0] + c1[1])
+            tcp2_0 = 0.5 * (c2[0] + c2[1])
+            self._init_dw_norm = np.array(
+                [float(np.linalg.norm(c1[2] - tcp1_0)), float(np.linalg.norm(c2[2] - tcp2_0))],
+                dtype=np.float64,
+            )
+        else:
+            self._init_dw_norm = None
         return self._pack()
 
     def push_frame(self, batch: CameraBatch) -> None:
@@ -2190,16 +2238,16 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
         pred1: Optional[np.ndarray],
         pred2: Optional[np.ndarray],
     ) -> tuple[Optional[np.ndarray], Optional[np.ndarray]]:
-        """Cross-view SVD epipolar self-audit + 6-measurement rigid-hand consensus TCP (v9.8).
+        """Perspective-scale-invariant cross-view SVD epipolar self-audit + rigid-hand consensus TCP (v9.8.2).
 
         1. Verifies that the observed palm-to-TCP vector `(u_W - u_tcp)` across View 1 and View 2
-           satisfies the zero-calibration SVD epipolar constraint of `J_tcp`. If one view suffers
-           single-view collapse/inversion (e.g. L/R climbing onto palm W), rejects the corrupted
-           landmark(s) in that view before they can pollute `u_tcp` or downstream epipolar checks.
-        2. Computes the lever-corrected consensus fingertip TCP `u_tcp_v = sum_i w_i (u_i - J_tcp r_i)`
-           across all healthy visible landmarks per view — so even when both fingertips L/R are
-           physically occluded behind the palm/bowl in one camera, healthy W anchors the exact
-           fingertip TCP with zero vertical offset and zero discontinuity!
+           respects true rigid-hand geometry (detecting collapse, inversion, extreme blow-up, or
+           off-axis drift) and scale-compensated cross-view SVD epipolar consistency — without ever
+           false-rejecting healthy landmarks under normal perspective magnification (e.g. approaching
+           the front camera where `||u_W - u_tcp||` scales radially along `dw_pred`).
+        2. Computes the exact scale-invariant fingertip midpoint `0.5*(u_L + u_R)` whenever both
+           fingertips are healthy (simultaneously adapting live per-view perspective scale `s_v`),
+           and falls back seamlessly to `u_W - s_v * (J_tcp @ r_W)` when L/R are occluded!
         """
         if (not self.rigid_3pt_guard) or (self._last_J_tcp is None) or (self._lever_3d is None):
             return None, None
@@ -2207,14 +2255,44 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
         levers = self._lever_3d
         k = self._n_kpts
 
-        # Step 1: Cross-view epipolar audit on W-to-TCP (requires k >= 3)
+        def _geom_check(dw_obs: np.ndarray, dw_pred_v: np.ndarray) -> dict[str, float | bool]:
+            n_pred = float(np.linalg.norm(dw_pred_v))
+            n_obs = float(np.linalg.norm(dw_obs))
+            if n_pred < 10.0:
+                return {"broken": False, "scale_healthy": True, "score": 0.0, "cos": 1.0, "perp": 0.0}
+            u_hat = dw_pred_v / n_pred
+            proj = float(np.dot(dw_obs, u_hat))
+            perp = float(np.linalg.norm(dw_obs - proj * u_hat))
+            cos_v = (proj / n_obs) if n_obs >= 3.0 else -1.0
+            collapsed = n_obs < 0.45 * n_pred
+            inverted = cos_v < 0.20
+            exploded = n_obs > max(2.35 * n_pred, n_pred + 48.0)
+            perp_bad = perp > max(22.0, 0.60 * n_pred)
+            broken = collapsed or inverted or exploded or perp_bad
+            scale_healthy = (
+                (not broken)
+                and (cos_v >= 0.45)
+                and (0.48 * n_pred <= n_obs <= max(2.25 * n_pred, n_pred + 42.0))
+                and (perp <= max(20.0, 0.50 * n_pred))
+            )
+            scale_pen = max(0.0, 0.55 * n_pred - n_obs) + max(0.0, n_obs - max(2.0 * n_pred, n_pred + 36.0))
+            inv_pen = max(0.0, (0.45 - cos_v) * n_pred)
+            return {
+                "broken": broken,
+                "scale_healthy": scale_healthy,
+                "score": float(perp + scale_pen + inv_pen),
+                "cos": float(cos_v),
+                "perp": float(perp),
+            }
+
+        # Step 1: Perspective-invariant cross-view epipolar audit on W-to-TCP (requires k >= 3)
         if k >= 3:
-            dw_pred4 = J_tcp @ levers[2]
+            dw_pred4 = self._scaled_lever_offset(J_tcp, levers[2])
             dw_pred = (dw_pred4[0:2], dw_pred4[2:4])
 
             def _view_tip_tcp(pts_v: np.ndarray, vis_v: np.ndarray, v_idx: int) -> Optional[np.ndarray]:
                 sl = slice(0, 2) if v_idx == 0 else slice(2, 4)
-                tips = [pts_v[i] - (J_tcp @ levers[i])[sl] for i in (0, 1) if vis_v[i] > 0.20]
+                tips = [pts_v[i] - self._scaled_lever_offset(J_tcp, levers[i])[sl] for i in (0, 1) if vis_v[i] > 0.20]
                 if not tips:
                     return None
                 return np.mean(np.asarray(tips), axis=0)
@@ -2224,18 +2302,26 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
             if tip1 is not None and tip2 is not None and vis1[2] > 0.20 and vis2[2] > 0.20:
                 dw_obs1 = pts1[2] - tip1
                 dw_obs2 = pts2[2] - tip2
-                dw_obs4 = np.concatenate([dw_obs1, dw_obs2])
-                epi = epipolar_consistency_check(J_tcp, dw_obs4, tau_epi=0.28, min_disp_pixels=10.0, min_abs_epi_px=14.0)
-                err1 = float(np.linalg.norm(dw_obs1 - dw_pred[0]))
-                err2 = float(np.linalg.norm(dw_obs2 - dw_pred[1]))
-                if (not epi.is_consistent) or max(err1, err2) > 26.0:
+                g1 = _geom_check(dw_obs1, dw_pred[0])
+                g2 = _geom_check(dw_obs2, dw_pred[1])
+                dw_obs_norm4 = np.concatenate([
+                    dw_obs1 / max(float(self._view_scale[0]), 0.35),
+                    dw_obs2 / max(float(self._view_scale[1]), 0.35),
+                ])
+                epi = epipolar_consistency_check(J_tcp, dw_obs_norm4, tau_epi=0.28, min_disp_pixels=10.0, min_abs_epi_px=14.0)
+                need_fix = bool(g1["broken"]) or bool(g2["broken"]) or (
+                    (not epi.is_consistent) and not (bool(g1["scale_healthy"]) and bool(g2["scale_healthy"]))
+                )
+                if need_fix:
                     bad_views: list[int] = []
-                    if err1 > max(16.0, 1.5 * err2):
+                    if bool(g1["broken"]):
                         bad_views.append(0)
-                    elif err2 > max(16.0, 1.5 * err1):
+                    if bool(g2["broken"]):
                         bad_views.append(1)
-                    elif max(err1, err2) > 26.0:
-                        bad_views.append(0 if err1 >= err2 else 1)
+                    if not bad_views:
+                        s1 = float(g1["score"])
+                        s2 = float(g2["score"])
+                        bad_views.append(0 if s1 >= s2 else 1)
                     for bv in bad_views:
                         pts_b = pts1 if bv == 0 else pts2
                         vis_b = vis1 if bv == 0 else vis2
@@ -2249,7 +2335,6 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
                             e_w = float(np.linalg.norm(pts_b[2] - pr_b[2]))
                             w_culprit = e_w > 1.35 * e_tips + 6.0
                         else:
-                            # Without pred, check if tips collapsed into W mask
                             mh, mw = m_b[2].shape[:2]
                             any_in_w = any(
                                 vis_b[i] > 0.20 and bool(m_b[2][
@@ -2258,7 +2343,10 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
                                 ])
                                 for i in (0, 1)
                             )
-                            w_culprit = not any_in_w and (float(np.linalg.norm(dw_obs1 if bv == 0 else dw_obs2)) > 1.45 * float(np.linalg.norm(dw_pred[bv])))
+                            dw_b = dw_obs1 if bv == 0 else dw_obs2
+                            w_culprit = (not any_in_w) and (
+                                float(np.linalg.norm(dw_b)) > max(1.75 * float(np.linalg.norm(dw_pred[bv])), float(np.linalg.norm(dw_pred[bv])) + 30.0)
+                            )
                         if w_culprit:
                             vis_b[2] = 0.0
                         else:
@@ -2276,31 +2364,53 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
                 tcp_out[sl] = 0.5 * (pts_v[0] + pts_v[1]) if k >= 2 else pts_v[0]
                 vis_out[sl] = 0.0
                 continue
-            votes = {i: pts_v[i] - (J_tcp @ levers[i])[sl] for i in ids}
-            # 3-landmark outlier rejection: if 2 landmarks agree closely (<= 14px) and 1 disagrees (> 20px), drop outlier
+            votes = {i: pts_v[i] - self._scaled_lever_offset(J_tcp, levers[i])[sl] for i in ids}
+            # Scale-aware 3-landmark outlier rejection (never drops healthy W under pure perspective scaling!)
             if len(ids) == 3:
                 d01 = float(np.linalg.norm(votes[0] - votes[1]))
                 d02 = float(np.linalg.norm(votes[0] - votes[2]))
                 d12 = float(np.linalg.norm(votes[1] - votes[2]))
+                dw_pred_v = self._scaled_lever_offset(J_tcp, levers[2])[sl]
+                n_pred_w = float(np.linalg.norm(dw_pred_v))
+                out_thr = max(24.0, 0.55 * n_pred_w)
                 outlier: Optional[int] = None
-                if d01 <= 14.0 and d02 > 20.0 and d12 > 20.0:
-                    outlier = 2
-                elif d02 <= 14.0 and d01 > 20.0 and d12 > 20.0:
+                if d01 <= 16.0 and d02 > out_thr and d12 > out_thr:
+                    gw = _geom_check(pts_v[2] - 0.5 * (pts_v[0] + pts_v[1]), dw_pred_v)
+                    if not bool(gw["scale_healthy"]):
+                        outlier = 2
+                elif d02 <= 16.0 and d01 > out_thr and d12 > out_thr:
                     outlier = 1
-                elif d12 <= 14.0 and d01 > 20.0 and d02 > 20.0:
+                elif d12 <= 16.0 and d01 > out_thr and d02 > out_thr:
                     outlier = 0
                 if outlier is not None:
                     vis_v[outlier] = 0.0
                     ids = [i for i in ids if i != outlier]
                     self.cross_view_audit_fixes += 1
 
-            # Weight fingertips and healthy W smoothly (if both L & R are healthy, they naturally dominate 2:1)
-            w_arr = np.array([float(vis_v[i]) for i in ids], dtype=np.float64)
-            v_arr = np.asarray([votes[i] for i in ids], dtype=np.float64)
-            tcp_out[sl] = np.average(v_arr, axis=0, weights=w_arr)
-            # Use max healthy landmark visibility so W cleanly carries stereo depth when L/R are occluded
-            tv = float(np.max(w_arr))
-            vis_out[sl] = tv
+            # When both fingertips L & R are healthy, their midpoint is EXACT & 100% invariant to J_tcp scale!
+            if (0 in ids) and (1 in ids):
+                tcp_v = 0.5 * (pts_v[0] + pts_v[1])
+                tcp_out[sl] = tcp_v
+                vis_out[sl] = float(max(vis_v[0], vis_v[1]))
+                # Smoothly track live per-view perspective scale s_v from healthy (W - TCP) vs raw J_tcp @ r_W
+                if k >= 3 and (2 in ids):
+                    dw_raw = (J_tcp @ levers[2])[sl]
+                    n_raw = float(np.linalg.norm(dw_raw))
+                    dw_obs = pts_v[2] - tcp_v
+                    n_obs = float(np.linalg.norm(dw_obs))
+                    if n_raw >= 10.0 and n_obs >= 5.0:
+                        cos_raw = float(np.dot(dw_obs, dw_raw) / (n_obs * n_raw))
+                        ratio = n_obs / n_raw
+                        if cos_raw >= 0.70 and 0.55 <= ratio <= 2.30:
+                            self._view_scale[v_idx] = float(
+                                np.clip(0.75 * float(self._view_scale[v_idx]) + 0.25 * ratio, 0.55, 2.25)
+                            )
+            else:
+                # One or both fingertips occluded: seamlessly anchor fingertip TCP from healthy sibling / palm W!
+                w_arr = np.array([float(vis_v[i]) for i in ids], dtype=np.float64)
+                v_arr = np.asarray([votes[i] for i in ids], dtype=np.float64)
+                tcp_out[sl] = np.average(v_arr, axis=0, weights=w_arr)
+                vis_out[sl] = float(np.max(w_arr))
         return tcp_out, vis_out
 
     def update(self, batch: CameraBatch) -> TrackingState:
@@ -2337,6 +2447,7 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
             self._init_pts1,
             pred1,
             du1,
+            area_scale=self._current_area_scale(0),
         )
         pts2, vis2, m2, clean2 = self._update_single_view(
             self._stream2,
@@ -2349,9 +2460,10 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
             self._init_pts2,
             pred2,
             du2,
+            area_scale=self._current_area_scale(1),
         )
 
-        # Cross-view SVD epipolar audit + rigid-hand consensus TCP (v9.8)
+        # Cross-view SVD epipolar audit + rigid-hand consensus TCP (v9.8.2)
         self._rigid_tcp_px, self._rigid_tcp_vis = self._cross_view_audit_and_consensus(
             pts1, vis1, m1, pts2, vis2, m2, pred1, pred2
         )
@@ -2361,7 +2473,7 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
 
         # Maintain drift-free kinematic anchor `_kin_pts` even across long occlusions:
         # if a landmark is occluded while rigid consensus TCP is healthy (e.g. from palm W),
-        # lock `_kin_pts[i]` directly to `rigid_tcp + J_tcp @ r_i` instead of open-loop prediction!
+        # lock `_kin_pts[i]` directly to `rigid_tcp + s_v * (J_tcp @ r_i)` instead of open-loop prediction!
         if self._kin_pts1 is not None and self._kin_pts2 is not None:
             have_rig = (
                 self.rigid_3pt_guard
@@ -2371,17 +2483,18 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
                 and self._lever_3d is not None
             )
             for i in range(self._n_kpts):
+                off_i = self._scaled_lever_offset(self._last_J_tcp, self._lever_3d[i]) if have_rig else None
                 if vis1[i] >= 0.25:
                     self._kin_pts1[i] = pts1[i]
-                elif have_rig and float(self._rigid_tcp_vis[0]) >= 0.20:
-                    self._kin_pts1[i] = self._rigid_tcp_px[0:2] + (self._last_J_tcp @ self._lever_3d[i])[0:2]
+                elif have_rig and off_i is not None and float(self._rigid_tcp_vis[0]) >= 0.20:
+                    self._kin_pts1[i] = self._rigid_tcp_px[0:2] + off_i[0:2]
                 elif pred1 is not None:
                     self._kin_pts1[i] = pred1[i]
 
                 if vis2[i] >= 0.25:
                     self._kin_pts2[i] = pts2[i]
-                elif have_rig and float(self._rigid_tcp_vis[2]) >= 0.20:
-                    self._kin_pts2[i] = self._rigid_tcp_px[2:4] + (self._last_J_tcp @ self._lever_3d[i])[2:4]
+                elif have_rig and off_i is not None and float(self._rigid_tcp_vis[2]) >= 0.20:
+                    self._kin_pts2[i] = self._rigid_tcp_px[2:4] + off_i[2:4]
                 elif pred2 is not None:
                     self._kin_pts2[i] = pred2[i]
 

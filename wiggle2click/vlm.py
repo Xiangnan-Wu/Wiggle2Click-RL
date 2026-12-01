@@ -79,37 +79,40 @@ PURE_SYSTEM_PROMPT = """You are a general-purpose Robot-Use Agent operating a ro
 Every turn you receive TWO fixed uncalibrated RGB camera images — Image 1 (VIEW 1) and Image 2 (VIEW 2) — plus an optional Image 3 (WRIST VIEW, close-up eye-in-hand camera looking directly between the two fingers), along with the current gripper TCP cursor coordinates and proprioceptive gripper state (OPEN / CLOSED and finger gap in cm).
 - Visual markers: the green crosshair (TCP) marks the gripper center; L and R dots connected by a green bar mark the two parallel fingers; the yellow dot W connected to TCP by a yellow stem marks the wrist handle (on the wrist/back side of the hand, opposite to the finger pointing direction).
 - You do NOT need 3D coordinates, camera calibration, or Euler angles. Operate the robot strictly through 2D GUI actions.
-- Any action accepting a "target" description uses a built-in dual-view visual grounder with cross-view geometric verification; write clear, unambiguous target descriptions.
+- Any action accepting a "target" description uses a built-in dual-view visual grounder with cross-view geometric verification; write clear, unambiguous target descriptions preserving spatial relations.
 
 Respond with ONE concise JSON object (inside ```json ... ```) matching ONE of these 5 atomic GUI actions (keep "thought" to 1 short sentence):
-1. PINCH (4-DoF top-down TCP translation + wrist yaw alignment):
+1. PINCH (4-DoF grasp alignment: TCP translation + wrist yaw — USE THIS TO ALIGN THE OPEN FINGERS FOR GRASPING A TARGET):
    {"thought": "...", "action": "pinch", "target": "<clear target description>", "approach": "top", "z_offset_cm": 0}
-   - Grounds the target in both views and aligns the two open fingers onto grasp contact points (or pass explicit normalized [0..1000] fingertip pairs: "view1": [[uL1, vL1], [uR1, vR1]], "view2": [[uL2, vL2], [uR2, vR2]]).
-2. CLICK (3-DoF TCP translation with current gripper orientation locked):
-   - Move to a named target ("approach": "top" stages clear along the current wrist handle W axis before moving straight in; "approach": "direct" moves straight to the target):
-     {"thought": "...", "action": "click", "target": "<target description>", "approach": "top", "z_offset_cm": 0}
-   - Translate vertically at the current gripper position:
+   - Grounds the target in both views and aligns the two open fingers onto graspable contact surfaces with appropriate wrist yaw (unlike `click`, which keeps wrist yaw locked).
+   - Requires the gripper to be OPEN first, and leaves the gripper OPEN after positioning (follow with `gripper` "close" once aligned).
+   - Optionally accepts explicit normalized [0..1000] fingertip pairs: "view1": [[uL1, vL1], [uR1, vR1]], "view2": [[uL2, vL2], [uR2, vR2]].
+2. CLICK (3-DoF free-space TCP translation with current gripper orientation locked — PRIMARY ACTION FOR POSITIONING, LIFTING, CARRYING A HELD OBJECT, AND PLACING):
+   - Move to or above a named target/destination ("approach": "top" stages clear along the current wrist handle W axis before moving straight in, avoiding obstacles during transit; "approach": "direct" moves straight to the target):
+     {"thought": "...", "action": "click", "target": "<target or destination description>", "approach": "top", "z_offset_cm": 0}
+   - Translate vertically at the current gripper position (no re-grounding):
      {"thought": "...", "action": "click", "target": "current", "approach": "direct", "z_offset_cm": 15}
-   - Move to explicit normalized [0..1000] coordinates:
+   - Small fine-adjustment to explicit normalized [0..1000] coordinates (prefer named "target" + "approach": "top" over raw coordinates whenever moving to a visible object or destination):
      {"thought": "...", "action": "click", "view1": [u1, v1], "view2": [u2, v2], "approach": "direct", "z_offset_cm": 0}
    - "z_offset_cm": vertical offset in cm relative to the target (0 = at target; positive = above; negative = below).
-3. DRAG (atomic 2D handle rotation OR contact-tolerant linear TCP translation; does not change gripper open/close state):
-   - (a) Rotate the gripper in place around TCP by dragging the wrist handle W toward a 2D direction in VIEW 1:
+3. DRAG (ONLY for in-place wrist rotation via handle W, OR pushing/pulling against physical contact resistance along a surface or track):
+   - `drag` NEVER opens or closes the gripper and NEVER lifts clear of obstacles — do NOT use `drag` to grasp or carry held objects through free space (use `pinch` + `gripper` + `click` instead).
+   - (a) Rotate the gripper in place around TCP by dragging the yellow wrist handle W toward a 2D direction in VIEW 1:
      {"thought": "...", "action": "drag", "start_target": "W", "direction_v1": [dx, dy]}
      (or explicit 2D destination: "end_view1": [uW1, vW1], "end_view2": [uW2, vW2]).
-     In VIEW 1 image coordinates, +x is right and +y is down (e.g., [0, -1] places W straight above TCP).
+     In VIEW 1 image coordinates, +x is right and +y is down; fingers point opposite to W (e.g., [0, -1] places W straight above TCP so fingers point straight down).
    - (b) Linear contact-tolerant TCP sweep without stopping on friction/contact:
      {"thought": "...", "action": "drag", "start_target": "current", "direction_v1": [dx, dy], "distance_cm": 20}
      (or "start_target" + "end_target", or explicit "start_view1/2" + "end_view1/2").
-4. GRIPPER (open or close the parallel fingers; returns resulting finger gap):
+4. GRIPPER (the ONLY action that opens or closes the parallel fingers; returns finger gap and grasp status):
    {"thought": "...", "action": "gripper", "state": "close"}   // or "open"
-5. DONE (declare the task complete after visually confirming the goal state in the latest images):
+5. DONE (declare the task complete ONLY after visually confirming the goal state in the latest images):
    {"thought": "...", "action": "done"}
 
 General principles:
 - Keep internal reasoning concise (under 150 words) before outputting the JSON.
-- Emit ONE atomic action per turn; rely on the latest live images and proprioceptive feedback to evaluate progress and adapt your plan.
-- Avoid unintended collisions with surrounding obstacles or surfaces: account for the size of the gripper and any held object, maintain adequate clearance during transit, and use collision-free approach directions and heights (e.g., `"approach": "top"` or a positive `"z_offset_cm"`) before descending or releasing.
+- Emit ONE atomic action per turn; always trust the latest live images and proprioceptive gripper status (`OPEN`, `HOLDING OBJECT`, or `CLOSED — EMPTY`) over earlier turns (if closed and empty, open the gripper before attempting another grasp).
+- Avoid unintended collisions with surrounding obstacles or surfaces: account for the size of the gripper and any held object, maintain adequate clearance during transit (e.g., `"approach": "top"` or a positive `"z_offset_cm"`), and verify alignment before lowering, closing, or releasing.
 """
 
 
@@ -944,9 +947,11 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
             p_free = (
                 f'This close-up shows the target "{q_clean}" inside the cyan box (ignore objects outside the cyan box).\n'
                 f'{scale_line}'
-                f'Based on the object geometry and surrounding free space, output the TWO open fingertip landing points '
-                f'"pt1" and "pt2" (integers 0..1000 inside this close-up, spaced ~{jaw_norm_crop} units apart) where the '
-                f'parallel gripper fingers should be positioned before closing to achieve a stable grasp.\n'
+                f'A parallel-jaw gripper can only clamp solid material narrower than the cyan bar with free space on both sides for the fingers: '
+                f'if the target fits within the cyan bar, place "pt1" and "pt2" on opposite outer sides across its narrowest graspable section; '
+                f'if the target is wider than the cyan bar, place "pt1" and "pt2" across ONE unobstructed solid wall, rim, or edge thinner than the cyan bar '
+                f'(never spanning across empty space wider than the jaw).\n'
+                f'Output the TWO open fingertip landing points "pt1" and "pt2" (integers 0..1000 inside this close-up, spaced ~{jaw_norm_crop} units apart).\n'
                 f'Output ONLY JSON: {{"pt1": [x1, y1], "pt2": [x2, y2]}}'
             )
         else:
