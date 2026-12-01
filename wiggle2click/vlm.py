@@ -109,6 +109,7 @@ Respond with ONE concise JSON object (inside ```json ... ```) matching ONE of th
 General principles:
 - Keep internal reasoning concise (under 150 words) before outputting the JSON.
 - Emit ONE atomic action per turn; rely on the latest live images and proprioceptive feedback to evaluate progress and adapt your plan.
+- Avoid unintended collisions with surrounding obstacles or surfaces: account for the size of the gripper and any held object, maintain adequate clearance during transit, and use collision-free approach directions and heights (e.g., `"approach": "top"` or a positive `"z_offset_cm"`) before descending or releasing.
 """
 
 
