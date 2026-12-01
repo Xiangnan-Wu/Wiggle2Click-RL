@@ -640,13 +640,16 @@ def test_6dof_hold_drag_and_contact_tolerant_sweep():
         def update(self, batch) -> TrackingState:
             hw = 0.04 if self.env.gripper_open else 0.01
             f_ax = self.env.R @ np.array([1.0, 0.0, 0.0])
+            w_ax = self.env.R @ np.array([0.0, 0.0, 1.0])
             pL = self.env.pos - hw * f_ax
             pR = self.env.pos + hw * f_ax
+            pW = self.env.pos + 0.065 * w_ax
             l1, l2 = self.env.proj(pL)
             r1, r2 = self.env.proj(pR)
+            w1, w2 = self.env.proj(pW)
             return TrackingState(
-                pixels=np.concatenate([l1, r1, l2, r2]),
-                visibility=np.ones(8, dtype=np.float64),
+                pixels=np.concatenate([l1, r1, w1, l2, r2, w2]),
+                visibility=np.ones(12, dtype=np.float64),
             )
 
     class _MockDragVLM:
@@ -671,18 +674,43 @@ def test_6dof_hold_drag_and_contact_tolerant_sweep():
     agent = WiggleToClickAgent(
         vlm=vlm,  # type: ignore[arg-type]
         tracker=tracker,  # type: ignore[arg-type]
-        config=WiggleToClickConfig(dof=4),
+        config=WiggleToClickConfig(dof=4, track_wrist_handle=True),
     )
-    agent.initialize(env, init_kpts=(np.zeros((2, 2)), np.zeros((2, 2))))
-    cmd = GUICommand(
-        action="drag",
-        start_target="the middle drawer handle",
-        direction_v1=[1.0, 0.0],
-        distance_cm=22.0,
-        hold=True,
-    )
-    out, _, _ = agent.execute_command(env, cmd, env.read_cameras())
-    assert env.is_success(), f"Drawer failed to open! handle_y={env.handle_pos[1]:.3f}, msg={out.message}"
+    agent.initialize(env, init_kpts=(np.zeros((3, 2)), np.zeros((3, 2))))
+
+    # Test arbitrary 45-deg tilt via W-handle drag, then return to top-down [0, -1]!
+    pos_start = env.pos.copy()
+    cmd_45 = GUICommand(action="drag", start_target="W", direction_v1=[1.0, -1.0])
+    agent.execute_command(env, cmd_45, env.read_cameras())
+    assert float(np.linalg.norm(env.pos - pos_start)) < 1e-3, "W-drag must rotate strictly in place!"
+    w_45 = env.R @ np.array([0.0, 0.0, 1.0])
+    assert 0.55 < float(w_45[2]) < 0.85, f"Expected ~45 deg tilt, got w_45={w_45}"
+    cmd_up = GUICommand(action="drag", start_target="W", direction_v1=[0.0, -1.0])
+    agent.execute_command(env, cmd_up, env.read_cameras())
+    w_up = env.R @ np.array([0.0, 0.0, 1.0])
+    assert float(w_up[2]) > 0.98, f"Expected return to vertical +z, got w_up={w_up}"
+
+    # Pure atomic 4-turn Scheme A drawer opening (ZERO macros!):
+    # Turn 1: Drag yellow W handle right -> horizontal tilt in place (still open, TCP unmoved!)
+    cmd1 = GUICommand(action="drag", start_target="W", direction_v1=[1.0, 0.0])
+    out1, _, _ = agent.execute_command(env, cmd1, env.read_cameras())
+    assert env.gripper_open and not env.clamped and not env.is_success()
+    assert float(np.linalg.norm(env.pos - pos_start)) < 1e-3
+    assert float((env.R @ np.array([0.0, 0.0, -1.0]))[1]) < -0.95
+
+    # Turn 2: Atomic click onto drawer handle -> pre-stages along +W and slides onto handle (still open!)
+    cmd2 = GUICommand(action="click", target="the middle drawer handle", approach="top", z_offset_cm=0.0)
+    out2, _, _ = agent.execute_command(env, cmd2, env.read_cameras())
+    assert env.gripper_open and not env.clamped
+    assert float(np.linalg.norm(env.pos - env.handle_pos)) < 0.025
+
+    # Turn 3: Atomic gripper close -> clamps the handle!
+    cmd3 = GUICommand(action="gripper", gripper_state="close")
+    out3, _, _ = agent.execute_command(env, cmd3, env.read_cameras())
+    assert env.clamped and "OBJECT GRASPED!" in out3.message
+
+    # Turn 4: Atomic linear contact-tolerant drag from "current" right -> drawer opens!
+    cmd4 = GUICommand(action="drag", start_target="current", direction_v1=[1.0, 0.0], distance_cm=22.0)
+    out4, _, _ = agent.execute_command(env, cmd4, env.read_cameras())
+    assert env.is_success(), f"Drawer failed to open in atomic 4-turn Scheme A! y={env.handle_pos[1]:.3f}, msg={out4.message}"
     assert env.pull_contacts >= 3, f"Expected contact-tolerant pull through friction, got {env.pull_contacts}"
-    assert cmd.grounding_info is not None and cmd.grounding_info["handle_gap_cm"] > 1.5
-    assert cmd.grounding_info["pull_travel_cm"] >= 15.0

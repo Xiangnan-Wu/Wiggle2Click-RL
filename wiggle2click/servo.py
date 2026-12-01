@@ -374,11 +374,13 @@ class WeightedBroydenServo:
         orthogonally projecting out the parallel radial span-length component along `(R - L)` so
         perspective/Jacobian span-scale mismatch can NEVER leak into `+z` lift-off or stall convergence.
         """
-        if self.dof != 4 or u_curr.shape[0] != 8 or u_target.shape[0] != 8:
+        if self.dof != 4 or u_curr.shape[0] not in (8, 12) or u_target.shape[0] != u_curr.shape[0]:
             return u_curr - u_target
 
-        e = np.empty(8, dtype=np.float64)
-        for off in (0, 4):
+        m = u_curr.shape[0]
+        e = np.zeros(m, dtype=np.float64)
+        offs = (0, 4) if m == 8 else (0, 6)
+        for off in offs:
             if float(visibility[off]) > 0.2 and float(visibility[off + 2]) > 0.2:
                 c_curr = 0.5 * (u_curr[off:off + 2] + u_curr[off + 2:off + 4])
                 c_tgt = 0.5 * (u_target[off:off + 2] + u_target[off + 2:off + 4])

@@ -27,34 +27,34 @@ from wiggle2click.types import CameraBatch, GUICommand, TrackingState
 
 SYSTEM_PROMPT = """You are a general-purpose Robot-Use Agent operating a robot arm through a 2D Computer-Use GUI.
 Every turn you receive TWO fixed uncalibrated RGB camera images — Image 1 (VIEW 1) and Image 2 (VIEW 2) — plus an optional Image 3 (WRIST VIEW, close-up eye-in-hand camera looking directly between the two fingers), along with the current gripper TCP cursor coordinates and proprioceptive gripper state (OPEN / CLOSED and finger gap in cm).
-- The green crosshair (TCP) marks the gripper center; L and R dots connected by a green bar mark the two parallel fingers (max jaw opening ~8 cm).
+- The green crosshair (TCP) marks the gripper center; L and R dots connected by a green bar mark the two parallel fingers (max jaw opening ~8 cm); the yellow dot W connected to TCP by a yellow stem marks the wrist handle (showing which side the wrist sits on relative to the fingertips).
 - Use WRIST VIEW (when shown) to closely verify pre-grasp alignment and whether an object is truly held between the fingers; use VIEW 1 and VIEW 2 for scene layout and targets.
 - You do NOT need 3D coordinates, camera calibration, or Euler angles. Operate the robot strictly through 2D GUI actions!
 - For any action that accepts a "target" description, our built-in visual grounder locates its exact 2D bounding box in both clean fixed views and verifies 3D cross-view consistency automatically. Always write clear, unambiguous target descriptions that preserve spatial qualifiers (e.g., "the object between X and Y", "the left container", "the open interior of the container").
 
 Respond with ONE concise JSON object (inside ```json ... ```) matching ONE of these 5 atomic GUI actions (keep "thought" to 1 short sentence):
-1. PINCH (4-DoF position + yaw alignment — USE THIS TO GRASP/PICK UP AN OBJECT):
+1. PINCH (4-DoF top-down position + yaw alignment — USE THIS TO GRASP TABLETOP OBJECTS FROM ABOVE):
    {"thought": "...", "action": "pinch", "target": "<clear object description>", "approach": "top", "z_offset_cm": 0}
    - Automatically grounds the object in both views, checks its physical size vs the 8 cm jaw, and aligns both fingers onto valid grasp points (across the narrow width of a narrow object, OR straddling one thin side rim wall of a hollow object wider than 8 cm).
    - You may alternatively specify explicit normalized [0..1000] fingertip pairs: "view1": [[uL1, vL1], [uR1, vR1]], "view2": [[uL2, vL2], [uR2, vR2]].
-2. CLICK (3-DoF TCP move, orientation locked — USE THIS TO LIFT, CARRY, PLACE, OR FINE-ADJUST):
-   - Move above or onto a named target/surface:
-     {"thought": "...", "action": "click", "target": "<destination / surface / interior description>", "approach": "top", "z_offset_cm": 8}
+2. CLICK (3-DoF TCP translation, current gripper orientation LOCKED — USE THIS TO APPROACH, LIFT, CARRY, PLACE, OR FINE-ADJUST):
+   - Move onto or above a named target/handle/surface (when `"approach": "top"`, automatically pre-stages 11 cm back along the current wrist handle W ray before sliding straight in — so when W is above TCP it approaches from above, and when W is tilted to the right of TCP it approaches horizontally from the right!):
+     {"thought": "...", "action": "click", "target": "<destination / handle / surface description>", "approach": "top", "z_offset_cm": 0}
    - Lift straight up or lower straight down at the CURRENT gripper position (no re-grounding):
      {"thought": "...", "action": "click", "target": "current", "approach": "direct", "z_offset_cm": 15}
    - Fine-adjust to explicit normalized [0..1000] image coordinates:
      {"thought": "...", "action": "click", "view1": [u1, v1], "view2": [u2, v2], "approach": "direct", "z_offset_cm": 0}
-   - "approach": "top" safely hovers above the target first and then descends vertically to "z_offset_cm".
    - "z_offset_cm": vertical offset in cm relative to the target point (0 = right at the target; positive = above; negative = below).
-3. DRAG (press-and-pull OR contact-tolerant push/slide along a 2D drag vector):
-   - Pull a horizontal handle / open a drawer or door (`hold: true` — automatically approaches horizontally from the pull side, clamps the handle, pulls open, and releases; do NOT use top-down `pinch` on vertical-face handles!):
-     {"thought": "...", "action": "drag", "start_target": "<exact narrow handle bar only>", "direction_v1": [dx, dy], "distance_cm": 22, "hold": true}
-     * `direction_v1` is a 2D drag direction in VIEW 1: e.g. `[1, 0]` = pull right, `[-1, 0]` = pull left, `[0, 1]` = pull down/forward, `[0, -1]` = pull up/away.
-     * IMPORTANT: `start_target` must name ONLY the narrow handle bar itself (e.g., "the silver handle on the middle drawer"), NEVER the whole cabinet or drawer front!
-   - Push or slide an object/lever across a surface (`hold: false` — closes fingers and sweeps through without clamping):
-     {"thought": "...", "action": "drag", "start_target": "<object or lever>", "end_target": "<destination>", "hold": false}
-     (or use `"direction_v1": [dx, dy], "distance_cm": 15`, or explicit `"start_view1"`, `"start_view2"`, `"end_view1"`, `"end_view2"`).
-4. GRIPPER (open or close parallel fingers; returns finger gap & whether an object is held):
+3. DRAG (strictly atomic 2D GUI handle drag OR contact-tolerant linear TCP sweep — does NOT auto-close or auto-open the gripper!):
+   - (a) DRAG THE YELLOW WRIST HANDLE `W` (pure in-place 6-DoF tilt/re-orientation around pinned TCP, just like dragging a control handle in a 2D vector editor!):
+     {"thought": "...", "action": "drag", "start_target": "W", "direction_v1": [dx, dy]}
+     (or explicit 2D pixel destination of W in both views: `{"action": "drag", "start_target": "W", "end_view1": [uW1, vW1], "end_view2": [uW2, vW2]}`).
+     * `direction_v1` specifies where to drag the yellow W handle relative to TCP in VIEW 1: e.g. `[1, 0]` drags W to the RIGHT of TCP (tilting fingers horizontally to point LEFT toward a handle/surface on the left); `[-1, 0]` drags W to the LEFT of TCP (pointing RIGHT); `[1, -1]` tilts 45°; `[0, -1]` drags W straight back ABOVE TCP (returning to vertical top-down!).
+     * This ONLY rotates the gripper in place — you still use `click`, `gripper`, and linear `drag` in subsequent turns!
+   - (b) LINEAR CONTACT-TOLERANT TCP DRAG (moves TCP smoothly from start to end without stopping on friction/contact, keeping current orientation and gripper state):
+     {"thought": "...", "action": "drag", "start_target": "current", "direction_v1": [dx, dy], "distance_cm": 20}
+     (or `start_target` + `end_target`, or explicit `start_view1/2` + `end_view1/2`).
+4. GRIPPER (open or close parallel fingers; returns finger gap & whether an object/handle is held):
    {"thought": "...", "action": "gripper", "state": "close"}   // or "open"
 5. DONE (declare task complete ONLY after visually confirming completion in the latest images):
    {"thought": "...", "action": "done"}
@@ -62,14 +62,16 @@ Respond with ONE concise JSON object (inside ```json ... ```) matching ONE of th
 General operating principles:
 - Keep your internal reasoning concise (under 150 words) before emitting the JSON.
 - Emit ONE atomic action per turn and ALWAYS trust the latest live images and proprioceptive gripper state over earlier history (e.g., if the gripper became CLOSED — EMPTY after moving, the object slipped out: open the gripper and re-grasp!).
-- Standard pick-and-place flow:
+- Standard tabletop pick-and-place flow (with yellow W above TCP):
   (a) Ensure gripper is OPEN (if CLOSED and empty, call gripper "open" first!).
-  (b) To grasp an object, call `pinch` DIRECTLY on the target object with "approach": "top", "z_offset_cm": 0 (it automatically hovers above first and descends cleanly — do NOT call `click` to park above a small object before `pinch`, because the gripper body would occlude the object from the fixed cameras!).
-  (c) Visually verify the fingers straddle the object (or its thin rim wall), then call `gripper` "close". Check feedback: if EMPTY GRASP, open the gripper and retry `pinch` slightly lower (e.g. "z_offset_cm": -2).
-  (d) Once HOLDING OBJECT is confirmed, lift straight up with `click` ("target": "current", "approach": "direct", "z_offset_cm": 15).
-  (e) Carry above the destination with `click` ("target": "<destination>", "approach": "top", "z_offset_cm": 10) — while holding an object, `click` automatically lifts clear and visually aligns the held object itself over the destination.
-  (f) Inspect the fresh images: verify the HELD OBJECT itself is centered directly above the destination. Lower gently if high (e.g. `click` "target": "current", "z_offset_cm": -5, or `click` destination at `z_offset_cm`: 0), then call `gripper` "open".
-  (g) Visually confirm the object rests stably at the goal, then call `done`.
+  (b) To grasp a tabletop object from above, call `pinch` DIRECTLY on the target object with "approach": "top", "z_offset_cm": 0 (do NOT call `click` above a small object before `pinch`).
+  (c) Visually verify the fingers straddle the object (or its thin rim wall), then call `gripper` "close". If EMPTY GRASP, open and retry `pinch` at `z_offset_cm`: -2.
+  (d) Once HOLDING OBJECT is confirmed, carry to destination with `click` ("target": "<destination>", "approach": "top", "z_offset_cm": 10), verify alignment, lower gently, `gripper` "open", then `done`.
+- Side/horizontal handle or articulated pull flow (pure atomic multi-turn using yellow W handle):
+  (a) First ensure gripper is OPEN, then drag the yellow wrist handle `W` to the open side in front of the handle so the fingers point straight into the handle (e.g., for a handle on the left facing right in VIEW 1, call `drag` with `"start_target": "W"`, `"direction_v1": [1, 0]`).
+  (b) Once you visually see the gripper tilted horizontally toward the handle, call `click` with `"target": "<exact narrow handle bar only>"`, `"approach": "top"`, `"z_offset_cm": 0` (this automatically pre-stages along the wrist W ray in front of the handle and slides straight onto the handle bar!).
+  (c) Visually verify alignment on the handle, then call `gripper` `"close"` and check that finger gap confirms a grasp (> 0.5 cm).
+  (d) Once gripping the handle, pull it straight out using linear `drag` (`"start_target": "current"`, `"direction_v1": [dx, dy]`, `"distance_cm": 20`), then release with `gripper` `"open"`, confirm completion visually, and call `done` (if more tabletop tasks remain, drag `W` back to `[0, -1]` to return top-down!).
 """
 
 
@@ -955,6 +957,14 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
                 f"Current gripper TCP cursor: VIEW 1 = [{int(round(c1[0]))}, {int(round(c1[1]))}], "
                 f"VIEW 2 = [{int(round(c2[0]))}, {int(round(c2[1]))}] (in [0..1000]).\n"
             )
+            if state.pixels.shape[0] == 12:
+                w1 = pixels_to_norm1000(state.pixels[4:6], batch.shape1)
+                w2 = pixels_to_norm1000(state.pixels[10:12], batch.shape2)
+                cursor_info += (
+                    f"Current yellow wrist handle W: VIEW 1 = [{int(round(w1[0]))}, {int(round(w1[1]))}], "
+                    f"VIEW 2 = [{int(round(w2[0]))}, {int(round(w2[1]))}] "
+                    "(drag start_target='W' to tilt/re-orient the gripper in 6-DoF around TCP).\n"
+                )
         grip_line = f"Current gripper state: {gripper_status}\n" if gripper_status else ""
 
         user_text = (

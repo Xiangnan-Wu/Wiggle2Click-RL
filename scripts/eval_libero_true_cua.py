@@ -355,6 +355,7 @@ def run_true_cua_episode(
             hover_meters=0.11,
             pinch_pad_depth_m=0.012,
             unocclude_yaw_deg=35.0,
+            track_wrist_handle=True,
             draw_coord_grid=False,
             early_stop_on_success=True,
             probe=ProbeConfig(delta_trans=0.025, delta_rot=np.deg2rad(12.0), method="central"),
@@ -505,7 +506,7 @@ def run_true_cua_episode(
 
         res = {
             "mode": "true_multiturn_cua_zero_hack",
-            "pinch_experiment": "v9.4_6dof_drag",
+            "pinch_experiment": "v9.5_schemeA_wrist_drag",
             "suite": suite_name,
             "task_id": task_id,
             "trial": trial,
