@@ -247,6 +247,8 @@ class WeightedBroydenServo:
 
             fb = env.move_delta(dx)
             dx_actual = fb.applied_delta if fb.applied_delta is not None else dx
+            if hasattr(tracker, "set_action_hint"):
+                tracker.set_action_hint(J=J_curr, delta_x=dx_actual)
             state = tracker.update(env.read_cameras())
             du_full = state.pixels - u_full_before
             vis_joint = np.minimum(vis_before, state.visibility)
@@ -332,6 +334,8 @@ class WeightedBroydenServo:
                 if need_rot_refresh and hasattr(tracker, "refresh_reference"):
                     tracker.refresh_reference(env.read_cameras())
                 J_curr, state = self.prober.probe(env, tracker)
+                if hasattr(tracker, "sync_kinematics"):
+                    tracker.sync_kinematics(J_curr)
                 reprobe_streak = 0
                 steps_since_reprobe = 0
                 cum_rot_rad = 0.0

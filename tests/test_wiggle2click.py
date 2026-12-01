@@ -749,3 +749,178 @@ def test_6dof_hold_drag_and_contact_tolerant_sweep():
     assert float(np.linalg.norm(tcp2_t - np.array([180.0, 220.0]))) < 5.0, f"v2 drifted: {tcp2_t}"
     assert abs(float(k1_t[0, 1] - k1_t[1, 1])) > 25.0, f"Expected vertical finger split, got {k1_t[:2]}"
     assert fg1_t[80, 260] == 0 and fg2_t[80, 260] == 0, "Static elbow must NEVER appear in moving fingertip mask!"
+
+
+def test_action_guided_sam2_kinematics_and_reprompt():
+    """Verify zero-calibration Action-Guided SAM 2.1 kinematic prediction (L/R/W under 6-DoF tilt,
+    translation, gripper close/open, occlusion anchoring), component selection, static-latch gating,
+    motion snapping, and selective Pass-2 re-prompting without GPU."""
+    import cv2
+    from wiggle2click.tracker import SAM2HandMaskTracker
+
+    # Synthetic linear dual-view camera Jacobian J_tcp (4x3)
+    J_tcp = np.array([
+        [0.0, 500.0, 0.0],
+        [-300.0, 0.0, -500.0],
+        [500.0, 0.0, 0.0],
+        [0.0, 250.0, -500.0],
+    ], dtype=np.float64)
+    J_full = np.zeros((12, 4), dtype=np.float64)
+    for k in range(3):
+        J_full[2 * k:2 * k + 2, :3] = J_tcp[0:2, :]
+        J_full[6 + 2 * k:6 + 2 * k + 2, :3] = J_tcp[2:4, :]
+
+    tcp0_3d = np.array([0.0, 0.0, 0.20], dtype=np.float64)
+    r_L0 = np.array([0.0, -0.04, 0.0], dtype=np.float64)
+    r_R0 = np.array([0.0, +0.04, 0.0], dtype=np.float64)
+    r_W0 = np.array([0.0, 0.0, +0.065], dtype=np.float64)
+
+    def _proj(p3: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        u4 = np.array([256.0, 256.0, 256.0, 256.0]) + J_tcp @ (p3 - tcp0_3d)
+        return u4[0:2], u4[2:4]
+
+    pts1_0 = np.stack([_proj(tcp0_3d + r)[0] for r in (r_L0, r_R0, r_W0)], axis=0)
+    pts2_0 = np.stack([_proj(tcp0_3d + r)[1] for r in (r_L0, r_R0, r_W0)], axis=0)
+
+    tr = SAM2HandMaskTracker(action_guided=True)
+    tr._n_kpts = 3
+    tr._init_pts1, tr._init_pts2 = pts1_0.copy(), pts2_0.copy()
+    tr._last_pts1, tr._last_pts2 = pts1_0.copy(), pts2_0.copy()
+    tr._kin_pts1, tr._kin_pts2 = pts1_0.copy(), pts2_0.copy()
+    tr._last_vis1 = np.ones(3, dtype=np.float64)
+    tr._last_vis2 = np.ones(3, dtype=np.float64)
+    tr._init_areas1 = np.array([150.0, 150.0, 1200.0])
+    tr._init_areas2 = np.array([150.0, 150.0, 1200.0])
+    tr._max_pair1 = np.full((3, 3), 140.0)
+    tr._max_pair2 = np.full((3, 3), 140.0)
+
+    # 1. Sync kinematics -> recovers exact 3D lever arms (r_L, r_R, r_W)
+    tr.sync_kinematics(J_full, gripper_width_m=0.08)
+    assert tr._lever_3d is not None
+    assert np.allclose(tr._lever_3d[0], r_L0, atol=1e-4)
+    assert np.allclose(tr._lever_3d[1], r_R0, atol=1e-4)
+    assert np.allclose(tr._lever_3d[2], r_W0, atol=1e-4)
+
+    # 2. Apply 6-DoF rotation (45 deg tilt around +X, swinging W toward -Y) + translation -> exact L/R/W prediction!
+    dp = np.array([0.02, -0.015, 0.01])
+    rv = np.array([np.deg2rad(45.0), 0.0, 0.0])
+    delta6 = np.concatenate([dp, rv])
+    _, R_gt, _ = SAM2HandMaskTracker._rot_from_delta(delta6)
+    tr.set_action_hint(J=J_full, delta_x=delta6)
+    assert tr._pending_pred1 is not None and tr._pending_pred2 is not None
+    for idx, r0 in enumerate((r_L0, r_R0, r_W0)):
+        gt1, gt2 = _proj(tcp0_3d + dp + R_gt @ r0)
+        assert float(np.linalg.norm(tr._pending_pred1[idx] - gt1)) < 1e-3
+        assert float(np.linalg.norm(tr._pending_pred2[idx] - gt2)) < 1e-3
+
+    # 3. Rigid-hand anchoring through occlusion: even when L was occluded (vis=0), W anchors L cleanly!
+    tr._pending_pred1 = tr._pending_pred2 = None
+    tr._last_pts1 = np.stack([_proj(tcp0_3d + dp + R_gt @ r)[0] for r in (r_L0, r_R0, r_W0)], axis=0)
+    tr._last_pts2 = np.stack([_proj(tcp0_3d + dp + R_gt @ r)[1] for r in (r_L0, r_R0, r_W0)], axis=0)
+    tr._last_pts1[0] = np.array([10.0, 10.0])  # corrupted stale occluded L
+    tr._last_vis1 = np.array([0.0, 0.95, 0.95])
+    dp2 = np.array([0.0, 0.03, 0.0])
+    tr.set_action_hint(J=J_full, delta_x=dp2)
+    gt_L_after, _ = _proj(tcp0_3d + dp + dp2 + R_gt @ r_L0)
+    assert float(np.linalg.norm(tr._pending_pred1[0] - gt_L_after)) < 1e-2
+
+    # 4. Gripper close stroke moves L and R inward symmetrically while keeping W fixed!
+    tr._pending_pred1 = tr._pending_pred2 = None
+    tr._last_vis1 = np.ones(3, dtype=np.float64)
+    tr._last_pts1 = np.stack([_proj(tcp0_3d + dp + dp2 + R_gt @ r)[0] for r in (r_L0, r_R0, r_W0)], axis=0)
+    tr._last_pts2 = np.stack([_proj(tcp0_3d + dp + dp2 + R_gt @ r)[1] for r in (r_L0, r_R0, r_W0)], axis=0)
+    tr.set_action_hint(J=J_full, gripper_width_m=0.02)
+    assert tr._pending_pred1 is not None
+    w_before = tr._last_pts1[2]
+    assert float(np.linalg.norm(tr._pending_pred1[2] - w_before)) < 1e-6
+    lr_span_before = float(np.linalg.norm(tr._last_pts1[1] - tr._last_pts1[0]))
+    lr_span_after = float(np.linalg.norm(tr._pending_pred1[1] - tr._pending_pred1[0]))
+    assert abs(lr_span_after - 0.25 * lr_span_before) < 1e-2
+
+    # 5. Component selection prefers clean 120px fingertip near pred_pt over 400px black-bowl distractor 100px away!
+    mask = np.zeros((256, 256), dtype=bool)
+    mask[100:112, 100:110] = True   # 120 px^2 real fingertip near (105, 106)
+    mask[190:210, 190:210] = True   # 400 px^2 spurious black bowl at (200, 200)
+    c_sel, ar_sel = SAM2HandMaskTracker._select_mask_centroid(mask, pred_pt=np.array([107.0, 105.0]), max_area=480)
+    assert c_sel is not None and ar_sel == 120
+    assert float(np.linalg.norm(c_sel - np.array([104.5, 105.5]))) < 1.5
+
+    # 6. Motion snap pulls 5px-off pred_pt onto moving dark fingertip (never static background!)
+    prev_im = np.full((256, 256, 3), 180, dtype=np.uint8)
+    curr_im = np.full((256, 256, 3), 180, dtype=np.uint8)
+    cv2.rectangle(prev_im, (95, 100), (105, 115), (20, 20, 20), -1)
+    cv2.rectangle(curr_im, (115, 100), (125, 115), (20, 20, 20), -1)  # moved +20 px right
+    snapped = SAM2HandMaskTracker._motion_snap_point(
+        np.array([126.0, 107.0]), prev_im, curr_im, du_pred=np.array([20.0, 0.0])
+    )
+    assert 114.0 <= snapped[0] <= 125.0 and 100.0 <= snapped[1] <= 115.0
+
+    # 7. Static-background latch check rejects a mask frozen at prev_pt when robot moved 18 px!
+    m_latched = np.zeros((3, 256, 256), dtype=bool)
+    m_latched[0, 100:112, 95:107] = True   # stuck at (101, 106) even though robot moved +20 px!
+    m_latched[1, 100:112, 155:167] = True  # moved cleanly to (161, 106)
+    m_latched[2, 50:80, 120:160] = True    # W moved cleanly to (140, 65)
+    prev_pts_l = np.array([[101.0, 106.0], [141.0, 106.0], [120.0, 65.0]])
+    pred_pts_l = prev_pts_l + np.array([20.0, 0.0])
+    du_pred_l = np.tile(np.array([20.0, 0.0]), (3, 1))
+    # Static image around (101, 106), moving image around (121, 106)
+    im_a = np.full((256, 256, 3), 180, dtype=np.uint8)
+    im_b = np.full((256, 256, 3), 180, dtype=np.uint8)
+    cv2.rectangle(im_b, (116, 100), (126, 112), (20, 20, 20), -1)
+    _, vis_l, bleed_l, _ = tr._extract_view_state(
+        m_latched,
+        np.array([0.95, 0.95, 0.95]),
+        prev_pts_l,
+        np.ones(3),
+        np.array([140.0, 140.0, 1200.0]),
+        np.full((3, 3), 140.0),
+        prev_pts_l,
+        pred_pts=pred_pts_l,
+        du_pred=du_pred_l,
+        prev_img=im_a,
+        curr_img=im_b,
+    )
+    assert bleed_l is True
+    assert vis_l[0] == 0.0, "Static-latched fingertip L must be rejected even with score=0.95!"
+    assert vis_l[1] > 0.9 and vis_l[2] > 0.9
+
+    # 8. Selective Pass-2 guided re-prompting recovers ONLY drifted L while preserving healthy R and W!
+    class _FakeStream:
+        def __init__(self):
+            self.committed = None
+            self.guided_pts_received = None
+
+        def encode_frame(self, img):
+            return ("vf", "vpe", "fs")
+
+        def run_track_step(self, vf, vpe, fs, point_inputs=None, run_mem_encoder=False):
+            if point_inputs is None:
+                return {"tag": "pass1", "masks": m_latched, "scores": np.array([0.95, 0.95, 0.95])}
+            self.guided_pts_received = point_inputs
+            m_fixed = m_latched.copy()
+            m_fixed[0] = False
+            m_fixed[0, 100:112, 115:127] = True  # cleanly re-acquired at (121, 106)!
+            return {"tag": "pass2", "masks": m_fixed, "scores": np.array([0.82, 0.95, 0.95])}
+
+        def _decode(self, cur):
+            return cur["masks"], cur["scores"]
+
+        def build_point_inputs(self, pos_pts, neg_lists):
+            return {"pos": pos_pts, "neg": neg_lists}
+
+        def commit_guided_output(self, vf, fs, cur_base, cur_guided, recovered_ids, suppressed_ids):
+            self.committed = (recovered_ids, suppressed_ids)
+            return 1
+
+    fake_s = _FakeStream()
+    pts_out, vis_out, _, _ = tr._update_single_view(
+        fake_s, im_b, im_a, prev_pts_l, np.ones(3),
+        np.array([140.0, 140.0, 1200.0]), np.full((3, 3), 140.0), prev_pts_l,
+        pred_pts=pred_pts_l, du_pred=du_pred_l,
+    )
+    assert fake_s.guided_pts_received is not None
+    assert list(fake_s.guided_pts_received["pos"].keys()) == [0], "Only drifted L should be re-prompted!"
+    assert fake_s.committed == ([0], []), f"Expected L recovered and nothing suppressed, got {fake_s.committed}"
+    assert vis_out[0] >= 0.80 and float(np.linalg.norm(pts_out[0] - np.array([120.5, 105.5]))) < 1.5
+    assert tr.guided_reprompt_count == 1 and tr.guided_recovered_count == 1 and tr.guided_rejected_count == 0
+

@@ -506,7 +506,7 @@ def run_true_cua_episode(
 
         res = {
             "mode": "true_multiturn_cua_zero_hack",
-            "pinch_experiment": "v9.5.1_schemeA_tilt_relock",
+            "pinch_experiment": "v9.6_action_guided_sam2",
             "suite": suite_name,
             "task_id": task_id,
             "trial": trial,
@@ -521,6 +521,9 @@ def run_true_cua_episode(
             "total_sim_steps": adapter.sim_steps,
             "total_reprobes": log.total_reprobes,
             "epipolar_rejections": log.epipolar_rejections,
+            "sam2_guided_reprompts": int(getattr(tracker, "guided_reprompt_count", 0)),
+            "sam2_guided_recovered": int(getattr(tracker, "guided_recovered_count", 0)),
+            "sam2_guided_rejected": int(getattr(tracker, "guided_rejected_count", 0)),
             "total_vlm_time_s": round(sum(t.vlm_time_s for t in log.traces), 2),
             "total_time_s": round(time.time() - t0, 2),
             "video_path": saved_video_path,

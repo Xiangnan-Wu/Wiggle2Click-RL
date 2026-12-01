@@ -446,11 +446,19 @@ class ActiveJacobianProber:
             e_axis[axis] = 1.0
             if axis < 2:
                 half = 0.5 * step_mag
-                fb_pos = env.move_delta(half * e_axis)
+                d_pos = half * e_axis
+                fb_pos = env.move_delta(d_pos)
+                if hasattr(tracker, "set_action_hint"):
+                    tracker.set_action_hint(J=J, delta_x=(fb_pos.applied_delta if fb_pos.applied_delta is not None else d_pos))
                 s_pos = self._read_settled(env, tracker)
-                fb_neg = env.move_delta(-step_mag * e_axis)
+                d_neg = -step_mag * e_axis
+                fb_neg = env.move_delta(d_neg)
+                if hasattr(tracker, "set_action_hint"):
+                    tracker.set_action_hint(J=J, delta_x=(fb_neg.applied_delta if fb_neg.applied_delta is not None else d_neg))
                 s_neg = self._read_settled(env, tracker)
-                env.move_delta(half * e_axis)
+                fb_ret = env.move_delta(d_pos)
+                if hasattr(tracker, "set_action_hint"):
+                    tracker.set_action_hint(J=J, delta_x=(fb_ret.applied_delta if fb_ret.applied_delta is not None else d_pos))
                 state0 = self._read_settled(env, tracker)
                 if fb_pos.applied_delta is not None and fb_neg.applied_delta is not None:
                     actual_span = float(-fb_neg.applied_delta[axis])
@@ -463,9 +471,14 @@ class ActiveJacobianProber:
             else:
                 # Upward-only z micro-wiggle (+step, -step) so a carried object never bumps the table
                 s_base = state0
-                fb_pos = env.move_delta(step_mag * e_axis)
+                d_up = step_mag * e_axis
+                fb_pos = env.move_delta(d_up)
+                if hasattr(tracker, "set_action_hint"):
+                    tracker.set_action_hint(J=J, delta_x=(fb_pos.applied_delta if fb_pos.applied_delta is not None else d_up))
                 s_pos = self._read_settled(env, tracker)
-                env.move_delta(-step_mag * e_axis)
+                fb_dn = env.move_delta(-d_up)
+                if hasattr(tracker, "set_action_hint"):
+                    tracker.set_action_hint(J=J, delta_x=(fb_dn.applied_delta if fb_dn.applied_delta is not None else -d_up))
                 state0 = self._read_settled(env, tracker)
                 denom = (
                     float(fb_pos.applied_delta[axis])
@@ -476,6 +489,8 @@ class ActiveJacobianProber:
                 vis_ok = np.minimum(s_pos.visibility, s_base.visibility) > 0.2
                 J[vis_ok, axis] = col[vis_ok]
 
+        if hasattr(tracker, "sync_kinematics"):
+            tracker.sync_kinematics(J)
         return J, state0
 
     def _read_settled(self, env, tracker) -> TrackingState:

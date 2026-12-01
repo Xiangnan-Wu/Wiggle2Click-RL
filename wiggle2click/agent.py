@@ -373,6 +373,10 @@ class WiggleToClickAgent:
         else:
             self.state = self.tracker.initialize(b_restored, k1, k2)
         self.J, self.state = self.prober.probe_translation(env, self.tracker, self.J)
+        if hasattr(self.tracker, "sync_kinematics"):
+            ta = getattr(env, "adapter", env)
+            gw = ta.gripper_opening_m() if hasattr(ta, "gripper_opening_m") else None
+            self.tracker.sync_kinematics(self.J, gripper_width_m=gw)
         return not self._fingertips_lost()
 
     def _reanchor_while_holding(self, env) -> bool:
@@ -390,6 +394,10 @@ class WiggleToClickAgent:
         else:
             self.state = self.tracker.initialize(b_restored, k1, k2)
         self.J, self.state = self.prober.probe_translation(env, self.tracker, self.J)
+        if hasattr(self.tracker, "sync_kinematics"):
+            ta = getattr(env, "adapter", env)
+            gw = ta.gripper_opening_m() if hasattr(ta, "gripper_opening_m") else None
+            self.tracker.sync_kinematics(self.J, gripper_width_m=gw)
         return float(np.sum(self.state.tcp_visibility())) > 0.1
 
     def initialize(
@@ -450,6 +458,9 @@ class WiggleToClickAgent:
         if hasattr(target_adapter, "on_substep_callback") and isinstance(self.tracker, RigidHandFlowTracker):
             target_adapter.on_substep_callback = self.tracker.update
         self.J, self.state = self.prober.probe(env, self.tracker)
+        if hasattr(self.tracker, "sync_kinematics"):
+            gw0 = target_adapter.gripper_opening_m() if hasattr(target_adapter, "gripper_opening_m") else None
+            self.tracker.sync_kinematics(self.J, gripper_width_m=gw0)
         return self.J, self.state
 
     def execute_command(
@@ -466,6 +477,8 @@ class WiggleToClickAgent:
             self._emit_target(f"GRIPPER {cmd.gripper_state.upper()}", None, None)
             self._gripper_cmd_state = cmd.gripper_state
             fb = env.set_gripper(cmd.gripper_state)
+            if hasattr(self.tracker, "set_action_hint"):
+                self.tracker.set_action_hint(J=self.J, gripper_width_m=fb.gripper_width_m)
             self.state = self.tracker.update(env.read_cameras())
             if cmd.gripper_state == "open":
                 self._held_height_m = 0.0
@@ -645,7 +658,13 @@ class WiggleToClickAgent:
                     hit_contact = False
                     while rem > 1e-3:
                         s_cur = min(step_sz, rem)
-                        fb_in = env.move_delta(-s_cur * w_curr)
+                        d_in = -s_cur * w_curr
+                        fb_in = env.move_delta(d_in)
+                        if hasattr(self.tracker, "set_action_hint"):
+                            self.tracker.set_action_hint(
+                                J=self.J,
+                                delta_x=(fb_in.applied_delta if fb_in.applied_delta is not None else d_in),
+                            )
                         self.state = self.tracker.update(env.read_cameras())
                         steps_in += 1
                         rem -= s_cur
@@ -1039,14 +1058,19 @@ class WiggleToClickAgent:
                     nonlocal total_steps
                     inc = delta_vec / float(max(1, n_sub))
                     for _ in range(max(1, n_sub)):
-                        env.move_delta(inc)
+                        fb_r = env.move_delta(inc)
                         total_steps += 1
-                        if len(inc) == 4:
-                            R_i = Rotation.from_rotvec(np.array([0.0, 0.0, inc[3]])).as_matrix()
+                        dx_r = fb_r.applied_delta if fb_r.applied_delta is not None else inc
+                        if len(dx_r) == 4:
+                            R_i = Rotation.from_rotvec(np.array([0.0, 0.0, dx_r[3]])).as_matrix()
+                        elif len(dx_r) >= 6:
+                            R_i = Rotation.from_rotvec(dx_r[3:6]).as_matrix()
                         else:
-                            R_i = Rotation.from_rotvec(inc[3:6]).as_matrix()
+                            R_i = np.eye(3, dtype=np.float64)
                         self._wrist_axis_3d = R_i @ self._wrist_axis_3d
                         self._wrist_axis_3d = self._wrist_axis_3d / (float(np.linalg.norm(self._wrist_axis_3d)) + 1e-9)
+                        if hasattr(self.tracker, "set_action_hint"):
+                            self.tracker.set_action_hint(J=self.J, delta_x=dx_r)
                         self.state = self.tracker.update(env.read_cameras())
 
                 # When tilting away from vertical top-down toward horizontal, align parallel jaw axis cleanly
@@ -1097,7 +1121,7 @@ class WiggleToClickAgent:
                 if (
                     self._gripper_cmd_state == "open"
                     and (not self._is_holding_object(env))
-                    and (rot_rad > np.deg2rad(25.0) or self._fingertips_lost())
+                    and self._fingertips_lost()
                 ):
                     try:
                         relocked = self._reanchor_open_fingertips(env)
@@ -1272,7 +1296,13 @@ class WiggleToClickAgent:
                 stall_cnt = 0
                 while rem > 1e-3:
                     s_cur = min(step_sz, rem)
-                    fb_d = env.move_delta(s_cur * p_hat)
+                    d_sw = s_cur * p_hat
+                    fb_d = env.move_delta(d_sw)
+                    if hasattr(self.tracker, "set_action_hint"):
+                        self.tracker.set_action_hint(
+                            J=self.J,
+                            delta_x=(fb_d.applied_delta if fb_d.applied_delta is not None else d_sw),
+                        )
                     self.state = self.tracker.update(env.read_cameras())
                     total_steps += 1
                     act_mv = float(np.dot(fb_d.applied_delta[:3], p_hat)) if fb_d.applied_delta is not None else s_cur

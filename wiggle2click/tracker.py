@@ -7,6 +7,7 @@ from typing import Optional
 import cv2
 import numpy as np
 
+from wiggle2click.geometry import extract_tcp_jacobian_4x3
 from wiggle2click.types import CameraBatch, TrackingState
 
 
@@ -25,6 +26,23 @@ class BaseMultiViewTracker(ABC):
     @abstractmethod
     def update(self, batch: CameraBatch) -> TrackingState:
         """Track keypoints on the latest multi-view frame and return (pixels, visibility)."""
+
+    def sync_kinematics(
+        self,
+        J: Optional[np.ndarray],
+        gripper_width_m: Optional[float] = None,
+    ) -> None:
+        """Optional hook: sync live Jacobian & jaw width for action-guided tracking."""
+        return
+
+    def set_action_hint(
+        self,
+        J: Optional[np.ndarray] = None,
+        delta_x: Optional[np.ndarray] = None,
+        gripper_width_m: Optional[float] = None,
+    ) -> None:
+        """Optional hook: provide the robot's last executed action before the next `update(batch)`."""
+        return
 
 
 class LucasKanadeTracker(BaseMultiViewTracker):
@@ -1074,7 +1092,7 @@ class _SingleViewSAM2Stream:
         self.frame_idx = 1
         return masks, scores
 
-    def step(self, img_rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def step(self, img_rgb: np.ndarray) -> tuple[tuple[np.ndarray, np.ndarray], int]:
         import torch  # type: ignore
 
         vf, vpe, fs = self._encode_img(img_rgb)
@@ -1100,22 +1118,150 @@ class _SingleViewSAM2Stream:
         self.frame_idx += 1
         return self._decode(cur), cur_idx
 
+    def encode_frame(self, img_rgb: np.ndarray):
+        """Encode current RGB frame ONCE through Hiera-Large (reused by Pass-1 tracking and optional Pass-2 guidance)."""
+        return self._encode_img(img_rgb)
+
+    def run_track_step(
+        self,
+        vf,
+        vpe,
+        fs,
+        point_inputs: Optional[dict] = None,
+        run_mem_encoder: bool = False,
+    ) -> dict:
+        """Run one memory-conditioned SAM 2.1 decoder pass without mutating temporal memory."""
+        import torch  # type: ignore
+
+        with torch.inference_mode(), torch.autocast(self.device if self.device.startswith("cuda") else "cpu", dtype=torch.bfloat16):
+            return self.pred.track_step(
+                frame_idx=self.frame_idx,
+                is_init_cond_frame=False,
+                current_vision_feats=vf,
+                current_vision_pos_embeds=vpe,
+                feat_sizes=fs,
+                point_inputs=point_inputs,
+                mask_inputs=None,
+                output_dict=self.out_dict,
+                num_frames=self.frame_idx + 1,
+                track_in_reverse=False,
+                run_mem_encoder=run_mem_encoder,
+            )
+
+    def build_point_inputs(
+        self,
+        pos_pts: dict[int, np.ndarray],
+        neg_lists: dict[int, list[np.ndarray]],
+    ) -> dict:
+        """Build batched SAM 2.1 point prompt tensors for selective action-guided object re-prompting."""
+        import torch  # type: ignore
+
+        sx = float(self.pred.image_size) / float(self.W)
+        sy = float(self.pred.image_size) / float(self.H)
+        max_pts = max(
+            1,
+            max((1 + len(neg_lists.get(i, [])) if i in pos_pts else 1) for i in range(self.num_objs)),
+        )
+        coords_list, labels_list = [], []
+        for i in range(self.num_objs):
+            pts: list[list[float]] = []
+            lbs: list[int] = []
+            if i in pos_pts:
+                p = pos_pts[i]
+                pts.append([float(p[0]) * sx, float(p[1]) * sy])
+                lbs.append(1)
+                for np_pt in neg_lists.get(i, []):
+                    pts.append([float(np_pt[0]) * sx, float(np_pt[1]) * sy])
+                    lbs.append(0)
+            while len(pts) < max_pts:
+                pts.append([0.0, 0.0])
+                lbs.append(-1)
+            coords_list.append(pts)
+            labels_list.append(lbs)
+        return {
+            "point_coords": torch.tensor(coords_list, dtype=torch.float32, device=self.device),
+            "point_labels": torch.tensor(labels_list, dtype=torch.int32, device=self.device),
+        }
+
+    def commit_guided_output(
+        self,
+        vf,
+        fs,
+        cur_base: dict,
+        cur_guided: Optional[dict],
+        recovered_ids: list[int],
+        suppressed_ids: list[int],
+    ) -> int:
+        """Splice Pass-1 healthy masks + Pass-2 recovered masks, suppress occluded/bled slices cleanly,
+        and encode temporal memory ONCE so bad masks never poison SAM 2.1's memory bank."""
+        import torch  # type: ignore
+
+        cur_idx = self.frame_idx
+        self.frame_idx += 1
+        if len(suppressed_ids) >= self.num_objs:
+            # Every landmark is currently occluded/unreliable: keep memory untouched.
+            return cur_idx
+
+        pred_masks = cur_base["pred_masks"].clone()
+        high_res = cur_base["pred_masks_high_res"].clone()
+        obj_ptr = cur_base["obj_ptr"].clone()
+        obj_score = cur_base["object_score_logits"].clone()
+
+        if cur_guided is not None:
+            for i in recovered_ids:
+                pred_masks[i] = cur_guided["pred_masks"][i]
+                high_res[i] = cur_guided["pred_masks_high_res"][i]
+                obj_ptr[i] = cur_guided["obj_ptr"][i]
+                obj_score[i] = cur_guided["object_score_logits"][i]
+
+        no_ptr = getattr(self.pred, "no_obj_ptr", None)
+        for i in suppressed_ids:
+            pred_masks[i].fill_(-10.0)
+            high_res[i].fill_(-10.0)
+            obj_score[i].fill_(-10.0)
+            if no_ptr is not None:
+                obj_ptr[i:i + 1] = no_ptr.to(device=obj_ptr.device, dtype=obj_ptr.dtype)
+
+        cur_final = {
+            "pred_masks": pred_masks,
+            "pred_masks_high_res": high_res,
+            "obj_ptr": obj_ptr,
+            "object_score_logits": obj_score,
+        }
+        with torch.inference_mode(), torch.autocast(self.device if self.device.startswith("cuda") else "cpu", dtype=torch.bfloat16):
+            self.pred._encode_memory_in_output(
+                current_vision_feats=vf,
+                feat_sizes=fs,
+                point_inputs=None,
+                run_mem_encoder=True,
+                high_res_masks=high_res,
+                object_score_logits=obj_score,
+                current_out=cur_final,
+            )
+
+        self.out_dict["non_cond_frame_outputs"][cur_idx] = self._compact(cur_final)
+        if len(self.out_dict["non_cond_frame_outputs"]) > self.max_mem_frames:
+            oldest = min(self.out_dict["non_cond_frame_outputs"].keys())
+            del self.out_dict["non_cond_frame_outputs"][oldest]
+        return cur_idx
+
     def discard_memory_frame(self, frame_idx: int) -> None:
         """Evict a corrupted/bleeding frame from temporal memory so SAM 2.1 never locks onto a background object."""
         self.out_dict["non_cond_frame_outputs"].pop(frame_idx, None)
 
 
 class SAM2HandMaskTracker(BaseMultiViewTracker):
-    """100% Training-Free, Zero-Calibration Online Multi-Part Gripper Mask Tracker (Meta SAM 2.1).
+    """100% Training-Free, Zero-Calibration Online Action-Guided Multi-Part Gripper Mask Tracker (Meta SAM 2.1).
 
-    Replaces fragile single-pixel point tracking on thin textureless fingertips with full object-level
-    temporal mask propagation (SAM 2.1 Hiera-Large, zero fine-tuning, embodiment-agnostic):
-      - Segments each self-discovered rigid hand part (`p_L`, `p_R`, and optional `p_W` palm/wrist)
+    Combines SAM 2.1 Hiera-Large temporal mask propagation with zero-calibration kinematic action guidance:
+      - Segments each self-discovered rigid hand part (`p_L`, `p_R`, and optional `p_W` wrist handle)
         at t=0 in both uncalibrated RGB cameras;
-      - Tracks all K part masks per view in one batched `track_step` call with O(1) sliding memory;
-      - Extracts sub-pixel mask centroids (average of ~150-3500 pixels -> <1 px drift even across
-        90-deg 6-DoF Roll!) while gating occluded/spurious masks cleanly via SAM 2.1's native
-        `object_score_logits`, minimum area ratio, and pure-2D rigid-hand pairwise distance bounds.
+      - Propagates exact first-order 2D predictions `u_pred = u_prev + J_tcp @ (dp + (R - I) r_i)` for
+        all K parts (including 6-DoF rotations and gripper open/close strokes!) using ONLY the probed
+        4x3 translation Jacobian `J_tcp` and executed proprioceptive deltas (zero calibration, zero URDF);
+      - Selects mask components consistent with `u_pred`, catches static-background latches and mask bleed
+        before memory corruption, and selectively re-prompts ONLY drifted/occluded parts inside SAM 2.1's
+        memory-conditioned decoder (reusing the same Hiera-Large image features with ~4 ms overhead).
     """
 
     def __init__(
@@ -1127,6 +1273,7 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
         min_area_frac: float = 0.14,
         max_mem_frames: int = 16,
         predictor=None,
+        action_guided: bool = True,
     ):
         self.checkpoint = checkpoint
         self.model_cfg = model_cfg
@@ -1134,6 +1281,7 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
         self.score_thresh = float(score_thresh)
         self.min_area_frac = float(min_area_frac)
         self.max_mem_frames = int(max_mem_frames)
+        self.action_guided = bool(action_guided)
         self._pred = predictor
         self._stream1: Optional[_SingleViewSAM2Stream] = None
         self._stream2: Optional[_SingleViewSAM2Stream] = None
@@ -1152,6 +1300,23 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
         self._last_vis2: Optional[np.ndarray] = None
         self.last_masks1: Optional[np.ndarray] = None
         self.last_masks2: Optional[np.ndarray] = None
+        # Zero-calibration action-guided 3D rigid-hand kinematic state
+        self._last_J_tcp: Optional[np.ndarray] = None        # (4, 3)
+        self._lever_3d: Optional[np.ndarray] = None          # (K, 3) relative to TCP
+        self._init_lever_norms: Optional[np.ndarray] = None  # (K,)
+        self._jaw_axis_3d: Optional[np.ndarray] = None       # (3,) unit vector L -> R
+        self._last_grip_w_m: Optional[float] = None
+        self._kin_pts1: Optional[np.ndarray] = None          # (K, 2) continuous anchor even through occlusion
+        self._kin_pts2: Optional[np.ndarray] = None          # (K, 2)
+        self._pending_pred1: Optional[np.ndarray] = None     # (K, 2)
+        self._pending_pred2: Optional[np.ndarray] = None     # (K, 2)
+        self._pending_du1: Optional[np.ndarray] = None       # (K, 2)
+        self._pending_du2: Optional[np.ndarray] = None       # (K, 2)
+        self._pending_rot_rad: float = 0.0
+        # Telemetry counters for clean A/B diagnostics
+        self.guided_reprompt_count: int = 0
+        self.guided_recovered_count: int = 0
+        self.guided_rejected_count: int = 0
 
     @staticmethod
     def load_shared_predictor(
@@ -1200,6 +1365,355 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
         best_area = int(stats[best, cv2.CC_STAT_AREA])
         return np.array([float(centroids[best, 0]), float(centroids[best, 1])], dtype=np.float64), best_area
 
+    @staticmethod
+    def _select_mask_centroid(
+        mask: np.ndarray,
+        pred_pt: Optional[np.ndarray] = None,
+        max_area: Optional[int] = None,
+        search_tol: float = 36.0,
+    ) -> tuple[Optional[np.ndarray], int]:
+        """Select connected-component centroid, preferring clean components near `pred_pt` when action-guided."""
+        if pred_pt is None:
+            return SAM2HandMaskTracker._largest_mask_centroid(mask)
+        area_total = int(np.count_nonzero(mask))
+        if area_total < 8:
+            return None, 0
+        num, labels, stats, centroids = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
+        if num <= 1:
+            return None, 0
+        if num == 2:
+            c = np.array([float(centroids[1, 0]), float(centroids[1, 1])], dtype=np.float64)
+            return c, int(stats[1, cv2.CC_STAT_AREA])
+
+        best_near_idx = -1
+        best_near_score = -1.0
+        max_r = max(44.0, 1.35 * float(search_tol))
+        for cid in range(1, num):
+            ar = int(stats[cid, cv2.CC_STAT_AREA])
+            if ar < 10:
+                continue
+            c = np.array([float(centroids[cid, 0]), float(centroids[cid, 1])], dtype=np.float64)
+            dist = float(np.linalg.norm(c - pred_pt))
+            if dist <= max_r and (max_area is None or ar <= max_area):
+                sc = float(ar) / (1.0 + (dist / 14.0) ** 2)
+                if sc > best_near_score:
+                    best_near_score = sc
+                    best_near_idx = cid
+        if best_near_idx >= 1:
+            c = np.array([float(centroids[best_near_idx, 0]), float(centroids[best_near_idx, 1])], dtype=np.float64)
+            return c, int(stats[best_near_idx, cv2.CC_STAT_AREA])
+
+        # No clean component near pred_pt: return largest component so Pass-2 can place a negative prompt on it!
+        best = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+        return np.array([float(centroids[best, 0]), float(centroids[best, 1])], dtype=np.float64), int(stats[best, cv2.CC_STAT_AREA])
+
+    @staticmethod
+    def _motion_snap_point(
+        pred_pt: np.ndarray,
+        prev_img: Optional[np.ndarray],
+        curr_img: np.ndarray,
+        du_pred: Optional[np.ndarray],
+    ) -> np.ndarray:
+        """Snap a kinematic prediction `pred_pt` gently onto the nearest moving foreground pixel
+        within a tight local disk using RGB frame diff `|I_t - I_{t-1}|`, preventing positive prompts
+        from landing on static background pixels beside a thin fingertip."""
+        h, w = curr_img.shape[:2]
+        px = float(np.clip(pred_pt[0], 3.0, w - 4.0))
+        py = float(np.clip(pred_pt[1], 3.0, h - 4.0))
+        clamped = np.array([px, py], dtype=np.float64)
+        if prev_img is None or du_pred is None:
+            return clamped
+        move_mag = float(np.linalg.norm(du_pred))
+        if move_mag < 3.5:
+            return clamped
+
+        rad = int(np.clip(round(max(10.0, 0.45 * move_mag)), 10, 18))
+        x0 = max(0, int(round(px)) - rad)
+        x1 = min(w, int(round(px)) + rad + 1)
+        y0 = max(0, int(round(py)) - rad)
+        y1 = min(h, int(round(py)) + rad + 1)
+        if x1 - x0 < 5 or y1 - y0 < 5:
+            return clamped
+
+        diff = np.linalg.norm(
+            curr_img[y0:y1, x0:x1].astype(np.float32) - prev_img[y0:y1, x0:x1].astype(np.float32),
+            axis=2,
+        )
+        dmax = float(diff.max())
+        if dmax < 14.0:
+            return clamped
+
+        yy, xx = np.mgrid[y0:y1, x0:x1]
+        dist_sq = (xx - px) ** 2 + (yy - py) ** 2
+        thr = max(14.0, 0.30 * dmax)
+        sel = (diff >= thr) & (dist_sq <= float(rad * rad))
+        if int(np.count_nonzero(sel)) < 6:
+            return clamped
+
+        # Proximity-weighted centroid (sigma=6px) locks onto the nearest moving finger pad without jumping to upper arm
+        weights = diff[sel].astype(np.float64) * np.exp(-0.5 * dist_sq[sel].astype(np.float64) / 36.0)
+        wsum = float(np.sum(weights))
+        if wsum <= 1e-8:
+            return clamped
+        sx = float(np.sum(xx[sel].astype(np.float64) * weights) / wsum)
+        sy = float(np.sum(yy[sel].astype(np.float64) * weights) / wsum)
+        return np.array([float(np.clip(sx, 3.0, w - 4.0)), float(np.clip(sy, 3.0, h - 4.0))], dtype=np.float64)
+
+    @staticmethod
+    def _rot_from_delta(delta_x: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
+        """Parse (dp_3, R_3x3, rot_rad) from a 3-DoF, 4-DoF (yaw), or 6-DoF (rotvec) Cartesian delta."""
+        d = np.asarray(delta_x, dtype=np.float64).ravel()
+        dp = d[:3].copy() if d.size >= 3 else np.zeros(3, dtype=np.float64)
+        if d.size >= 6:
+            rv = d[3:6].copy()
+        elif d.size == 4:
+            rv = np.array([0.0, 0.0, float(d[3])], dtype=np.float64)
+        else:
+            rv = np.zeros(3, dtype=np.float64)
+        ang = float(np.linalg.norm(rv))
+        if ang < 1e-6:
+            return dp, np.eye(3, dtype=np.float64), 0.0
+        # Exact Rodrigues formula (zero external overhead, matches scipy Rotation.from_rotvec)
+        k = rv / ang
+        K_mat = np.array(
+            [[0.0, -k[2], k[1]], [k[2], 0.0, -k[0]], [-k[1], k[0], 0.0]],
+            dtype=np.float64,
+        )
+        R = np.eye(3, dtype=np.float64) + np.sin(ang) * K_mat + (1.0 - np.cos(ang)) * (K_mat @ K_mat)
+        return dp, R, ang
+
+    def _init_or_refresh_levers(
+        self,
+        J_tcp: np.ndarray,
+        pts1: np.ndarray,
+        pts2: np.ndarray,
+        vis1: np.ndarray,
+        vis2: np.ndarray,
+        gripper_width_m: Optional[float] = None,
+        ema: bool = False,
+    ) -> None:
+        """Estimate or gently EMA-refresh 3D rigid-hand lever arms `r_i = J_tcp^+ (u_i - u_tcp)` (zero calibration!)."""
+        k = self._n_kpts
+        if k < 2:
+            return
+        if not (bool(np.all(vis1 >= 0.35)) and bool(np.all(vis2 >= 0.35))):
+            return
+        u_tcp = np.concatenate([0.5 * (pts1[0] + pts1[1]), 0.5 * (pts2[0] + pts2[1])])
+        levers = np.zeros((k, 3), dtype=np.float64)
+        for i in range(k):
+            u_i = np.concatenate([pts1[i], pts2[i]])
+            r_i = np.linalg.lstsq(J_tcp, u_i - u_tcp, rcond=None)[0]
+            rn = float(np.linalg.norm(r_i))
+            max_r = 0.12 if i < 2 else 0.22
+            if rn > max_r or (i >= 2 and rn < 0.018):
+                return
+            levers[i] = r_i
+
+        if (not ema) or self._lever_3d is None or self._init_lever_norms is None:
+            self._lever_3d = levers
+            self._init_lever_norms = np.linalg.norm(levers, axis=1)
+        else:
+            # Only blend when rigid lever norms stay within ±35% of t=0 calibrated physical scale
+            new_norms = np.linalg.norm(levers, axis=1)
+            for i in range(k):
+                n0 = float(self._init_lever_norms[i])
+                if n0 > 0.015 and not (0.65 * n0 <= float(new_norms[i]) <= 1.35 * n0):
+                    return
+            self._lever_3d = 0.85 * self._lever_3d + 0.15 * levers
+
+        lr_vec = self._lever_3d[1] - self._lever_3d[0]
+        lr_norm = float(np.linalg.norm(lr_vec))
+        if lr_norm >= 0.018:
+            self._jaw_axis_3d = lr_vec / lr_norm
+        if gripper_width_m is not None:
+            self._last_grip_w_m = float(gripper_width_m)
+        elif self._last_grip_w_m is None and lr_norm >= 0.012:
+            self._last_grip_w_m = lr_norm
+
+    def sync_kinematics(
+        self,
+        J: Optional[np.ndarray],
+        gripper_width_m: Optional[float] = None,
+    ) -> None:
+        """Sync live probed Jacobian & jaw opening so 3D lever arms `(r_L, r_R, r_W)` are ready at t=0."""
+        if (not self.action_guided) or J is None:
+            return
+        try:
+            J_tcp = extract_tcp_jacobian_4x3(J)
+        except Exception:
+            return
+        if float(np.linalg.cond(J_tcp)) >= 500.0:
+            return
+        self._last_J_tcp = J_tcp.copy()
+        if gripper_width_m is not None:
+            self._last_grip_w_m = float(gripper_width_m)
+        if (
+            self._lever_3d is None
+            and self._last_pts1 is not None
+            and self._last_pts2 is not None
+            and self._last_vis1 is not None
+            and self._last_vis2 is not None
+        ):
+            self._init_or_refresh_levers(
+                J_tcp,
+                self._last_pts1,
+                self._last_pts2,
+                self._last_vis1,
+                self._last_vis2,
+                gripper_width_m=gripper_width_m,
+                ema=False,
+            )
+
+    def set_action_hint(
+        self,
+        J: Optional[np.ndarray] = None,
+        delta_x: Optional[np.ndarray] = None,
+        gripper_width_m: Optional[float] = None,
+    ) -> None:
+        """Propagate exact first-order 2D predictions `(u_pred1, u_pred2)` for `L, R, W` from the
+        robot's executed action (`delta_x`, live `J`, and/or `gripper_width_m`) before the next `update()`."""
+        if not self.action_guided:
+            return
+        if J is not None:
+            try:
+                J_cand = extract_tcp_jacobian_4x3(J)
+                if float(np.linalg.cond(J_cand)) < 500.0:
+                    self._last_J_tcp = J_cand.copy()
+            except Exception:
+                pass
+        if self._last_J_tcp is None or self._last_pts1 is None or self._last_pts2 is None:
+            return
+        assert self._last_vis1 is not None and self._last_vis2 is not None
+        assert self._kin_pts1 is not None and self._kin_pts2 is not None
+        J_tcp = self._last_J_tcp
+        k = self._n_kpts
+
+        if self._lever_3d is None:
+            self._init_or_refresh_levers(
+                J_tcp,
+                self._last_pts1,
+                self._last_pts2,
+                self._last_vis1,
+                self._last_vis2,
+                gripper_width_m=gripper_width_m,
+                ema=False,
+            )
+
+        # Base positions: continue chaining if multiple action hints arrived before update(), else live/kinematic anchor
+        if self._pending_pred1 is not None and self._pending_pred2 is not None:
+            base1 = self._pending_pred1.copy()
+            base2 = self._pending_pred2.copy()
+            prev_du1 = self._pending_du1.copy() if self._pending_du1 is not None else np.zeros((k, 2))
+            prev_du2 = self._pending_du2.copy() if self._pending_du2 is not None else np.zeros((k, 2))
+            vis_mask1 = np.ones(k, dtype=bool)
+            vis_mask2 = np.ones(k, dtype=bool)
+        else:
+            base1 = np.where(self._last_vis1[:, None] >= 0.25, self._last_pts1, self._kin_pts1).copy()
+            base2 = np.where(self._last_vis2[:, None] >= 0.25, self._last_pts2, self._kin_pts2).copy()
+            prev_du1 = np.zeros((k, 2), dtype=np.float64)
+            prev_du2 = np.zeros((k, 2), dtype=np.float64)
+            vis_mask1 = self._last_vis1 >= 0.25
+            vis_mask2 = self._last_vis2 >= 0.25
+
+        # Estimate drift-free live rigid TCP anchor from all currently visible landmarks (e.g. W anchors occluded L/R!)
+        tcp1_anchor: Optional[np.ndarray] = None
+        tcp2_anchor: Optional[np.ndarray] = None
+        if self._lever_3d is not None:
+            est1, w1_l = [], []
+            est2, w2_l = [], []
+            for j in range(k):
+                off4 = J_tcp @ self._lever_3d[j]
+                if vis_mask1[j]:
+                    est1.append(base1[j] - off4[0:2])
+                    w1_l.append(float(max(self._last_vis1[j], 0.25)))
+                if vis_mask2[j]:
+                    est2.append(base2[j] - off4[2:4])
+                    w2_l.append(float(max(self._last_vis2[j], 0.25)))
+            if est1:
+                tcp1_anchor = np.average(np.asarray(est1), axis=0, weights=np.asarray(w1_l))
+            if est2:
+                tcp2_anchor = np.average(np.asarray(est2), axis=0, weights=np.asarray(w2_l))
+
+        pred1 = base1.copy()
+        pred2 = base2.copy()
+        step_du1 = np.zeros((k, 2), dtype=np.float64)
+        step_du2 = np.zeros((k, 2), dtype=np.float64)
+
+        if delta_x is not None:
+            dp, R, rot_ang = self._rot_from_delta(delta_x)
+            self._pending_rot_rad += rot_ang
+            levers_old = self._lever_3d.copy() if self._lever_3d is not None else None
+            if self._lever_3d is not None and rot_ang > 1e-6:
+                self._lever_3d = (R @ self._lever_3d.T).T
+                if self._jaw_axis_3d is not None:
+                    ja = R @ self._jaw_axis_3d
+                    self._jaw_axis_3d = ja / (float(np.linalg.norm(ja)) + 1e-9)
+
+            du_tcp4 = J_tcp @ dp
+            for i in range(k):
+                if levers_old is not None and self._lever_3d is not None:
+                    dr_i = self._lever_3d[i] - levers_old[i]
+                    du4 = J_tcp @ (dp + dr_i)
+                    off4_new = J_tcp @ self._lever_3d[i]
+                    if vis_mask1[i]:
+                        pred1[i] = base1[i] + du4[0:2]
+                    elif tcp1_anchor is not None:
+                        pred1[i] = tcp1_anchor + du_tcp4[0:2] + off4_new[0:2]
+                    else:
+                        pred1[i] = base1[i] + du4[0:2]
+
+                    if vis_mask2[i]:
+                        pred2[i] = base2[i] + du4[2:4]
+                    elif tcp2_anchor is not None:
+                        pred2[i] = tcp2_anchor + du_tcp4[2:4] + off4_new[2:4]
+                    else:
+                        pred2[i] = base2[i] + du4[2:4]
+                    step_du1[i] = pred1[i] - base1[i]
+                    step_du2[i] = pred2[i] - base2[i]
+                else:
+                    pred1[i] = base1[i] + du_tcp4[0:2]
+                    pred2[i] = base2[i] + du_tcp4[2:4]
+                    step_du1[i] = du_tcp4[0:2]
+                    step_du2[i] = du_tcp4[2:4]
+
+        if gripper_width_m is not None and k >= 2 and self._lever_3d is not None and self._jaw_axis_3d is not None:
+            g_new = float(np.clip(gripper_width_m, 0.006, 0.10))
+            half_new = 0.5 * g_new
+            rL_old = self._lever_3d[0].copy()
+            rR_old = self._lever_3d[1].copy()
+            rL_new = -half_new * self._jaw_axis_3d
+            rR_new = +half_new * self._jaw_axis_3d
+            duL4 = J_tcp @ (rL_new - rL_old)
+            duR4 = J_tcp @ (rR_new - rR_old)
+            self._lever_3d[0] = rL_new
+            self._lever_3d[1] = rR_new
+            self._last_grip_w_m = float(gripper_width_m)
+
+            # Anchor fingertips symmetrically around live/predicted TCP when jaw opens or closes
+            if tcp1_anchor is not None:
+                tcp1_now = tcp1_anchor + (J_tcp @ (delta_x[:3] if (delta_x is not None and len(delta_x) >= 3) else np.zeros(3)))[0:2]
+                pred1[0] = tcp1_now + (J_tcp @ rL_new)[0:2]
+                pred1[1] = tcp1_now + (J_tcp @ rR_new)[0:2]
+            else:
+                pred1[0] += duL4[0:2]
+                pred1[1] += duR4[0:2]
+            if tcp2_anchor is not None:
+                tcp2_now = tcp2_anchor + (J_tcp @ (delta_x[:3] if (delta_x is not None and len(delta_x) >= 3) else np.zeros(3)))[2:4]
+                pred2[0] = tcp2_now + (J_tcp @ rL_new)[2:4]
+                pred2[1] = tcp2_now + (J_tcp @ rR_new)[2:4]
+            else:
+                pred2[0] += duL4[2:4]
+                pred2[1] += duR4[2:4]
+            step_du1[0] = pred1[0] - base1[0]
+            step_du1[1] = pred1[1] - base1[1]
+            step_du2[0] = pred2[0] - base2[0]
+            step_du2[1] = pred2[1] - base2[1]
+
+        self._pending_pred1 = pred1
+        self._pending_pred2 = pred2
+        self._pending_du1 = prev_du1 + step_du1
+        self._pending_du2 = prev_du2 + step_du2
+
     def _extract_view_state(
         self,
         masks: np.ndarray,
@@ -1209,34 +1723,88 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
         init_areas: np.ndarray,
         max_pair: np.ndarray,
         init_pts: np.ndarray,
-    ) -> tuple[np.ndarray, np.ndarray, bool]:
+        pred_pts: Optional[np.ndarray] = None,
+        du_pred: Optional[np.ndarray] = None,
+        prev_img: Optional[np.ndarray] = None,
+        curr_img: Optional[np.ndarray] = None,
+        score_thresh_override: Optional[float] = None,
+    ) -> tuple[np.ndarray, np.ndarray, bool, list[Optional[np.ndarray]]]:
         k = masks.shape[0]
         pts = prev_pts.copy()
         vis = np.zeros(k, dtype=np.float64)
+        raw_centroids: list[Optional[np.ndarray]] = [None] * k
         had_bleed = False
+        s_thr = float(score_thresh_override if score_thresh_override is not None else self.score_thresh)
+
+        fdiff: Optional[np.ndarray] = None
+        if prev_img is not None and curr_img is not None and du_pred is not None:
+            if float(np.max(np.linalg.norm(du_pred, axis=1))) >= 7.0:
+                fdiff = np.linalg.norm(
+                    curr_img.astype(np.float32) - prev_img.astype(np.float32),
+                    axis=2,
+                )
+
         for i in range(k):
-            c, area = self._largest_mask_centroid(masks[i])
             ia = float(init_areas[i])
-            # Large palm/wrist housings foreshorten edge-on at 90 deg while staying high-confidence (score >= 0.78)
             min_frac = 0.08 if (ia >= 800.0 and float(scores[i]) >= 0.78) else self.min_area_frac
             min_area = max(20, int(round(min_frac * ia)))
-            # Rigid part cannot suddenly balloon > 2.6x its initial area (catches fingertip leaking onto dark bowl / wrist motor cap!)
             max_area = max(480, int(round(2.6 * ia)))
-            # Pure-2D single-tick teleport gate: in one 2.5cm servo tick a real fingertip cannot jump > 45 px
-            # (catches fingertip jumping onto static black robot base pedestal or upper wrist housing!).
+            du_i = du_pred[i] if du_pred is not None else None
+            pred_i = pred_pts[i] if pred_pts is not None else None
+            du_mag = float(np.linalg.norm(du_i)) if du_i is not None else 0.0
+            kin_tol = max(24.0, 15.0 + 0.50 * du_mag)
+
+            c, area = self._select_mask_centroid(
+                masks[i],
+                pred_pt=pred_i,
+                max_area=max_area,
+                search_tol=kin_tol,
+            )
+            raw_centroids[i] = c
+
             teleported = (
                 c is not None
                 and float(prev_vis[i]) > 0.10
-                and float(np.linalg.norm(c - prev_pts[i])) > 45.0
+                and float(np.linalg.norm(c - prev_pts[i])) > max(45.0, 18.0 + 1.4 * du_mag)
             )
-            if area > max_area or teleported:
+            kin_bad = False
+            if pred_i is not None and c is not None:
+                if float(np.linalg.norm(c - pred_i)) > kin_tol:
+                    kin_bad = True
+                elif du_i is not None and du_mag >= 7.0 and float(prev_vis[i]) > 0.20:
+                    obs_du = c - prev_pts[i]
+                    obs_mag = float(np.linalg.norm(obs_du))
+                    # Static background latch: robot moved clearly, mask stayed frozen on static pixels!
+                    if obs_mag < 0.22 * du_mag and fdiff is not None:
+                        hh, ww = fdiff.shape
+                        px, py = int(round(c[0])), int(round(c[1]))
+                        patch = fdiff[max(0, py - 4):min(hh, py + 5), max(0, px - 4):min(ww, px + 5)]
+                        if patch.size == 0 or float(np.median(patch)) < 8.0:
+                            kin_bad = True
+                    # Strong backward jump opposite to executed robot motion
+                    if float(np.dot(obs_du, du_i)) < -0.35 * (du_mag ** 2):
+                        kin_bad = True
+
+            if area > max_area or teleported or kin_bad:
                 had_bleed = True
                 vis[i] = 0.0
-            elif c is not None and area >= min_area and float(scores[i]) >= self.score_thresh:
+            elif c is not None and area >= min_area and float(scores[i]) >= s_thr:
                 pts[i] = c
                 vis[i] = float(np.clip(scores[i], 0.25, 1.0))
             else:
                 vis[i] = 0.0
+
+        # Open-jaw L/R mask collapse guard: if jaws are predicted >= 16 px apart but L & R masks merged (IoU > 0.65),
+        # reject whichever fingertip sits farther from its kinematic prediction so Pass-2 separates them cleanly!
+        if k >= 2 and pred_pts is not None and vis[0] > 0.05 and vis[1] > 0.05:
+            if float(np.linalg.norm(pred_pts[0] - pred_pts[1])) >= 16.0:
+                inter = int(np.count_nonzero(masks[0] & masks[1]))
+                union = int(np.count_nonzero(masks[0] | masks[1]))
+                if union > 0 and (float(inter) / float(union)) > 0.65:
+                    had_bleed = True
+                    e0 = float(np.linalg.norm(pts[0] - pred_pts[0]))
+                    e1 = float(np.linalg.norm(pts[1] - pred_pts[1]))
+                    vis[0 if e0 >= e1 else 1] = 0.0
 
         # Pure-2D Rigid-Hand Pairwise Distance Gate (kills spurious re-detections far from the hand, e.g. elbow)
         if k >= 2:
@@ -1259,10 +1827,145 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
                 else:
                     conf_idx = [i for i in range(k) if violations[i] > 0]
                     if len(conf_idx) >= 2:
-                        # Prefer keeping the higher-confidence / larger-anchor part (e.g. palm over spurious finger blob)
-                        bad = conf_idx[int(np.argmin([float(scores[i]) * (1.0 + 0.0005 * float(init_areas[i])) for i in conf_idx]))]
+                        if pred_pts is not None:
+                            bad = conf_idx[int(np.argmax([float(np.linalg.norm(pts[i] - pred_pts[i])) for i in conf_idx]))]
+                        else:
+                            bad = conf_idx[int(np.argmin([float(scores[i]) * (1.0 + 0.0005 * float(init_areas[i])) for i in conf_idx]))]
                         vis[bad] = 0.0
-        return pts, vis, had_bleed
+        return pts, vis, had_bleed, raw_centroids
+
+    def _update_single_view(
+        self,
+        stream: _SingleViewSAM2Stream,
+        img_rgb: np.ndarray,
+        prev_img: Optional[np.ndarray],
+        prev_pts: np.ndarray,
+        prev_vis: np.ndarray,
+        init_areas: np.ndarray,
+        max_pair: np.ndarray,
+        init_pts: np.ndarray,
+        pred_pts: Optional[np.ndarray],
+        du_pred: Optional[np.ndarray],
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
+        """Run single-encode Pass-1 tracking + selective Pass-2 action-guided SAM 2.1 re-prompting."""
+        if (not self.action_guided) or (pred_pts is None):
+            (m1, sc1), fidx = stream.step(img_rgb)
+            pts, vis, bleed, _ = self._extract_view_state(
+                m1, sc1, prev_pts, prev_vis, init_areas, max_pair, init_pts
+            )
+            if bleed:
+                stream.discard_memory_frame(fidx)
+            return pts, vis, m1, False
+
+        # Single Hiera-Large vision encode reused by Pass 1 and optional Pass 2!
+        vf, vpe, fs = stream.encode_frame(img_rgb)
+        cur1 = stream.run_track_step(vf, vpe, fs, point_inputs=None, run_mem_encoder=False)
+        m1, sc1 = stream._decode(cur1)
+
+        pts, vis, _, raw_c1 = self._extract_view_state(
+            m1,
+            sc1,
+            prev_pts,
+            prev_vis,
+            init_areas,
+            max_pair,
+            init_pts,
+            pred_pts=pred_pts,
+            du_pred=du_pred,
+            prev_img=prev_img,
+            curr_img=img_rgb,
+        )
+        k = self._n_kpts
+        bad_ids = [i for i in range(k) if vis[i] <= 0.05]
+        if not bad_ids:
+            stream.commit_guided_output(vf, fs, cur1, None, recovered_ids=[], suppressed_ids=[])
+            return pts, vis, m1, True
+
+        # Pass 2: selectively re-prompt ONLY drifted/occluded landmarks inside SAM 2.1's memory-conditioned decoder!
+        h_img, w_img = img_rgb.shape[:2]
+        pos_pts: dict[int, np.ndarray] = {}
+        neg_lists: dict[int, list[np.ndarray]] = {}
+        pred_tcp = 0.5 * (pred_pts[0] + pred_pts[1]) if k >= 2 else pred_pts[0]
+        jaw_px = float(np.linalg.norm(pred_pts[0] - pred_pts[1])) if k >= 2 else 0.0
+
+        for i in bad_ids:
+            du_i = du_pred[i] if du_pred is not None else None
+            p_pos = self._motion_snap_point(pred_pts[i], prev_img, img_rgb, du_i)
+            pos_pts[i] = p_pos
+            negs: list[np.ndarray] = []
+            # 1) Sibling landmarks (only when separated >= 8 px so closed jaws don't cancel each other)
+            for j in range(k):
+                if j == i:
+                    continue
+                sib = pts[j] if vis[j] > 0.20 else pred_pts[j]
+                if float(np.linalg.norm(sib - p_pos)) >= 8.0:
+                    negs.append(np.clip(sib, [2.0, 2.0], [w_img - 3.0, h_img - 3.0]))
+            # 2) Drifted/bled Pass-1 blob centroid (explicitly suppresses black bowl / elbow!)
+            if raw_c1[i] is not None and float(np.linalg.norm(raw_c1[i] - p_pos)) >= 18.0:
+                negs.append(np.clip(raw_c1[i], [2.0, 2.0], [w_img - 3.0, h_img - 3.0]))
+            # 3) Outer forearm / outer air geometric guard (identical to t=0 init)
+            if i >= 2 and k >= 3:
+                w_vec = p_pos - pred_tcp
+                if float(np.linalg.norm(w_vec)) >= 6.0:
+                    negs.append(np.clip(p_pos + 1.35 * w_vec, [2.0, 2.0], [w_img - 3.0, h_img - 3.0]))
+            elif i < 2 and jaw_px >= 14.0:
+                f_vec = p_pos - pred_tcp
+                if float(np.linalg.norm(f_vec)) >= 5.0:
+                    negs.append(np.clip(p_pos + 1.15 * f_vec, [2.0, 2.0], [w_img - 3.0, h_img - 3.0]))
+            neg_lists[i] = negs
+
+        pt_in = stream.build_point_inputs(pos_pts, neg_lists)
+        cur2 = stream.run_track_step(vf, vpe, fs, point_inputs=pt_in, run_mem_encoder=False)
+        m2, sc2 = stream._decode(cur2)
+        self.guided_reprompt_count += len(bad_ids)
+
+        # Verify Pass-2 masks for bad_ids against the same kinematic + area + rigid-hand checks
+        # (slightly gentler score floor 0.45 during large-rotation re-acquisition).
+        pts2, vis2, _, _ = self._extract_view_state(
+            m2,
+            sc2,
+            prev_pts,
+            np.zeros(k, dtype=np.float64),  # bypass prev_vis static check on freshly re-acquired points
+            init_areas,
+            max_pair,
+            init_pts,
+            pred_pts=pred_pts,
+            du_pred=du_pred,
+            prev_img=prev_img,
+            curr_img=img_rgb,
+            score_thresh_override=min(0.45, self.score_thresh),
+        )
+
+        masks_final = m1.copy()
+        recovered_ids: list[int] = []
+        suppressed_ids: list[int] = []
+        for i in bad_ids:
+            if vis2[i] > 0.05:
+                # Also ensure newly recovered point respects pairwise rigid distance with already-healthy siblings!
+                pair_ok = True
+                for j in range(k):
+                    if j != i and vis[j] > 0.05 and float(np.linalg.norm(pts2[i] - pts[j])) > max_pair[i, j]:
+                        pair_ok = False
+                        break
+                if pair_ok:
+                    pts[i] = pts2[i]
+                    vis[i] = float(np.clip(sc2[i], 0.30, 1.0))
+                    masks_final[i] = m2[i]
+                    recovered_ids.append(i)
+                    self.guided_recovered_count += 1
+                    continue
+            suppressed_ids.append(i)
+            self.guided_rejected_count += 1
+
+        stream.commit_guided_output(
+            vf,
+            fs,
+            cur1,
+            cur2,
+            recovered_ids=recovered_ids,
+            suppressed_ids=suppressed_ids,
+        )
+        return pts, vis, masks_final, False
 
     def initialize(
         self,
@@ -1314,6 +2017,17 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
         self._last_pts1, self._last_pts2 = c1.copy(), c2.copy()
         self._last_vis1 = np.clip(sc1, 0.5, 1.0)
         self._last_vis2 = np.clip(sc2, 0.5, 1.0)
+        # Reset kinematic state cleanly for the new episode/re-init
+        self._kin_pts1, self._kin_pts2 = c1.copy(), c2.copy()
+        self._lever_3d = None
+        self._init_lever_norms = None
+        self._jaw_axis_3d = None
+        self._last_grip_w_m = None
+        self._pending_pred1 = None
+        self._pending_pred2 = None
+        self._pending_du1 = None
+        self._pending_du2 = None
+        self._pending_rot_rad = 0.0
         return self._pack()
 
     def push_frame(self, batch: CameraBatch) -> None:
@@ -1326,6 +2040,15 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
         assert self._init_areas1 is not None and self._init_areas2 is not None
         assert self._max_pair1 is not None and self._max_pair2 is not None
         assert self._init_pts1 is not None and self._init_pts2 is not None
+        assert self._last_vis1 is not None and self._last_vis2 is not None
+
+        pred1, pred2 = self._pending_pred1, self._pending_pred2
+        du1, du2 = self._pending_du1, self._pending_du2
+        self._pending_pred1 = None
+        self._pending_pred2 = None
+        self._pending_du1 = None
+        self._pending_du2 = None
+        self._pending_rot_rad = 0.0
 
         # Skip redundant GPU passes when called twice on an unchanged frame (e.g. probe start/end)
         if self._last_img1 is not None:
@@ -1334,21 +2057,52 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
             if d1 < 2.0 and d2 < 2.0:
                 return self._pack()
 
-        (m1, sc1), fidx1 = self._stream1.step(batch.view1)
-        (m2, sc2), fidx2 = self._stream2.step(batch.view2)
-        self.last_masks1, self.last_masks2 = m1, m2
+        pts1, vis1, m1, clean1 = self._update_single_view(
+            self._stream1,
+            batch.view1,
+            self._last_img1,
+            self._last_pts1,
+            self._last_vis1,
+            self._init_areas1,
+            self._max_pair1,
+            self._init_pts1,
+            pred1,
+            du1,
+        )
+        pts2, vis2, m2, clean2 = self._update_single_view(
+            self._stream2,
+            batch.view2,
+            self._last_img2,
+            self._last_pts2,
+            self._last_vis2,
+            self._init_areas2,
+            self._max_pair2,
+            self._init_pts2,
+            pred2,
+            du2,
+        )
 
-        assert self._last_vis1 is not None and self._last_vis2 is not None
-        self._last_pts1, self._last_vis1, bleed1 = self._extract_view_state(
-            m1, sc1, self._last_pts1, self._last_vis1, self._init_areas1, self._max_pair1, self._init_pts1
-        )
-        self._last_pts2, self._last_vis2, bleed2 = self._extract_view_state(
-            m2, sc2, self._last_pts2, self._last_vis2, self._init_areas2, self._max_pair2, self._init_pts2
-        )
-        if bleed1:
-            self._stream1.discard_memory_frame(fidx1)
-        if bleed2:
-            self._stream2.discard_memory_frame(fidx2)
+        self._last_pts1, self._last_vis1, self.last_masks1 = pts1, vis1, m1
+        self._last_pts2, self._last_vis2, self.last_masks2 = pts2, vis2, m2
+
+        # Maintain continuous kinematic anchor `_kin_pts` even across occluded frames
+        if self._kin_pts1 is not None and self._kin_pts2 is not None:
+            for i in range(self._n_kpts):
+                if vis1[i] >= 0.25:
+                    self._kin_pts1[i] = pts1[i]
+                elif pred1 is not None:
+                    self._kin_pts1[i] = pred1[i]
+                if vis2[i] >= 0.25:
+                    self._kin_pts2[i] = pts2[i]
+                elif pred2 is not None:
+                    self._kin_pts2[i] = pred2[i]
+
+        # Gently EMA-refresh rigid 3D lever arms ONLY on crisp, un-prompted Pass-1 frames
+        if clean1 and clean2 and self._last_J_tcp is not None:
+            self._init_or_refresh_levers(
+                self._last_J_tcp, pts1, pts2, vis1, vis2, gripper_width_m=self._last_grip_w_m, ema=True
+            )
+
         self._last_img1, self._last_img2 = batch.view1.copy(), batch.view2.copy()
         return self._pack()
 
