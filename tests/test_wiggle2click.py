@@ -714,3 +714,38 @@ def test_6dof_hold_drag_and_contact_tolerant_sweep():
     out4, _, _ = agent.execute_command(env, cmd4, env.read_cameras())
     assert env.is_success(), f"Drawer failed to open in atomic 4-turn Scheme A! y={env.handle_pos[1]:.3f}, msg={out4.message}"
     assert env.pull_contacts >= 3, f"Expected contact-tolerant pull through friction, got {env.pull_contacts}"
+
+
+    # 4. Verify orientation-agnostic `reanchor_open_fingertips_in_place` locks strictly onto moving vertically-opening
+    #    tilted finger pads (NEVER leaking onto a huge static white upper-arm elbow!)
+    import cv2
+    from wiggle2click.discovery import reanchor_open_fingertips_in_place
+
+    class _MockTiltedJawEnv:
+        def __init__(self):
+            self.open = True
+        def set_gripper(self, st: str):
+            self.open = (st == "open")
+        def read_cameras(self) -> CameraBatch:
+            # Static bright upper arm + elbow far above/right, plus two moving vertically-opening dark finger pads at y=280/320 (open) vs 296/304 (closed)
+            im1 = np.full((384, 384, 3), 210, dtype=np.uint8)
+            im2 = np.full((384, 384, 3), 210, dtype=np.uint8)
+            cv2.circle(im1, (260, 80), 34, (250, 250, 250), -1)  # distractor upper arm elbow!
+            cv2.circle(im2, (260, 80), 34, (250, 250, 250), -1)
+            dy = 22 if self.open else 4
+            for im, cx, cy in ((im1, 140, 240), (im2, 180, 220)):
+                cv2.rectangle(im, (cx - 10, cy - dy - 8), (cx + 10, cy - dy + 8), (30, 30, 30), -1)
+                cv2.rectangle(im, (cx - 10, cy + dy - 8), (cx + 10, cy + dy + 8), (30, 30, 30), -1)
+            return CameraBatch(view1=im1, view2=im2)
+
+    t_env = _MockTiltedJawEnv()
+    k1_t, k2_t, _, (fg1_t, fg2_t), (ok1_t, ok2_t) = reanchor_open_fingertips_in_place(
+        t_env, J_tcp=None, wrist_axis_3d=np.array([0.0, 1.0, 0.0]), num_kpts=3
+    )
+    assert ok1_t and ok2_t
+    tcp1_t = 0.5 * (k1_t[0] + k1_t[1])
+    tcp2_t = 0.5 * (k2_t[0] + k2_t[1])
+    assert float(np.linalg.norm(tcp1_t - np.array([140.0, 240.0]))) < 5.0, f"v1 drifted: {tcp1_t}"
+    assert float(np.linalg.norm(tcp2_t - np.array([180.0, 220.0]))) < 5.0, f"v2 drifted: {tcp2_t}"
+    assert abs(float(k1_t[0, 1] - k1_t[1, 1])) > 25.0, f"Expected vertical finger split, got {k1_t[:2]}"
+    assert fg1_t[80, 260] == 0 and fg2_t[80, 260] == 0, "Static elbow must NEVER appear in moving fingertip mask!"

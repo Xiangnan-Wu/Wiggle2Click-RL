@@ -716,3 +716,113 @@ def reanchor_held_hand_by_wiggle(
     k1, m1 = _locate_moving_tip(b0.view1, b_z.view1, b_x.view1)
     k2, m2 = _locate_moving_tip(b0.view2, b_z.view2, b_x.view2)
     return k1, k2, b_restored, (m1, m2)
+
+
+
+def reanchor_open_fingertips_in_place(
+    env,
+    J_tcp: np.ndarray | None = None,
+    wrist_axis_3d: np.ndarray | None = None,
+    num_kpts: int = 3,
+    wrist_offset_m: float = 0.065,
+    config: DiscoveryConfig | None = None,
+) -> tuple[np.ndarray, np.ndarray, CameraBatch, tuple[np.ndarray, np.ndarray], tuple[bool, bool]]:
+    """Orientation-agnostic in-place open-jaw fingertip re-anchor (ZERO arm motion, ZERO top-down heuristic!).
+
+    Performs a single quick `open -> close -> open` jaw twitch at the CURRENT 6-DoF pose.
+    Because ONLY the two opposing fingertips move in the image regardless of 3D gripper tilt
+    (top-down, 45-deg, 85-deg horizontal, sideways, inverted), full-RGB frame differencing +
+    anti-parallel optical-flow 2-means cleanly locks onto BOTH real fingertip pads `L` and `R`
+    (never leaking onto the upper arm elbow!) and anchors `W` along `+wrist_offset_m * (J_tcp @ wrist_axis_3d)`.
+    """
+    cfg = config or DiscoveryConfig()
+    b_open = env.read_cameras()
+    env.set_gripper("close")
+    b_closed = env.read_cameras()
+    env.set_gripper("open")
+    b_restored = env.read_cameras()
+
+    def _find_two_moving_pads(img_open: np.ndarray, img_closed: np.ndarray) -> tuple[np.ndarray, np.ndarray, bool]:
+        h_img, w_img = img_open.shape[:2]
+        diff = np.linalg.norm(img_open.astype(np.float32) - img_closed.astype(np.float32), axis=2)
+        diff_s = cv2.GaussianBlur(diff, (3, 3), 0)
+        dmax = float(diff_s.max())
+        if dmax < 14.0:
+            c = np.array([0.5 * w_img, 0.5 * h_img], dtype=np.float64)
+            return np.stack([c - [6.0, 0.0], c + [6.0, 0.0]], axis=0), np.zeros((h_img, w_img), dtype=np.uint8), False
+
+        thr = max(14.0, 0.24 * dmax)
+        fg = (diff_s >= thr).astype(np.uint8) * 255
+        fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        ys, xs = np.nonzero(fg)
+        if len(xs) < 12:
+            fg = (diff_s >= max(10.0, 0.16 * dmax)).astype(np.uint8) * 255
+            ys, xs = np.nonzero(fg)
+        if len(xs) < 8:
+            c = np.array([0.5 * w_img, 0.5 * h_img], dtype=np.float64)
+            return np.stack([c - [6.0, 0.0], c + [6.0, 0.0]], axis=0), fg, False
+
+        flow, _, _ = _forward_flow_and_corners(img_open, img_closed, cfg)
+        pts = np.stack([xs, ys], axis=1).astype(np.float32)
+        weights = diff_s[ys, xs].astype(np.float64) + 1e-3
+
+        f_vecs = flow[ys, xs].astype(np.float32)
+        f_norms = np.linalg.norm(f_vecs, axis=1, keepdims=True) + 1e-5
+        f_unit = f_vecs / f_norms
+        pts_c = pts - pts.mean(axis=0, keepdims=True)
+        pts_sc = float(np.std(pts_c) + 1e-5)
+        feats = np.hstack([pts_c / pts_sc, 2.5 * f_unit]).astype(np.float32)
+
+        criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 40, 0.2)
+        _, labels, _ = cv2.kmeans(feats, 2, None, criteria, 8, cv2.KMEANS_PP_CENTERS)
+        labels = labels.ravel()
+
+        tips = []
+        for k in (0, 1):
+            idx = labels == k
+            if int(np.sum(idx)) == 0:
+                tips.append(np.average(pts, axis=0, weights=weights))
+            else:
+                tips.append(np.average(pts[idx], axis=0, weights=weights[idx]))
+        tips_arr = np.asarray(tips, dtype=np.float64)
+        # Keep deterministic ordering by (u, v) before cross-view epipolar pairing
+        if (tips_arr[0, 0] > tips_arr[1, 0]) or (abs(tips_arr[0, 0] - tips_arr[1, 0]) < 1.0 and tips_arr[0, 1] > tips_arr[1, 1]):
+            tips_arr = tips_arr[::-1].copy()
+        return tips_arr, fg, True
+
+    p1, m1, ok1 = _find_two_moving_pads(b_open.view1, b_closed.view1)
+    p2, m2, ok2 = _find_two_moving_pads(b_open.view2, b_closed.view2)
+
+    # Cross-view L/R epipolar pairing via J_tcp SVD left-nullvector (zero calibration!)
+    if ok1 and ok2 and J_tcp is not None and J_tcp.shape == (4, 3):
+        _, _, vt_u = np.linalg.svd(J_tcp.T, full_matrices=True)
+        n_epi = vt_u[-1]
+        n_epi = n_epi / (float(np.linalg.norm(n_epi)) + 1e-9)
+        d_id = abs(float(np.dot(n_epi, np.concatenate([p1[1] - p1[0], p2[1] - p2[0]]))))
+        d_sw = abs(float(np.dot(n_epi, np.concatenate([p1[1] - p1[0], p2[0] - p2[1]]))))
+        if d_sw < d_id:
+            p2 = p2[::-1].copy()
+
+    def _append_wrist(pts_lr: np.ndarray, shape: tuple[int, int], dw_2d: np.ndarray) -> np.ndarray:
+        if num_kpts <= 2:
+            return pts_lr[:num_kpts].copy()
+        h_img, w_img = shape
+        tcp = 0.5 * (pts_lr[0] + pts_lr[1])
+        w_pt = np.array([
+            float(np.clip(tcp[0] + dw_2d[0], 4.0, w_img - 5.0)),
+            float(np.clip(tcp[1] + dw_2d[1], 4.0, h_img - 5.0)),
+        ], dtype=np.float64)
+        return np.vstack([pts_lr[0:2], w_pt[None, :]])
+
+    if J_tcp is not None and J_tcp.shape == (4, 3) and wrist_axis_3d is not None:
+        w_u = np.asarray(wrist_axis_3d, dtype=np.float64).ravel()[:3]
+        w_u = w_u / (float(np.linalg.norm(w_u)) + 1e-9)
+        dw4 = float(wrist_offset_m) * (J_tcp @ w_u)
+        dw1, dw2 = dw4[0:2], dw4[2:4]
+    else:
+        dw1 = np.array([0.0, -26.0], dtype=np.float64)
+        dw2 = np.array([0.0, -26.0], dtype=np.float64)
+
+    k1 = _append_wrist(p1, b_restored.shape1, dw1)
+    k2 = _append_wrist(p2, b_restored.shape2, dw2)
+    return k1, k2, b_restored, (m1, m2), (ok1, ok2)

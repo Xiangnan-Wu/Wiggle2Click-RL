@@ -506,7 +506,7 @@ def run_true_cua_episode(
 
         res = {
             "mode": "true_multiturn_cua_zero_hack",
-            "pinch_experiment": "v9.5_schemeA_wrist_drag",
+            "pinch_experiment": "v9.5.1_schemeA_tilt_relock",
             "suite": suite_name,
             "task_id": task_id,
             "trial": trial,

@@ -9,6 +9,7 @@ import numpy as np
 from wiggle2click.discovery import (
     DiscoveryConfig,
     reanchor_held_hand_by_wiggle,
+    reanchor_open_fingertips_in_place,
     self_discover_fingertips,
     self_discover_hand_keypoints,
     self_discover_tcp,
@@ -328,6 +329,52 @@ class WiggleToClickAgent:
             )
         return f"CLOSED — HOLDING OBJECT (finger gap = {gap_cm:.2f} cm)"
 
+    def _fingertips_lost(self) -> bool:
+        """True if EITHER camera lost BOTH fingertips L & R (ignoring wrist W elbow fallback)."""
+        if self.state is None:
+            return True
+        m = self.state.pixels.shape[0]
+        if m in (8, 12):
+            v2_o = 4 if m == 8 else 6
+            v1_ok = max(float(self.state.visibility[0]), float(self.state.visibility[2])) >= 0.15
+            v2_ok = max(float(self.state.visibility[v2_o]), float(self.state.visibility[v2_o + 2])) >= 0.15
+            return not (v1_ok and v2_ok)
+        return float(np.sum(self.state.tcp_visibility())) < 0.25
+
+    def _reanchor_open_fingertips(self, env) -> bool:
+        """Orientation-agnostic in-place open-jaw fingertip re-lock (ZERO arm motion, ZERO top-down bias)."""
+        if self._gripper_cmd_state != "open" or self._is_holding_object(env):
+            return False
+        assert self.J is not None and self.state is not None
+        J_tcp_now = extract_tcp_jacobian_4x3(self.J)
+        num_kpts = (
+            3 if (self.config.dof >= 6 or self.config.track_wrist_handle)
+            else (1 if self.config.mode in ("tcp", "tool_tip") else 2)
+        )
+        k1, k2, b_restored, fg_masks, (ok1, ok2) = reanchor_open_fingertips_in_place(
+            env,
+            J_tcp=J_tcp_now,
+            wrist_axis_3d=self._wrist_axis_3d,
+            num_kpts=num_kpts,
+            wrist_offset_m=0.065,
+            config=self.config.discovery,
+        )
+        if not (ok1 or ok2):
+            return False
+        # If one view was self-occluded behind the wrist, keep its last known coords if valid
+        if (not ok2) and self.state.pixels.shape[0] in (8, 12):
+            v2_o = 4 if self.state.pixels.shape[0] == 8 else 6
+            k2 = self.state.pixels[v2_o:].reshape(-1, 2).copy()
+        if (not ok1) and self.state.pixels.shape[0] in (8, 12):
+            v2_o = 4 if self.state.pixels.shape[0] == 8 else 6
+            k1 = self.state.pixels[:v2_o].reshape(-1, 2).copy()
+        if isinstance(self.tracker, SAM2HandMaskTracker):
+            self.state = self.tracker.initialize(b_restored, k1, k2, fg_masks=fg_masks)
+        else:
+            self.state = self.tracker.initialize(b_restored, k1, k2)
+        self.J, self.state = self.prober.probe_translation(env, self.tracker, self.J)
+        return not self._fingertips_lost()
+
     def _reanchor_while_holding(self, env) -> bool:
         """Hold-safe tracker recovery: re-anchors SAM2/tracker via tiny translation wiggles (zero gripper opening!)."""
         assert self.J is not None
@@ -465,17 +512,20 @@ class WiggleToClickAgent:
             }
 
         if cmd.action == "click":
-            # If SAM 2.1 lost closed-fingertip visibility right after grasping, recover BEFORE moving (zero gripper open!)
-            if (
-                self._is_holding_object(env)
-                and self.config.enable_self_discovery
-                and float(np.sum(self.state.tcp_visibility())) < 0.1
-            ):
-                try:
-                    self._reanchor_while_holding(env)
-                    J_tcp = extract_tcp_jacobian_4x3(self.J)
-                except Exception:
-                    pass
+            # Proactive tracker recovery BEFORE moving: hold-safe wiggle if holding, or open-jaw fingertip re-lock if open!
+            if self.config.enable_self_discovery:
+                if self._is_holding_object(env) and float(np.sum(self.state.tcp_visibility())) < 0.1:
+                    try:
+                        self._reanchor_while_holding(env)
+                        J_tcp = extract_tcp_jacobian_4x3(self.J)
+                    except Exception:
+                        pass
+                elif (not self._is_holding_object(env)) and self._gripper_cmd_state == "open" and self._fingertips_lost():
+                    try:
+                        if self._reanchor_open_fingertips(env):
+                            J_tcp = extract_tcp_jacobian_4x3(self.J)
+                    except Exception:
+                        pass
             grounded_note = ""
             skip_epi = False
             epi_res_val = 0.0
@@ -1043,12 +1093,23 @@ class WiggleToClickAgent:
                     rv = k_unit * rot_rad
                     _apply_rot(np.array([0.0, 0.0, 0.0, rv[0], rv[1], rv[2]], dtype=np.float64), n_r)
 
-                if float(np.sum(self.state.tcp_visibility())) < 0.25:
+                relocked = False
+                if (
+                    self._gripper_cmd_state == "open"
+                    and (not self._is_holding_object(env))
+                    and (rot_rad > np.deg2rad(25.0) or self._fingertips_lost())
+                ):
                     try:
-                        self._reanchor_while_holding(env)
+                        relocked = self._reanchor_open_fingertips(env)
                     except Exception:
-                        pass
-                self.J, self.state = self.prober.probe_translation(env, self.tracker, self.J)
+                        relocked = False
+                if not relocked:
+                    if float(np.sum(self.state.tcp_visibility())) < 0.25:
+                        try:
+                            self._reanchor_while_holding(env)
+                        except Exception:
+                            pass
+                    self.J, self.state = self.prober.probe_translation(env, self.tracker, self.J)
 
                 cmd.grounding_info = {
                     "mode": "wrist_handle_drag_6dof",
@@ -1056,6 +1117,7 @@ class WiggleToClickAgent:
                     "w_target_3d": [round(float(v), 3) for v in w_tgt],
                     "yaw_align_deg": round(float(np.rad2deg(yaw_align)), 1),
                     "tilt_rot_deg": round(float(np.rad2deg(rot_rad)), 1),
+                    "fingertips_relocked": bool(relocked),
                 }
                 return (
                     ServoOutcome(
