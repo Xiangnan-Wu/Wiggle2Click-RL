@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import gc
 import json
 import os
 from pathlib import Path
@@ -71,6 +72,18 @@ def claim_next_job(queue_file: Path, lock_file: Path) -> dict | None:
             job = json.loads(lines[0])
             queue_file.write_text("\n".join(lines[1:]) + ("\n" if len(lines) > 1 else ""))
             return job
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def requeue_job(queue_file: Path, lock_file: Path, job: dict) -> None:
+    """Atomically append a transiently failed job back to the tail of the shared queue."""
+    with open(lock_file, "a+") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            lines = [ln for ln in queue_file.read_text().splitlines() if ln.strip()] if queue_file.exists() else []
+            lines.append(json.dumps(job))
+            queue_file.write_text("\n".join(lines) + "\n")
         finally:
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
@@ -382,6 +395,39 @@ def run_worker(args: argparse.Namespace) -> None:
         except Exception as exc:
             elapsed = round(time.time() - t0, 2)
             tb = traceback.format_exc(limit=8)
+            err_s = repr(exc)
+            retries = int(job.get("retries", 0))
+            is_transient = any(
+                tok in err_s
+                for tok in (
+                    "OutOfMemoryError",
+                    "CUDA out of memory",
+                    "CUDNN_STATUS",
+                    "framebuffer is not complete",
+                    "APIConnectionError",
+                    "APITimeoutError",
+                    "ReadTimeout",
+                    "RemoteProtocolError",
+                )
+            )
+            if is_transient and retries < 2:
+                # Free VRAM/cache, back off briefly, and re-queue to tail so another healthy GPU finishes it cleanly!
+                gc.collect()
+                try:
+                    import torch  # type: ignore
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
+                retry_job = {"suite": s, "task_id": tid, "trial": tr, "retries": retries + 1}
+                requeue_job(queue_file, lock_file, retry_job)
+                print(
+                    f"[W{args.worker_id:02d}] {s} T{tid:02d} tr{tr:02d} -> TRANSIENT RETRY {retries + 1}/2 "
+                    f"(tot={elapsed:.1f}s, err={err_s[:80]})",
+                    flush=True,
+                )
+                time.sleep(5.0)
+                continue
             res = {
                 "mode": "true_multiturn_cua_zero_hack",
                 "pinch_experiment": args.version,
@@ -392,7 +438,7 @@ def run_worker(args: argparse.Namespace) -> None:
                 "model": args.model,
                 "enable_thinking": not args.no_thinking,
                 "success": False,
-                "error": repr(exc),
+                "error": err_s,
                 "traceback": tb,
                 "turns": 0,
                 "total_servo_steps": 0,
@@ -407,6 +453,15 @@ def run_worker(args: argparse.Namespace) -> None:
             tmp_j = res_p.with_suffix(res_p.suffix + f".tmp.{os.getpid()}")
             tmp_j.write_text(json.dumps(res, indent=2, ensure_ascii=False))
             os.replace(tmp_j, res_p)
+        finally:
+            # Release fragmented PyTorch CUDA cache between episodes so high-concurrency overnight pools stay OOM-free
+            gc.collect()
+            try:
+                import torch  # type: ignore
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
 
         done_cnt += 1
         st = "SUCCESS" if res["success"] else ("ERROR" if res.get("error") else "FAIL")
