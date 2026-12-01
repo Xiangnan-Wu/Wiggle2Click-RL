@@ -724,7 +724,7 @@ class WiggleToClickAgent:
                             u_lift = u_curr4 + dz_need * J_tcp[:, 2]
                             self._emit_target("CLICK CARRY LIFT", u_lift, cmd.grounding_info)
                             self.J, self.state, lift_out = self.servo.servo_to_target(
-                                env, self.tracker, self.J, u_lift, tcp_only=True
+                                env, self.tracker, self.J, u_lift, tcp_only=True, holding_object=True
                             )
                             total_steps += lift_out.steps_taken
                             total_reprobes += lift_out.reprobe_count
@@ -738,7 +738,7 @@ class WiggleToClickAgent:
                         u_hover = u_target_raw + hover_z_vis * J_tcp[:, 2]
                         self._emit_target("CLICK HOVER ALIGN", u_hover, cmd.grounding_info)
                         self.J, self.state, hover_out = self.servo.servo_to_target(
-                            env, self.tracker, self.J, u_hover, tcp_only=True
+                            env, self.tracker, self.J, u_hover, tcp_only=True, holding_object=is_holding_now
                         )
                         total_steps += hover_out.steps_taken
                         total_reprobes += hover_out.reprobe_count
@@ -749,7 +749,7 @@ class WiggleToClickAgent:
                         u_target_tcp = u_target_raw + z_off_m * J_tcp[:, 2]
                         self._emit_target("CLICK MOVE ALIGN", u_target_tcp, cmd.grounding_info)
                         self.J, self.state, outcome = self.servo.servo_to_target(
-                            env, self.tracker, self.J, u_target_tcp, tcp_only=True
+                            env, self.tracker, self.J, u_target_tcp, tcp_only=True, holding_object=True
                         )
                         total_steps += outcome.steps_taken
                         total_reprobes += outcome.reprobe_count
@@ -801,7 +801,7 @@ class WiggleToClickAgent:
                         u_aligned = u_target_tcp + u_shift_xy
                         self._emit_target("CLICK OBJECT ALIGN", u_aligned, cmd.grounding_info)
                         self.J, self.state, outcome = self.servo.servo_to_target(
-                            env, self.tracker, self.J, u_aligned, tcp_only=True
+                            env, self.tracker, self.J, u_aligned, tcp_only=True, holding_object=True
                         )
                         J_tcp = extract_tcp_jacobian_4x3(self.J)
                     else:
@@ -809,7 +809,7 @@ class WiggleToClickAgent:
                             u_hover_aligned = u_hover + u_shift_xy
                             self._emit_target("CLICK OBJECT ALIGN", u_hover_aligned, cmd.grounding_info)
                             self.J, self.state, align_out = self.servo.servo_to_target(
-                                env, self.tracker, self.J, u_hover_aligned, tcp_only=True
+                                env, self.tracker, self.J, u_hover_aligned, tcp_only=True, holding_object=True
                             )
                             total_steps += align_out.steps_taken
                             total_reprobes += align_out.reprobe_count
@@ -819,7 +819,7 @@ class WiggleToClickAgent:
             if not moved_to_target:
                 self._emit_target("CLICK MOVE ALIGN", u_target_tcp, cmd.grounding_info)
                 self.J, self.state, outcome = self.servo.servo_to_target(
-                    env, self.tracker, self.J, u_target_tcp, tcp_only=True
+                    env, self.tracker, self.J, u_target_tcp, tcp_only=True, holding_object=self._is_holding_object(env)
                 )
             assert outcome is not None
             outcome.steps_taken += total_steps

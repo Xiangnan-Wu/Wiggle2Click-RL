@@ -153,6 +153,7 @@ class WeightedBroydenServo:
         u_target: np.ndarray,
         tcp_only: bool = False,
         stop_on_contact: bool = True,
+        holding_object: bool = False,
     ) -> tuple[np.ndarray, TrackingState, ServoOutcome]:
         """Run closed-loop visual servoing to pixel target `u_target`.
 
@@ -165,6 +166,8 @@ class WeightedBroydenServo:
                       holding orientation fixed (used for `click` and `drag` on a 4-DoF/6-DoF robot).
             stop_on_contact: If True (default), halt on physical contact feedback; if False,
                              continue exerting contact force during sustained pushes/pulls (`drag`).
+            holding_object: If True during `tcp_only` translation, avoids yaw-twisting 4-DoF reprobes
+                            (uses translation-only micro-reprobe at most once) to keep carry smooth and grip secure.
         """
         J_curr = J.copy()
         state = tracker.update(env.read_cameras())
@@ -174,11 +177,11 @@ class WeightedBroydenServo:
         contact_stall_streak = 0
         cum_rot_rad = 0.0
         traj_errors: list[float] = []
-        # For locked-orientation 6-DoF translation (tcp_only=True): if both fingertips are occluded in a view
-        # while the rigid palm `W` is visible at step 0, lock that view to `W` for the entire drag command
-        # so target and current observation share the exact same rigid landmark (zero jump if a finger reappears!).
+        # For locked-orientation 6-DoF translation (tcp_only=True) WITHOUT rigid consensus TCP:
+        # lock to raw W if both fingertips are occluded at step 0. When rigid_tcp_pixels is active (v9.8),
+        # `state.tcp_pixels()` already smoothly anchors fingertips via `W - J_tcp @ r_W` with zero jump!
         locked_modes: Optional[tuple[Optional[str], Optional[str]]] = None
-        if tcp_only and state.pixels.shape[0] == 12:
+        if tcp_only and state.pixels.shape[0] == 12 and state.rigid_tcp_pixels is None:
             m0 = state.tcp_anchor_modes()
             if "W" in m0:
                 locked_modes = ("W" if m0[0] == "W" else None, "W" if m0[1] == "W" else None)
@@ -244,6 +247,8 @@ class WeightedBroydenServo:
 
             u_full_before = state.pixels.copy()
             vis_before = state.visibility.copy()
+            u_tcp_before = state.tcp_pixels(locked_modes=locked_modes) if tcp_only else None
+            vis_tcp_before = state.tcp_visibility(locked_modes=locked_modes) if tcp_only else None
 
             fb = env.move_delta(dx)
             dx_actual = fb.applied_delta if fb.applied_delta is not None else dx
@@ -311,7 +316,19 @@ class WeightedBroydenServo:
             # Residual-based OR SO(3) large-rotation automatic refresh (template + local Jacobian)
             if (not tcp_only) and self.dof > 3 and len(dx_actual) > 3:
                 cum_rot_rad += float(np.linalg.norm(dx_actual[3:]))
-            rho = self.normalized_residual(J_curr, dx_actual, du_full, vis_joint)
+            if (
+                tcp_only
+                and state.rigid_tcp_pixels is not None
+                and u_tcp_before is not None
+                and vis_tcp_before is not None
+            ):
+                # During pure translation (`click` carry) with rigid consensus TCP, evaluate residual ONLY on
+                # healthy 4D consensus TCP motion so occluded/noisy fingertip jitter never triggers spurious reprobes!
+                du_tcp = state.tcp_pixels(locked_modes=locked_modes) - u_tcp_before
+                vis_tcp_j = np.minimum(vis_tcp_before, state.tcp_visibility(locked_modes=locked_modes))
+                rho = self.normalized_residual(J_eff[:, :3], dx_actual[:3], du_tcp, vis_tcp_j)
+            else:
+                rho = self.normalized_residual(J_curr, dx_actual, du_full, vis_joint)
             if rho > self.config.reprobe_residual_thresh:
                 reprobe_streak += 1
             else:
@@ -326,14 +343,23 @@ class WeightedBroydenServo:
             # Do NOT run a re-probe during contact-tolerant drag or locked-orientation 6-DoF drag (`tcp_only=True`),
             # since wiggling/twisting while clamped to a rigid handle would break grip.
             allow_reprobe = stop_on_contact and not (tcp_only and self.dof == 6)
+            eff_max_reprobes = (
+                min(1, self.config.max_reprobes_per_cmd)
+                if (tcp_only and holding_object and state.rigid_tcp_pixels is not None)
+                else self.config.max_reprobes_per_cmd
+            )
             if (
                 allow_reprobe
                 and (reprobe_streak >= self.config.reprobe_streak_thresh or need_rot_refresh)
-                and reprobe_count < self.config.max_reprobes_per_cmd
+                and reprobe_count < eff_max_reprobes
             ):
                 if need_rot_refresh and hasattr(tracker, "refresh_reference"):
                     tracker.refresh_reference(env.read_cameras())
-                J_curr, state = self.prober.probe(env, tracker)
+                if tcp_only and holding_object and hasattr(self.prober, "probe_translation"):
+                    # Safe 3-axis translation-only micro-reprobe while carrying (never twists yaw +/-12 deg!)
+                    J_curr, state = self.prober.probe_translation(env, tracker, J_curr)
+                else:
+                    J_curr, state = self.prober.probe(env, tracker, J_prev=J_curr)
                 if hasattr(tracker, "sync_kinematics"):
                     tracker.sync_kinematics(J_curr)
                 reprobe_streak = 0

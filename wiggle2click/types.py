@@ -49,6 +49,11 @@ class TrackingState:
 
     pixels: np.ndarray      # (m,) float64 in image pixel coordinates
     visibility: np.ndarray  # (m,) float64 in [0, 1]
+    # Optional rigid-hand consensus TCP [u1, v1, u2, v2] computed via lever-arm projection
+    # `u_i - J_tcp @ r_i` across all healthy visible landmarks (keeps TCP anchored at the true
+    # fingertips even when L/R are self-occluded behind the palm W!).
+    rigid_tcp_pixels: Optional[np.ndarray] = None
+    rigid_tcp_visibility: Optional[np.ndarray] = None
 
     def _view_anchor_mode(self, off: int, has_wrist: bool) -> str:
         wL, wR = float(self.visibility[off]), float(self.visibility[off + 2])
@@ -89,11 +94,12 @@ class TrackingState:
             v2_off = 4 if m == 8 else 6
             out = []
             for v_idx, off in enumerate((0, v2_off)):
-                mode = (
-                    locked_modes[v_idx]
-                    if (locked_modes is not None and locked_modes[v_idx] is not None)
-                    else self._view_anchor_mode(off, has_w)
-                )
+                forced = locked_modes[v_idx] if (locked_modes is not None and locked_modes[v_idx] is not None) else None
+                if forced is None and self.rigid_tcp_pixels is not None and self.rigid_tcp_visibility is not None:
+                    if float(self.rigid_tcp_visibility[2 * v_idx]) > 0.05:
+                        out.append(self.rigid_tcp_pixels[2 * v_idx:2 * v_idx + 2].copy())
+                        continue
+                mode = forced if forced is not None else self._view_anchor_mode(off, has_w)
                 if mode == "R":
                     out.append(self.pixels[off + 2:off + 4].copy())
                 elif mode == "L":
@@ -115,11 +121,13 @@ class TrackingState:
             v2_off = 4 if m == 8 else 6
             ws = []
             for v_idx, off in enumerate((0, v2_off)):
-                mode = (
-                    locked_modes[v_idx]
-                    if (locked_modes is not None and locked_modes[v_idx] is not None)
-                    else self._view_anchor_mode(off, has_w)
-                )
+                forced = locked_modes[v_idx] if (locked_modes is not None and locked_modes[v_idx] is not None) else None
+                if forced is None and self.rigid_tcp_pixels is not None and self.rigid_tcp_visibility is not None:
+                    w_rig = float(self.rigid_tcp_visibility[2 * v_idx])
+                    if w_rig > 0.05:
+                        ws.extend([w_rig, w_rig])
+                        continue
+                mode = forced if forced is not None else self._view_anchor_mode(off, has_w)
                 if mode == "R":
                     w = float(self.visibility[off + 2])
                 elif mode == "L":

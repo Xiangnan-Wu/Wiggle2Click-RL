@@ -75,6 +75,43 @@ General operating principles:
 """
 
 
+PURE_SYSTEM_PROMPT = """You are a general-purpose Robot-Use Agent operating a robot arm through a 2D Computer-Use GUI.
+Every turn you receive TWO fixed uncalibrated RGB camera images — Image 1 (VIEW 1) and Image 2 (VIEW 2) — plus an optional Image 3 (WRIST VIEW, close-up eye-in-hand camera looking directly between the two fingers), along with the current gripper TCP cursor coordinates and proprioceptive gripper state (OPEN / CLOSED and finger gap in cm).
+- Visual markers: the green crosshair (TCP) marks the gripper center; L and R dots connected by a green bar mark the two parallel fingers; the yellow dot W connected to TCP by a yellow stem marks the wrist handle (on the wrist/back side of the hand, opposite to the finger pointing direction).
+- You do NOT need 3D coordinates, camera calibration, or Euler angles. Operate the robot strictly through 2D GUI actions.
+- Any action accepting a "target" description uses a built-in dual-view visual grounder with cross-view geometric verification; write clear, unambiguous target descriptions.
+
+Respond with ONE concise JSON object (inside ```json ... ```) matching ONE of these 5 atomic GUI actions (keep "thought" to 1 short sentence):
+1. PINCH (4-DoF top-down TCP translation + wrist yaw alignment):
+   {"thought": "...", "action": "pinch", "target": "<clear target description>", "approach": "top", "z_offset_cm": 0}
+   - Grounds the target in both views and aligns the two open fingers onto grasp contact points (or pass explicit normalized [0..1000] fingertip pairs: "view1": [[uL1, vL1], [uR1, vR1]], "view2": [[uL2, vL2], [uR2, vR2]]).
+2. CLICK (3-DoF TCP translation with current gripper orientation locked):
+   - Move to a named target ("approach": "top" stages clear along the current wrist handle W axis before moving straight in; "approach": "direct" moves straight to the target):
+     {"thought": "...", "action": "click", "target": "<target description>", "approach": "top", "z_offset_cm": 0}
+   - Translate vertically at the current gripper position:
+     {"thought": "...", "action": "click", "target": "current", "approach": "direct", "z_offset_cm": 15}
+   - Move to explicit normalized [0..1000] coordinates:
+     {"thought": "...", "action": "click", "view1": [u1, v1], "view2": [u2, v2], "approach": "direct", "z_offset_cm": 0}
+   - "z_offset_cm": vertical offset in cm relative to the target (0 = at target; positive = above; negative = below).
+3. DRAG (atomic 2D handle rotation OR contact-tolerant linear TCP translation; does not change gripper open/close state):
+   - (a) Rotate the gripper in place around TCP by dragging the wrist handle W toward a 2D direction in VIEW 1:
+     {"thought": "...", "action": "drag", "start_target": "W", "direction_v1": [dx, dy]}
+     (or explicit 2D destination: "end_view1": [uW1, vW1], "end_view2": [uW2, vW2]).
+     In VIEW 1 image coordinates, +x is right and +y is down (e.g., [0, -1] places W straight above TCP).
+   - (b) Linear contact-tolerant TCP sweep without stopping on friction/contact:
+     {"thought": "...", "action": "drag", "start_target": "current", "direction_v1": [dx, dy], "distance_cm": 20}
+     (or "start_target" + "end_target", or explicit "start_view1/2" + "end_view1/2").
+4. GRIPPER (open or close the parallel fingers; returns resulting finger gap):
+   {"thought": "...", "action": "gripper", "state": "close"}   // or "open"
+5. DONE (declare the task complete after visually confirming the goal state in the latest images):
+   {"thought": "...", "action": "done"}
+
+General principles:
+- Keep internal reasoning concise (under 150 words) before outputting the JSON.
+- Emit ONE atomic action per turn; rely on the latest live images and proprioceptive feedback to evaluate progress and adapt your plan.
+"""
+
+
 def render_cursor_overlay(
     batch: CameraBatch,
     state: TrackingState,
@@ -140,6 +177,8 @@ def render_cursor_overlay(
         tcp_vis = state.tcp_visibility()
         if state.visibility[0] > 0.2 and state.visibility[2] > 0.2:
             cv2.line(im1, tuple(np.round(state.pixels[0:2]).astype(int)), tuple(np.round(state.pixels[2:4]).astype(int)), (40, 235, 90), 2, cv2.LINE_AA)
+        if m == 12 and state.visibility[4] > 0.2 and tcp_vis[0] > 0.15:
+            cv2.line(im1, tuple(np.round(tcp4[0:2]).astype(int)), tuple(np.round(state.pixels[4:6]).astype(int)), (255, 220, 40), 2, cv2.LINE_AA)
         if state.visibility[0] > 0.2:
             _draw_dot(im1, state.pixels[0:2], (40, 235, 90), "L")
         if state.visibility[2] > 0.2:
@@ -151,6 +190,8 @@ def render_cursor_overlay(
 
         if state.visibility[v2_off] > 0.2 and state.visibility[v2_off + 2] > 0.2:
             cv2.line(im2, tuple(np.round(state.pixels[v2_off:v2_off + 2] * scale2).astype(int)), tuple(np.round(state.pixels[v2_off + 2:v2_off + 4] * scale2).astype(int)), (40, 235, 90), 2, cv2.LINE_AA)
+        if m == 12 and state.visibility[v2_off + 4] > 0.2 and tcp_vis[2] > 0.15:
+            cv2.line(im2, tuple(np.round(tcp4[2:4] * scale2).astype(int)), tuple(np.round(state.pixels[v2_off + 4:v2_off + 6] * scale2).astype(int)), (255, 220, 40), 2, cv2.LINE_AA)
         if state.visibility[v2_off] > 0.2:
             _draw_dot(im2, state.pixels[v2_off:v2_off + 2] * scale2, (40, 235, 90), "L")
         if state.visibility[v2_off + 2] > 0.2:
@@ -414,6 +455,7 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         grounding_enable_thinking: bool = False,
         extra_body: Optional[dict] = None,
         system_prompt: Optional[str] = None,
+        prompt_mode: str = "legacy",
         timeout: float = 180.0,
     ):
         from openai import OpenAI  # type: ignore
@@ -428,7 +470,9 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         self.enable_thinking = enable_thinking
         self.grounding_enable_thinking = grounding_enable_thinking
         self.extra_body = extra_body
-        self.system_prompt = system_prompt or SYSTEM_PROMPT
+        self.prompt_mode = str(prompt_mode).strip().lower()
+        default_sp = PURE_SYSTEM_PROMPT if self.prompt_mode == "pure" else SYSTEM_PROMPT
+        self.system_prompt = system_prompt or default_sp
         self.timeout = timeout
         self.client = OpenAI(base_url=base_url, api_key=api_key or "EMPTY")
         self.last_vlm_time_s: float = 0.0
@@ -559,14 +603,20 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         duplicate objects), renders the green SVD epipolar line on clean View 2 and disambiguates.
         """
         q_clean = query.replace('"', "'").strip()
-        p_single = (
-            f'Locate the tight 2D bounding box [x1, y1, x2, y2] (integers 0..1000) of: "{q_clean}".\n'
-            "Rules:\n"
-            "- Strictly respect any spatial relation in the description (e.g., between two items, left/right, front/back).\n"
-            "- If the description refers to the inside/interior of an open container, box the open top interior opening rather than the outer side walls.\n"
-            "- If the description refers to a top surface, box the flat top surface.\n"
-            'Output ONLY JSON: {"bbox_2d": [x1, y1, x2, y2]}'
-        )
+        if self.prompt_mode == "pure":
+            p_single = (
+                f'Locate the tight 2D bounding box [x1, y1, x2, y2] (integers 0..1000) of the exact region described by: "{q_clean}".\n'
+                'Output ONLY JSON: {"bbox_2d": [x1, y1, x2, y2]}'
+            )
+        else:
+            p_single = (
+                f'Locate the tight 2D bounding box [x1, y1, x2, y2] (integers 0..1000) of: "{q_clean}".\n'
+                "Rules:\n"
+                "- Strictly respect any spatial relation in the description (e.g., between two items, left/right, front/back).\n"
+                "- If the description refers to the inside/interior of an open container, box the open top interior opening rather than the outer side walls.\n"
+                "- If the description refers to a top surface, box the flat top surface.\n"
+                'Output ONLY JSON: {"bbox_2d": [x1, y1, x2, y2]}'
+            )
         t_par0 = time.time()
         with ThreadPoolExecutor(max_workers=2) as pool:
             f1 = pool.submit(self._call_json_single_image, batch.view1, p_single)
@@ -889,21 +939,31 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
             scale_line = (
                 f'Cyan bar at top-left = exact OPEN JAW WIDTH ({jaw_cm:.1f} cm ≈ {jaw_norm_crop} units in 0..1000).\n'
             )
-        p_free = (
-            f'This close-up shows the target "{q_clean}" inside the cyan box (ignore objects outside the cyan box).\n'
-            f'{scale_line}'
-            f'First classify the cyan-boxed target into "shape":\n'
-            f'- "hollow_wide_rim": ONLY an open-top hollow container (bowl, pot, cup, basket) whose open rim diameter is wider than the cyan bar.\n'
-            f'- "solid_or_narrow": ANY solid/closed object (bottle, box, block, can, carton, tool) OR any object narrow enough to fit inside the cyan bar.\n'
-            f'Then output the TWO OPEN FINGERTIP landing points "pt1" and "pt2" (integers 0..1000 inside this close-up, '
-            f'spaced ~{jaw_norm_crop} units apart):\n'
-            f'- If "shape" is "hollow_wide_rim": pick ONE unobstructed outer rim wall (preferring a side facing clear empty space) '
-            f'and place "pt1" clearly INSIDE the hollow cavity and "pt2" clearly OUTSIDE that rim wall, crossing the wall perpendicularly '
-            f'(midpoint squarely on the rim wall, NEVER across the hollow middle).\n'
-            f'- If "shape" is "solid_or_narrow": place "pt1" and "pt2" on opposite outer sides across its NARROWEST body width '
-            f'(midpoint at the center of the object).\n'
-            f'Output ONLY JSON: {{"shape": "hollow_wide_rim"|"solid_or_narrow", "pt1": [x1, y1], "pt2": [x2, y2]}}'
-        )
+        if self.prompt_mode == "pure":
+            p_free = (
+                f'This close-up shows the target "{q_clean}" inside the cyan box (ignore objects outside the cyan box).\n'
+                f'{scale_line}'
+                f'Based on the object geometry and surrounding free space, output the TWO open fingertip landing points '
+                f'"pt1" and "pt2" (integers 0..1000 inside this close-up, spaced ~{jaw_norm_crop} units apart) where the '
+                f'parallel gripper fingers should be positioned before closing to achieve a stable grasp.\n'
+                f'Output ONLY JSON: {{"pt1": [x1, y1], "pt2": [x2, y2]}}'
+            )
+        else:
+            p_free = (
+                f'This close-up shows the target "{q_clean}" inside the cyan box (ignore objects outside the cyan box).\n'
+                f'{scale_line}'
+                f'First classify the cyan-boxed target into "shape":\n'
+                f'- "hollow_wide_rim": ONLY an open-top hollow container (bowl, pot, cup, basket) whose open rim diameter is wider than the cyan bar.\n'
+                f'- "solid_or_narrow": ANY solid/closed object (bottle, box, block, can, carton, tool) OR any object narrow enough to fit inside the cyan bar.\n'
+                f'Then output the TWO OPEN FINGERTIP landing points "pt1" and "pt2" (integers 0..1000 inside this close-up, '
+                f'spaced ~{jaw_norm_crop} units apart):\n'
+                f'- If "shape" is "hollow_wide_rim": pick ONE unobstructed outer rim wall (preferring a side facing clear empty space) '
+                f'and place "pt1" clearly INSIDE the hollow cavity and "pt2" clearly OUTSIDE that rim wall, crossing the wall perpendicularly '
+                f'(midpoint squarely on the rim wall, NEVER across the hollow middle).\n'
+                f'- If "shape" is "solid_or_narrow": place "pt1" and "pt2" on opposite outer sides across its NARROWEST body width '
+                f'(midpoint at the center of the object).\n'
+                f'Output ONLY JSON: {{"shape": "hollow_wide_rim"|"solid_or_narrow", "pt1": [x1, y1], "pt2": [x2, y2]}}'
+            )
         d_crop, r_crop, t_crop = self._call_json_single_image(crop_hi, p_free)
 
         pa, pb = [350.0, 500.0], [650.0, 500.0]

@@ -102,6 +102,7 @@ class MultiTurnVideoRecorder:
         bbox_norm: Optional[list[float]] = None,
         bbox_label: str = "",
         epi_seg: Optional[list[list[int]]] = None,
+        tcp_override: Optional[np.ndarray] = None,
     ) -> np.ndarray:
         out = img.copy()
         h, w = out.shape[:2]
@@ -172,7 +173,14 @@ class MultiTurnVideoRecorder:
                 else:
                     cv2.circle(out, (x, y), 4, (160, 160, 160), 1, cv2.LINE_AA)
                     cv2.putText(out, f"{labels[i % 3]}(occ)", (x + 5, y - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.30, (170, 170, 170), 1, cv2.LINE_AA)
-            if len(pts2) >= 2 and (vis_ok[0] or vis_ok[1]):
+            if tcp_override is not None:
+                mx, my = int(round(float(tcp_override[0]))), int(round(float(tcp_override[1])))
+                if len(pts2) >= 3 and vis_ok[2]:
+                    cv2.line(out, (mx, my), tuple(np.round(pts2[2]).astype(int)), (255, 220, 40), 2, cv2.LINE_AA)
+                cv2.circle(out, (mx, my), 6, (40, 245, 90), 2, cv2.LINE_AA)
+                cv2.line(out, (mx - 10, my), (mx + 10, my), (40, 245, 90), 1, cv2.LINE_AA)
+                cv2.line(out, (mx, my - 10), (mx, my + 10), (40, 245, 90), 1, cv2.LINE_AA)
+            elif len(pts2) >= 2 and (vis_ok[0] or vis_ok[1]):
                 mid = 0.5 * (pts2[0] + pts2[1]) if (vis_ok[0] and vis_ok[1]) else (pts2[0] if vis_ok[0] else pts2[1])
                 mx, my = int(round(mid[0])), int(round(mid[1]))
                 cv2.circle(out, (mx, my), 6, (40, 245, 90), 2, cv2.LINE_AA)
@@ -186,7 +194,7 @@ class MultiTurnVideoRecorder:
     def add_frame(self, batch: CameraBatch, tracker: Optional[SAM2HandMaskTracker] = None, repeat: int = 1) -> None:
         if self._proc is None or self._proc.stdin is None:
             return
-        c1 = c2 = v1 = v2 = m1 = m2 = None
+        c1 = c2 = v1 = v2 = m1 = m2 = tcp1_ov = tcp2_ov = None
         if tracker is not None and getattr(tracker, "_last_pts1", None) is not None:
             st = tracker._pack()
             half = len(st.pixels) // 2
@@ -194,13 +202,20 @@ class MultiTurnVideoRecorder:
             v1, v2 = st.visibility[:half:2], st.visibility[half::2]
             m1 = getattr(tracker, "last_masks1", None)
             m2 = getattr(tracker, "last_masks2", None)
+            if st.rigid_tcp_pixels is not None and st.rigid_tcp_visibility is not None:
+                if float(st.rigid_tcp_visibility[0]) > 0.10:
+                    tcp1_ov = st.rigid_tcp_pixels[0:2]
+                if float(st.rigid_tcp_visibility[2]) > 0.10:
+                    tcp2_ov = st.rigid_tcp_pixels[2:4]
         im1 = self._annotate(
             batch.view1, c1, v1, m1, "VIEW 1 (agentview)",
             tgt_pts=self.target_pts_v1, bbox_norm=self.bbox_v1, bbox_label=self.bbox_label,
+            tcp_override=tcp1_ov,
         )
         im2 = self._annotate(
             batch.view2, c2, v2, m2, "VIEW 2 (sideview)",
             tgt_pts=self.target_pts_v2, bbox_norm=self.bbox_v2, epi_seg=self.epipolar_line_v2,
+            tcp_override=tcp2_ov,
         )
         # Optional live WRIST CAM Picture-in-Picture inset in top-right of View 2!
         if batch.wrist is not None:
@@ -261,6 +276,9 @@ def run_true_cua_episode(
     final_frame_path: Optional[Path] = None,
     vlm_timeout: float = 180.0,
     verbose: bool = True,
+    prompt_mode: str = "legacy",
+    rigid_3pt_guard: bool = True,
+    experiment_tag: Optional[str] = None,
 ) -> dict:
     from libero.libero import benchmark, get_libero_path  # type: ignore
     from libero.libero.envs import OffScreenRenderEnv  # type: ignore
@@ -333,7 +351,12 @@ def run_true_cua_episode(
             rec.phase = "INIT: SELF-DISCOVERY & PROBING"
             rec.add_frame(adapter.read_cameras(), repeat=4 if stride > 2 else 6)
 
-        tracker = SAM2HandMaskTracker(checkpoint=sam2_ckpt, device=device, predictor=shared_predictor)
+        tracker = SAM2HandMaskTracker(
+            checkpoint=sam2_ckpt,
+            device=device,
+            predictor=shared_predictor,
+            rigid_3pt_guard=rigid_3pt_guard,
+        )
         vlm = OpenAICompatibleGUIAgent(
             model=model,
             base_url=base_url,
@@ -345,6 +368,7 @@ def run_true_cua_episode(
             grounding_max_tokens=512,
             enable_thinking=enable_thinking,
             grounding_enable_thinking=False,
+            prompt_mode=prompt_mode,
             timeout=vlm_timeout,
         )
         cfg = WiggleToClickConfig(
@@ -504,9 +528,15 @@ def run_true_cua_episode(
             else:
                 img_end.save(ff_p)
 
+        exp_tag = experiment_tag or (
+            f"v9.8b_rigid3pt_pure_prompt" if (rigid_3pt_guard and prompt_mode == "pure")
+            else (f"v9.8a_rigid3pt_legacy_prompt" if rigid_3pt_guard else f"v9.7_legacy_tracker_{prompt_mode}")
+        )
         res = {
             "mode": "true_multiturn_cua_zero_hack",
-            "pinch_experiment": "v9.7_placement_fixes",
+            "pinch_experiment": exp_tag,
+            "prompt_mode": prompt_mode,
+            "rigid_3pt_guard": bool(rigid_3pt_guard),
             "suite": suite_name,
             "task_id": task_id,
             "trial": trial,
@@ -524,6 +554,8 @@ def run_true_cua_episode(
             "sam2_guided_reprompts": int(getattr(tracker, "guided_reprompt_count", 0)),
             "sam2_guided_recovered": int(getattr(tracker, "guided_recovered_count", 0)),
             "sam2_guided_rejected": int(getattr(tracker, "guided_rejected_count", 0)),
+            "sam2_rigid_collapse_blocked": int(getattr(tracker, "rigid_collapse_blocked_count", 0)),
+            "sam2_cross_view_audit_fixes": int(getattr(tracker, "cross_view_audit_fixes", 0)),
             "total_vlm_time_s": round(sum(t.vlm_time_s for t in log.traces), 2),
             "total_time_s": round(time.time() - t0, 2),
             "video_path": saved_video_path,
@@ -576,6 +608,9 @@ def main() -> None:
     parser.add_argument("--max-turns", type=int, default=12)
     parser.add_argument("--max-tokens", type=int, default=2048)
     parser.add_argument("--no-thinking", action="store_true")
+    parser.add_argument("--prompt-mode", choices=["legacy", "pure"], default="legacy")
+    parser.add_argument("--no-rigid-3pt-guard", action="store_true")
+    parser.add_argument("--video-mode", choices=["all", "fail_only", "none"], default="all")
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args()
 
@@ -600,7 +635,10 @@ def main() -> None:
             max_turns=args.max_turns,
             enable_thinking=(not args.no_thinking),
             max_tokens=args.max_tokens,
+            video_mode=args.video_mode,
             device=args.device,
+            prompt_mode=args.prompt_mode,
+            rigid_3pt_guard=(not args.no_rigid_3pt_guard),
         )
         results.append(r)
         print(

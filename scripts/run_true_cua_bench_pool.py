@@ -366,6 +366,9 @@ def run_worker(args: argparse.Namespace) -> None:
                 final_frame_path=final_jpg_p,
                 vlm_timeout=args.vlm_timeout,
                 verbose=False,
+                prompt_mode=args.prompt_mode,
+                rigid_3pt_guard=(not args.no_rigid_3pt_guard),
+                experiment_tag=args.version,
             )
             if not res["success"] and res.get("video_path"):
                 kept = enforce_task_fail_video_cap(
@@ -436,13 +439,16 @@ def main() -> None:
     p_init.add_argument("--suites", nargs="+", default=DEFAULT_SUITES)
     p_init.add_argument("--tasks", nargs="+", type=int, default=list(range(10)))
     p_init.add_argument("--trials", nargs="+", type=int, default=list(range(25)))
+    p_init.add_argument("--specs", nargs="+", default=None, help="Optional explicit suite:task_id:trial list")
 
     p_work = sub.add_parser("worker")
     p_work.add_argument("--worker-id", type=int, required=True)
     p_work.add_argument("--out-dir", required=True)
     p_work.add_argument("--base-url", required=True)
     p_work.add_argument("--model", default="qwen35-9b")
-    p_work.add_argument("--version", default="v9.7-placement-fixes")
+    p_work.add_argument("--version", default="v9.8a-rigid3pt-legacy")
+    p_work.add_argument("--prompt-mode", choices=["legacy", "pure"], default="legacy")
+    p_work.add_argument("--no-rigid-3pt-guard", action="store_true")
     p_work.add_argument("--sam2-ckpt", default="/home/wxn/cgvm_pilot_20261030/weights/sam2.1_hiera_large.pt")
     p_work.add_argument("--n-trials", type=int, default=25)
     p_work.add_argument("--max-turns", type=int, default=12)
@@ -457,14 +463,28 @@ def main() -> None:
     p_rep = sub.add_parser("report")
     p_rep.add_argument("--out-dir", required=True)
     p_rep.add_argument("--n-trials", type=int, default=25)
-    p_rep.add_argument("--version", default="v9.7-placement-fixes")
+    p_rep.add_argument("--version", default="v9.8a-rigid3pt-legacy")
 
     args = parser.parse_args()
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if args.cmd == "init_queue":
-        jobs = build_manifest(args.suites, args.tasks, args.trials, out_dir)
+        if args.specs:
+            jobs = []
+            for sp in args.specs:
+                s, tid_s, tr_s = sp.split(":")
+                tid, tr = int(tid_s), int(tr_s)
+                res_p = out_dir / s / f"t{tid:02d}" / f"trial_{tr:02d}.json"
+                if res_p.exists():
+                    try:
+                        if json.loads(res_p.read_text()).get("error") is None:
+                            continue
+                    except Exception:
+                        pass
+                jobs.append({"suite": s, "task_id": tid, "trial": tr})
+        else:
+            jobs = build_manifest(args.suites, args.tasks, args.trials, out_dir)
         q_file = out_dir / "_queue.jsonl"
         q_file.write_text("\n".join(json.dumps(j) for j in jobs) + ("\n" if jobs else ""))
         print(f"Initialized queue with {len(jobs)} pending episodes at {q_file}", flush=True)

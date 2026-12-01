@@ -1013,3 +1013,133 @@ def test_generic_placement_interaction_fixes():
     assert ep_log.traces[1].outcome_message == "Agent signaled DONE."
 
 
+def test_v98_rigid_3pt_guard_blocks_palm_collapse_and_keeps_consensus_tcp():
+    """Verify v9.8 Rigid 3-Point Guard:
+    1. Blocks L/R collapsing onto palm mask W or inverting above W;
+    2. Cross-view SVD epipolar audit flags single-view collapse and computes lever-corrected fingertip TCP from W;
+    3. Rigid lever EMA rejects slow single-view drift that tries to flatten/invert r_W."""
+    from wiggle2click.tracker import SAM2HandMaskTracker
+
+    tr = SAM2HandMaskTracker(action_guided=True, rigid_3pt_guard=True)
+    tr._n_kpts = 3
+    # Two orthogonal uncalibrated views: V1 sees (x -> +u, z -> -v), V2 sees (y -> +u, z -> -v)
+    J_tcp = np.array([
+        [400.0, 0.0, 0.0],
+        [0.0, 120.0, -400.0],
+        [0.0, 400.0, 0.0],
+        [-120.0, 0.0, -400.0],
+    ], dtype=np.float64)
+    tr._last_J_tcp = J_tcp.copy()
+
+    tcp1 = np.array([250.0, 300.0])
+    tcp2 = np.array([240.0, 310.0])
+    rL = np.array([-0.04, 0.0, 0.0])
+    rR = np.array([+0.04, 0.0, 0.0])
+    rW = np.array([0.0, 0.0, +0.085])  # palm 8.5 cm above fingertips -> -34 px in v!
+    pts1_true = np.stack([tcp1 + (J_tcp @ rL)[0:2], tcp1 + (J_tcp @ rR)[0:2], tcp1 + (J_tcp @ rW)[0:2]], axis=0)
+    pts2_true = np.stack([tcp2 + (J_tcp @ rL)[2:4], tcp2 + (J_tcp @ rR)[2:4], tcp2 + (J_tcp @ rW)[2:4]], axis=0)
+    vis_ok = np.array([0.9, 0.9, 0.9], dtype=np.float64)
+
+    # 1. Initialize clean rigid levers at t=0
+    tr._init_or_refresh_levers(J_tcp, pts1_true, pts2_true, vis_ok, vis_ok, gripper_width_m=0.08, ema=False)
+    assert tr._lever_3d is not None
+    assert abs(float(np.linalg.norm(tr._lever_3d[2])) - 0.085) < 1e-4
+
+    # 2. Slow single-view drift attempting to invert W below TCP in View 1 must be REJECTED by rigid EMA!
+    pts1_bad_ema = pts1_true.copy()
+    pts1_bad_ema[2, 1] = tcp1[1] + 25.0  # W flipped below TCP in V1!
+    rW_before = tr._lever_3d[2].copy()
+    tr._init_or_refresh_levers(J_tcp, pts1_bad_ema, pts2_true, vis_ok, vis_ok, gripper_width_m=0.08, ema=True)
+    assert float(np.linalg.norm(tr._lever_3d[2] - rW_before)) < 1e-12
+
+    # 3. Simulate goal:t04:tr00 crime scene: L & R climb partway up into palm W mask (within kin_tol=24px!)
+    #    while W stays accurate — specifically exercising the L/R <-> W rigid anti-collapse & mask-exclusion gate!
+    h, w = 512, 512
+    masks1 = np.zeros((3, h, w), dtype=bool)
+    # Palm W mask around pts1_true[2] = (250, 266)
+    wx, wy = int(round(pts1_true[2, 0])), int(round(pts1_true[2, 1]))
+    masks1[2, wy - 16:wy + 16, wx - 22:wx + 22] = True
+    # L & R drifted 20px upward (< kin_tol=24px) right into bottom edge of palm mask W (y = 280, dist to W = 14px < 0.42*34)
+    masks1[0, wy + 8:wy + 20, wx - 16:wx - 4] = True
+    masks1[1, wy + 8:wy + 20, wx + 4:wx + 16] = True
+    scores = np.array([0.85, 0.85, 0.92], dtype=np.float64)
+    init_areas = np.array([140.0, 140.0, 1400.0], dtype=np.float64)
+    max_pair = np.full((3, 3), 140.0, dtype=np.float64)
+    pts_ext, vis_ext, had_bleed, _ = tr._extract_view_state(
+        masks1, scores, pts1_true, vis_ok, init_areas, max_pair, pts1_true,
+        pred_pts=pts1_true, du_pred=np.zeros((3, 2)),
+    )
+    assert had_bleed is True
+    assert vis_ext[0] == 0.0 and vis_ext[1] == 0.0, f"Expected collapsed L/R blocked, got vis={vis_ext}"
+    assert vis_ext[2] >= 0.85, f"Healthy W must remain visible, got vis={vis_ext}"
+    assert tr.rigid_collapse_blocked_count >= 1
+
+    # 4. Cross-view audit + rigid consensus TCP: even with L/R occluded in View 1, W anchors EXACT fingertip TCP!
+    masks2 = np.zeros((3, h, w), dtype=bool)
+    for i in range(3):
+        cx, cy = int(round(pts2_true[i, 0])), int(round(pts2_true[i, 1]))
+        masks2[i, cy - 6:cy + 6, cx - 6:cx + 6] = True
+    tr._last_pts1, tr._last_vis1 = pts_ext.copy(), vis_ext.copy()
+    tr._last_pts2, tr._last_vis2 = pts2_true.copy(), vis_ok.copy()
+    tcp_rig, vis_rig = tr._cross_view_audit_and_consensus(
+        tr._last_pts1, tr._last_vis1, masks1, tr._last_pts2, tr._last_vis2, masks2, pts1_true, pts2_true
+    )
+    assert tcp_rig is not None and vis_rig is not None
+    # Key invariant: View-1 consensus TCP is at true fingertips (250, 300), NOT jumped up to palm (250, 266)!
+    assert float(np.linalg.norm(tcp_rig[0:2] - tcp1)) < 1.5, f"View-1 TCP jumped to palm: {tcp_rig[0:2]} vs {tcp1}"
+    assert float(np.linalg.norm(tcp_rig[2:4] - tcp2)) < 1.5
+    tr._rigid_tcp_px, tr._rigid_tcp_vis = tcp_rig, vis_rig
+    st = tr._pack()
+    assert float(np.linalg.norm(st.tcp_pixels()[0:2] - tcp1)) < 1.5
+    assert float(st.tcp_visibility()[0]) >= 0.85
+
+
+def test_v98_pure_prompt_mode_and_holding_servo_no_yaw_reprobe():
+    """Verify v9.8b pure zero-SOP prompt mode & v9.8 smooth holding servo (translation-only reprobe)."""
+    from wiggle2click.vlm import PURE_SYSTEM_PROMPT, SYSTEM_PROMPT
+
+    assert PURE_SYSTEM_PROMPT != SYSTEM_PROMPT
+    # Pure prompt must contain ZERO LIBERO-like SOP flows or directional handle hints!
+    for forbidden in ("Standard tabletop pick-and-place flow", "Side/horizontal handle", "LEFT side of VIEW 1", "z_offset_cm`: -2", "hollow_wide_rim"):
+        assert forbidden not in PURE_SYSTEM_PROMPT, f"Forbidden SOP leaked into PURE_SYSTEM_PROMPT: {forbidden}"
+    # Still defines all 5 atomic GUI primitives cleanly
+    for required in ("PINCH", "CLICK", "DRAG", "GRIPPER", "DONE"):
+        assert required in PURE_SYSTEM_PROMPT
+
+    # Verify holding_object=True during tcp_only servo calls probe_translation() instead of 4-DoF probe()!
+    env = SyntheticTabletopEnv(TabletopConfig(seed=11))
+    env.reset()
+    tracker = GroundTruthNoisyTracker(env, mode="fingertips", sigma_pix=0.0, seed=11)
+    prober = ActiveJacobianProber(dof=4)
+    calls = {"full": 0, "trans": 0}
+    orig_full = prober.probe
+    orig_trans = prober.probe_translation
+
+    def _spy_full(e, t, J_prev=None):
+        calls["full"] += 1
+        return orig_full(e, t, J_prev=J_prev)
+
+    def _spy_trans(e, t, J_prev, delta_trans=None):
+        calls["trans"] += 1
+        return orig_trans(e, t, J_prev, delta_trans=delta_trans)
+
+    prober.probe = _spy_full  # type: ignore[method-assign]
+    prober.probe_translation = _spy_trans  # type: ignore[method-assign]
+    J_true = env.true_jacobian_at_current_pose(dof=4, mode="fingertips")
+    # Corrupt J strongly so residual triggers reprobe
+    J_bad = J_true.copy()
+    J_bad[:, :3] *= 2.5
+    u_tgt = np.concatenate(env.project_point_both_views(env.ee_pos + np.array([0.08, 0.05, 0.0])))
+    servo = WeightedBroydenServo(
+        dof=4,
+        prober=prober,
+        config=BroydenServoConfig(max_servo_steps=15, reprobe_residual_thresh=0.35, reprobe_streak_thresh=2, max_reprobes_per_cmd=2),
+    )
+    yaw0 = float(env.ee_yaw)
+    servo.servo_to_target(env, tracker, J_bad, u_tgt, tcp_only=True, holding_object=True)
+    assert calls["full"] == 0, f"Holding tcp_only servo must NEVER call 4-DoF yaw probe, got {calls}"
+    assert calls["trans"] <= 1, f"Holding tcp_only servo capped at <=1 translation reprobe, got {calls}"
+    assert abs(float(env.ee_yaw) - yaw0) < 1e-9
+
+
+

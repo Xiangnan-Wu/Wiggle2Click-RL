@@ -373,16 +373,37 @@ class ActiveJacobianProber:
             steps.extend([self.config.delta_rot] * 3)
         return np.array(steps, dtype=np.float64)
 
-    def probe(self, env, tracker) -> tuple[np.ndarray, TrackingState]:
+    def probe(self, env, tracker, J_prev: Optional[np.ndarray] = None) -> tuple[np.ndarray, TrackingState]:
         """Run orthogonal micro-wiggles in free space and estimate J_0 in R^{m x d}.
 
         Uses central difference by default (+delta/2, -delta, +delta/2 -> returns exactly to start
         with zero net drift and cancels first-order perspective curvature bias).
+        When `J_prev` is provided (mid-episode re-probe), passes action hints to `tracker` and
+        preserves/fills occluded landmark rows instead of zeroing them out.
         """
         deltas = self.probe_step_vector()
         state0 = tracker.update(env.read_cameras())
         m = state0.pixels.shape[0]
-        J = np.zeros((m, self.dof), dtype=np.float64)
+        J = J_prev.copy() if (J_prev is not None and J_prev.shape == (m, self.dof)) else np.zeros((m, self.dof), dtype=np.float64)
+        has_prev = J_prev is not None and J_prev.shape == (m, self.dof)
+
+        def _hint(dx_cmd: np.ndarray, fb) -> None:
+            if has_prev and hasattr(tracker, "set_action_hint"):
+                dx_eff = fb.applied_delta if (fb is not None and fb.applied_delta is not None) else dx_cmd
+                tracker.set_action_hint(J=J, delta_x=dx_eff)
+
+        def _fill_occluded_trans(col_idx: int, vis_ok: np.ndarray) -> None:
+            if col_idx >= 3 or m not in (8, 12):
+                return
+            v2_off = 4 if m == 8 else 6
+            n_pts = 2 if m == 8 else 3
+            for v_off in (0, v2_off):
+                good_vals = [J[v_off + 2 * i:v_off + 2 * i + 2, col_idx] for i in range(n_pts) if vis_ok[v_off + 2 * i]]
+                if good_vals:
+                    mean_v = np.mean(np.asarray(good_vals), axis=0)
+                    for i in range(n_pts):
+                        if not vis_ok[v_off + 2 * i]:
+                            J[v_off + 2 * i:v_off + 2 * i + 2, col_idx] = mean_v
 
         for axis in range(self.dof):
             step_mag = deltas[axis]
@@ -392,11 +413,14 @@ class ActiveJacobianProber:
             if self.config.method == "central":
                 half = 0.5 * step_mag
                 fb_pos = env.move_delta(half * e_axis)
+                _hint(half * e_axis, fb_pos)
                 s_pos = self._read_settled(env, tracker)
                 fb_neg = env.move_delta(-step_mag * e_axis)
+                _hint(-step_mag * e_axis, fb_neg)
                 s_neg = self._read_settled(env, tracker)
                 # Return exactly to origin
-                env.move_delta(half * e_axis)
+                fb_ret = env.move_delta(half * e_axis)
+                _hint(half * e_axis, fb_ret)
                 state_last = self._read_settled(env, tracker)
 
                 # Use actual applied delta if available (handles clipped/compliant motion)
@@ -405,14 +429,22 @@ class ActiveJacobianProber:
                     denom = actual_span if abs(actual_span) > 1e-6 else step_mag
                 else:
                     denom = step_mag
-                J[:, axis] = (s_pos.pixels - s_neg.pixels) / denom
+                col = (s_pos.pixels - s_neg.pixels) / denom
+                vis_ok = np.minimum(s_pos.visibility, s_neg.visibility) > 0.2
+                if has_prev:
+                    J[vis_ok, axis] = col[vis_ok]
+                else:
+                    J[:, axis] = col
+                _fill_occluded_trans(axis, vis_ok)
                 state0 = state_last
             else:
                 # Forward difference (+delta then return -delta)
                 s_base = tracker.update(env.read_cameras())
                 fb_pos = env.move_delta(step_mag * e_axis)
+                _hint(step_mag * e_axis, fb_pos)
                 s_pos = self._read_settled(env, tracker)
-                env.move_delta(-step_mag * e_axis)
+                fb_ret = env.move_delta(-step_mag * e_axis)
+                _hint(-step_mag * e_axis, fb_ret)
                 state0 = self._read_settled(env, tracker)
 
                 denom = (
@@ -420,7 +452,13 @@ class ActiveJacobianProber:
                     if (fb_pos.applied_delta is not None and abs(fb_pos.applied_delta[axis]) > 1e-6)
                     else step_mag
                 )
-                J[:, axis] = (s_pos.pixels - s_base.pixels) / denom
+                col = (s_pos.pixels - s_base.pixels) / denom
+                vis_ok = np.minimum(s_pos.visibility, s_base.visibility) > 0.2
+                if has_prev:
+                    J[vis_ok, axis] = col[vis_ok]
+                else:
+                    J[:, axis] = col
+                _fill_occluded_trans(axis, vis_ok)
 
         return J, state0
 

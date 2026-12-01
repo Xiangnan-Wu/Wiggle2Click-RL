@@ -7,7 +7,7 @@ from typing import Optional
 import cv2
 import numpy as np
 
-from wiggle2click.geometry import extract_tcp_jacobian_4x3
+from wiggle2click.geometry import epipolar_consistency_check, extract_tcp_jacobian_4x3
 from wiggle2click.types import CameraBatch, TrackingState
 
 
@@ -1274,6 +1274,7 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
         max_mem_frames: int = 16,
         predictor=None,
         action_guided: bool = True,
+        rigid_3pt_guard: bool = True,
     ):
         self.checkpoint = checkpoint
         self.model_cfg = model_cfg
@@ -1282,6 +1283,7 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
         self.min_area_frac = float(min_area_frac)
         self.max_mem_frames = int(max_mem_frames)
         self.action_guided = bool(action_guided)
+        self.rigid_3pt_guard = bool(rigid_3pt_guard)
         self._pred = predictor
         self._stream1: Optional[_SingleViewSAM2Stream] = None
         self._stream2: Optional[_SingleViewSAM2Stream] = None
@@ -1313,10 +1315,14 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
         self._pending_du1: Optional[np.ndarray] = None       # (K, 2)
         self._pending_du2: Optional[np.ndarray] = None       # (K, 2)
         self._pending_rot_rad: float = 0.0
+        self._rigid_tcp_px: Optional[np.ndarray] = None      # (4,) consensus fingertip TCP [u1,v1,u2,v2]
+        self._rigid_tcp_vis: Optional[np.ndarray] = None     # (4,) consensus visibility
         # Telemetry counters for clean A/B diagnostics
         self.guided_reprompt_count: int = 0
         self.guided_recovered_count: int = 0
         self.guided_rejected_count: int = 0
+        self.rigid_collapse_blocked_count: int = 0
+        self.cross_view_audit_fixes: int = 0
 
     @staticmethod
     def load_shared_predictor(
@@ -1492,7 +1498,7 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
         gripper_width_m: Optional[float] = None,
         ema: bool = False,
     ) -> None:
-        """Estimate or gently EMA-refresh 3D rigid-hand lever arms `r_i = J_tcp^+ (u_i - u_tcp)` (zero calibration!)."""
+        """Estimate or strictly rigid-guarded EMA-refresh 3D hand lever arms `r_i = J_tcp^+ (u_i - u_tcp)`."""
         k = self._n_kpts
         if k < 2:
             return
@@ -1502,18 +1508,63 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
         levers = np.zeros((k, 3), dtype=np.float64)
         for i in range(k):
             u_i = np.concatenate([pts1[i], pts2[i]])
-            r_i = np.linalg.lstsq(J_tcp, u_i - u_tcp, rcond=None)[0]
+            du_i = u_i - u_tcp
+            if self.rigid_3pt_guard and i >= 2:
+                # Strict cross-view SVD epipolar check on W-to-TCP vector before touching rigid levers
+                epi_w = epipolar_consistency_check(
+                    J_tcp, du_i, tau_epi=(0.14 if ema else 0.32), min_disp_pixels=6.0, min_abs_epi_px=(8.0 if ema else 16.0)
+                )
+                if not epi_w.is_consistent:
+                    return
+            r_i = np.linalg.lstsq(J_tcp, du_i, rcond=None)[0]
             rn = float(np.linalg.norm(r_i))
             max_r = 0.12 if i < 2 else 0.22
             if rn > max_r or (i >= 2 and rn < 0.018):
                 return
             levers[i] = r_i
 
+        # Enforce exact parallel-jaw symmetry r_L = -r_R
+        lr_cand = levers[1] - levers[0]
+        levers[0] = -0.5 * lr_cand
+        levers[1] = +0.5 * lr_cand
+
         if (not ema) or self._lever_3d is None or self._init_lever_norms is None:
             self._lever_3d = levers
             self._init_lever_norms = np.linalg.norm(levers, axis=1)
+        elif self.rigid_3pt_guard:
+            # Strict rigid-body invariants: NEVER allow slow single-view drift to flatten or invert r_W!
+            new_norms = np.linalg.norm(levers, axis=1)
+            for i in range(k):
+                n0 = float(self._init_lever_norms[i])
+                if i >= 2 and n0 > 0.015:
+                    if not (0.80 * n0 <= float(new_norms[i]) <= 1.20 * n0):
+                        return
+                    r_old = self._lever_3d[i]
+                    ro_n = float(np.linalg.norm(r_old))
+                    if ro_n > 1e-6 and float(new_norms[i]) > 1e-6:
+                        cos_sim = float(np.dot(r_old, levers[i]) / (ro_n * float(new_norms[i])))
+                        if cos_sim < 0.965:  # > ~15 deg deviation from rotation-propagated rigid wrist!
+                            return
+                elif i < 2 and n0 > 0.015 and self._last_grip_w_m is None:
+                    if not (0.65 * n0 <= float(new_norms[i]) <= 1.35 * n0):
+                        return
+            # Very gentle 5% drift correction + re-project onto exact calibrated physical rigid lengths!
+            blended = 0.95 * self._lever_3d + 0.05 * levers
+            for i in range(2, k):
+                n0 = float(self._init_lever_norms[i])
+                bn = float(np.linalg.norm(blended[i]))
+                if n0 > 0.015 and bn > 1e-6:
+                    blended[i] = blended[i] * (n0 / bn)
+            lr_b = blended[1] - blended[0]
+            lr_bn = float(np.linalg.norm(lr_b))
+            if lr_bn > 1e-6:
+                half_w = 0.5 * float(np.clip(self._last_grip_w_m, 0.006, 0.10)) if self._last_grip_w_m is not None else 0.5 * lr_bn
+                ja = lr_b / lr_bn
+                blended[0] = -half_w * ja
+                blended[1] = +half_w * ja
+            self._lever_3d = blended
         else:
-            # Only blend when rigid lever norms stay within ±35% of t=0 calibrated physical scale
+            # Legacy v9.6/v9.7 behavior when rigid_3pt_guard=False
             new_norms = np.linalg.norm(levers, axis=1)
             for i in range(k):
                 n0 = float(self._init_lever_norms[i])
@@ -1748,7 +1799,8 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
             ia = float(init_areas[i])
             min_frac = 0.08 if (ia >= 800.0 and float(scores[i]) >= 0.78) else self.min_area_frac
             min_area = max(20, int(round(min_frac * ia)))
-            max_area = max(480, int(round(2.6 * ia)))
+            max_mult = 2.1 if (self.rigid_3pt_guard and i >= 2) else 2.6
+            max_area = max(480, int(round(max_mult * ia)))
             du_i = du_pred[i] if du_pred is not None else None
             pred_i = pred_pts[i] if pred_pts is not None else None
             du_mag = float(np.linalg.norm(du_i)) if du_i is not None else 0.0
@@ -1805,6 +1857,39 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
                     e0 = float(np.linalg.norm(pts[0] - pred_pts[0]))
                     e1 = float(np.linalg.norm(pts[1] - pred_pts[1]))
                     vis[0 if e0 >= e1 else 1] = 0.0
+
+        # Rigid 3-Point L/R <-> W Anti-Collapse, Anti-Inversion & Mask-Exclusion Gate (v9.8):
+        # Blocks fingertips L/R from climbing onto the silver palm W (or palm W bleeding down onto bowl/fingers).
+        if self.rigid_3pt_guard and k >= 3 and pred_pts is not None and vis[2] > 0.05:
+            mh, mw = masks[2].shape[:2]
+            for i in (0, 1):
+                if vis[i] <= 0.05 or vis[2] <= 0.05:
+                    continue
+                dw_pred = pred_pts[i] - pred_pts[2]
+                n_pred = float(np.linalg.norm(dw_pred))
+                dw_obs = pts[i] - pts[2]
+                n_obs = float(np.linalg.norm(dw_obs))
+                collapsed = (n_pred >= 14.0) and (n_obs < 0.42 * n_pred)
+                inverted = (
+                    (n_pred >= 14.0)
+                    and (n_obs >= 3.0)
+                    and (float(np.dot(dw_obs, dw_pred)) / (n_obs * n_pred) < 0.15)
+                )
+                ix = int(np.clip(round(float(pts[i, 0])), 0, mw - 1))
+                iy = int(np.clip(round(float(pts[i, 1])), 0, mh - 1))
+                inside_w = (n_pred >= 12.0) and bool(masks[2][iy, ix])
+                inter_w = int(np.count_nonzero(masks[i] & masks[2]))
+                union_w = int(np.count_nonzero(masks[i] | masks[2]))
+                overlap_w = (n_pred >= 12.0) and (union_w > 0) and ((float(inter_w) / float(union_w)) > 0.30)
+                if collapsed or inverted or inside_w or overlap_w:
+                    had_bleed = True
+                    self.rigid_collapse_blocked_count += 1
+                    e_i = float(np.linalg.norm(pts[i] - pred_pts[i]))
+                    e_w = float(np.linalg.norm(pts[2] - pred_pts[2]))
+                    if e_w > 1.35 * e_i + 6.0:
+                        vis[2] = 0.0
+                    else:
+                        vis[i] = 0.0
 
         # Pure-2D Rigid-Hand Pairwise Distance Gate (kills spurious re-detections far from the hand, e.g. elbow)
         if k >= 2:
@@ -1883,12 +1968,41 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
 
         # Pass 2: selectively re-prompt ONLY drifted/occluded landmarks inside SAM 2.1's memory-conditioned decoder!
         h_img, w_img = img_rgb.shape[:2]
-        pos_pts: dict[int, np.ndarray] = {}
-        neg_lists: dict[int, list[np.ndarray]] = {}
         pred_tcp = 0.5 * (pred_pts[0] + pred_pts[1]) if k >= 2 else pred_pts[0]
         jaw_px = float(np.linalg.norm(pred_pts[0] - pred_pts[1])) if k >= 2 else 0.0
 
+        # True self-occlusion guard (v9.8): if a fingertip's kinematic prediction lies directly inside
+        # the healthy palm mask W (or < 10 px from W), it is physically hidden behind the palm from this
+        # camera — commit native `-10.0` no_obj_ptr occlusion instead of hallucinating a fake tip on W!
+        pre_suppressed_ids: list[int] = []
+        prompt_ids: list[int] = []
         for i in bad_ids:
+            if self.rigid_3pt_guard and k >= 3 and i < 2 and vis[2] > 0.25:
+                px_p = int(np.clip(round(float(pred_pts[i, 0])), 0, w_img - 1))
+                py_p = int(np.clip(round(float(pred_pts[i, 1])), 0, h_img - 1))
+                in_w_mask = bool(m1[2][py_p, px_p])
+                too_close_w = float(np.linalg.norm(pred_pts[i] - pts[2])) < 10.0
+                if in_w_mask or too_close_w:
+                    pre_suppressed_ids.append(i)
+                    self.guided_rejected_count += 1
+                    continue
+            prompt_ids.append(i)
+
+        if not prompt_ids:
+            stream.commit_guided_output(
+                vf,
+                fs,
+                cur1,
+                None,
+                recovered_ids=[],
+                suppressed_ids=pre_suppressed_ids,
+            )
+            return pts, vis, m1, False
+
+        pos_pts: dict[int, np.ndarray] = {}
+        neg_lists: dict[int, list[np.ndarray]] = {}
+
+        for i in prompt_ids:
             du_i = du_pred[i] if du_pred is not None else None
             p_pos = self._motion_snap_point(pred_pts[i], prev_img, img_rgb, du_i)
             pos_pts[i] = p_pos
@@ -1900,26 +2014,35 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
                 sib = pts[j] if vis[j] > 0.20 else pred_pts[j]
                 if float(np.linalg.norm(sib - p_pos)) >= 8.0:
                     negs.append(np.clip(sib, [2.0, 2.0], [w_img - 3.0, h_img - 3.0]))
-            # 2) Drifted/bled Pass-1 blob centroid (explicitly suppresses black bowl / elbow!)
+            # 2) Drifted/bled Pass-1 blob centroid (explicitly suppresses black bowl / elbow / palm latch!)
             if raw_c1[i] is not None and float(np.linalg.norm(raw_c1[i] - p_pos)) >= 18.0:
                 negs.append(np.clip(raw_c1[i], [2.0, 2.0], [w_img - 3.0, h_img - 3.0]))
-            # 3) Outer forearm / outer air geometric guard (identical to t=0 init)
+            # 3) Outer forearm / held-object / palm-edge geometric guard
             if i >= 2 and k >= 3:
                 w_vec = p_pos - pred_tcp
                 if float(np.linalg.norm(w_vec)) >= 6.0:
                     negs.append(np.clip(p_pos + 1.35 * w_vec, [2.0, 2.0], [w_img - 3.0, h_img - 3.0]))
-            elif i < 2 and jaw_px >= 14.0:
-                f_vec = p_pos - pred_tcp
-                if float(np.linalg.norm(f_vec)) >= 5.0:
-                    negs.append(np.clip(p_pos + 1.15 * f_vec, [2.0, 2.0], [w_img - 3.0, h_img - 3.0]))
+                    if self.rigid_3pt_guard:
+                        # Suppress downward bleed of palm W onto fingertips / held silver bowl
+                        negs.append(np.clip(pred_tcp - 0.55 * w_vec, [2.0, 2.0], [w_img - 3.0, h_img - 3.0]))
+            elif i < 2:
+                if jaw_px >= 14.0:
+                    f_vec = p_pos - pred_tcp
+                    if float(np.linalg.norm(f_vec)) >= 5.0:
+                        negs.append(np.clip(p_pos + 1.15 * f_vec, [2.0, 2.0], [w_img - 3.0, h_img - 3.0]))
+                if self.rigid_3pt_guard and k >= 3 and vis[2] > 0.20:
+                    # Suppress upper palm edge so L/R never re-attach onto W
+                    w_up = pts[2] - 0.35 * (p_pos - pts[2])
+                    if float(np.linalg.norm(w_up - p_pos)) >= 10.0:
+                        negs.append(np.clip(w_up, [2.0, 2.0], [w_img - 3.0, h_img - 3.0]))
             neg_lists[i] = negs
 
         pt_in = stream.build_point_inputs(pos_pts, neg_lists)
         cur2 = stream.run_track_step(vf, vpe, fs, point_inputs=pt_in, run_mem_encoder=False)
         m2, sc2 = stream._decode(cur2)
-        self.guided_reprompt_count += len(bad_ids)
+        self.guided_reprompt_count += len(prompt_ids)
 
-        # Verify Pass-2 masks for bad_ids against the same kinematic + area + rigid-hand checks
+        # Verify Pass-2 masks for prompt_ids against the same kinematic + area + rigid-hand checks
         # (slightly gentler score floor 0.45 during large-rotation re-acquisition).
         pts2, vis2, _, _ = self._extract_view_state(
             m2,
@@ -1938,15 +2061,29 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
 
         masks_final = m1.copy()
         recovered_ids: list[int] = []
-        suppressed_ids: list[int] = []
-        for i in bad_ids:
+        suppressed_ids: list[int] = list(pre_suppressed_ids)
+        for i in prompt_ids:
             if vis2[i] > 0.05:
-                # Also ensure newly recovered point respects pairwise rigid distance with already-healthy siblings!
+                # Ensure newly recovered point respects pairwise rigid distance AND L/R <-> W separation!
                 pair_ok = True
                 for j in range(k):
                     if j != i and vis[j] > 0.05 and float(np.linalg.norm(pts2[i] - pts[j])) > max_pair[i, j]:
                         pair_ok = False
                         break
+                if pair_ok and self.rigid_3pt_guard and k >= 3 and i < 2 and vis[2] > 0.05:
+                    dw_pred = pred_pts[i] - pred_pts[2]
+                    n_pred = float(np.linalg.norm(dw_pred))
+                    dw_obs = pts2[i] - pts[2]
+                    n_obs = float(np.linalg.norm(dw_obs))
+                    ix = int(np.clip(round(float(pts2[i, 0])), 0, w_img - 1))
+                    iy = int(np.clip(round(float(pts2[i, 1])), 0, h_img - 1))
+                    if n_pred >= 14.0 and (
+                        n_obs < 0.42 * n_pred
+                        or (n_obs >= 3.0 and float(np.dot(dw_obs, dw_pred)) / (n_obs * n_pred) < 0.15)
+                        or bool(m1[2][iy, ix])
+                    ):
+                        pair_ok = False
+                        self.rigid_collapse_blocked_count += 1
                 if pair_ok:
                     pts[i] = pts2[i]
                     vis[i] = float(np.clip(sc2[i], 0.30, 1.0))
@@ -2028,11 +2165,137 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
         self._pending_du1 = None
         self._pending_du2 = None
         self._pending_rot_rad = 0.0
+        self._rigid_tcp_px = None
+        self._rigid_tcp_vis = None
         return self._pack()
 
     def push_frame(self, batch: CameraBatch) -> None:
         """No-op for SAM 2.1: online object-mask tracking steps directly per servo tick without substep buffering."""
         return
+
+    def _cross_view_audit_and_consensus(
+        self,
+        pts1: np.ndarray,
+        vis1: np.ndarray,
+        m1: np.ndarray,
+        pts2: np.ndarray,
+        vis2: np.ndarray,
+        m2: np.ndarray,
+        pred1: Optional[np.ndarray],
+        pred2: Optional[np.ndarray],
+    ) -> tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+        """Cross-view SVD epipolar self-audit + 6-measurement rigid-hand consensus TCP (v9.8).
+
+        1. Verifies that the observed palm-to-TCP vector `(u_W - u_tcp)` across View 1 and View 2
+           satisfies the zero-calibration SVD epipolar constraint of `J_tcp`. If one view suffers
+           single-view collapse/inversion (e.g. L/R climbing onto palm W), rejects the corrupted
+           landmark(s) in that view before they can pollute `u_tcp` or downstream epipolar checks.
+        2. Computes the lever-corrected consensus fingertip TCP `u_tcp_v = sum_i w_i (u_i - J_tcp r_i)`
+           across all healthy visible landmarks per view — so even when both fingertips L/R are
+           physically occluded behind the palm/bowl in one camera, healthy W anchors the exact
+           fingertip TCP with zero vertical offset and zero discontinuity!
+        """
+        if (not self.rigid_3pt_guard) or (self._last_J_tcp is None) or (self._lever_3d is None):
+            return None, None
+        J_tcp = self._last_J_tcp
+        levers = self._lever_3d
+        k = self._n_kpts
+
+        # Step 1: Cross-view epipolar audit on W-to-TCP (requires k >= 3)
+        if k >= 3:
+            dw_pred4 = J_tcp @ levers[2]
+            dw_pred = (dw_pred4[0:2], dw_pred4[2:4])
+
+            def _view_tip_tcp(pts_v: np.ndarray, vis_v: np.ndarray, v_idx: int) -> Optional[np.ndarray]:
+                sl = slice(0, 2) if v_idx == 0 else slice(2, 4)
+                tips = [pts_v[i] - (J_tcp @ levers[i])[sl] for i in (0, 1) if vis_v[i] > 0.20]
+                if not tips:
+                    return None
+                return np.mean(np.asarray(tips), axis=0)
+
+            tip1 = _view_tip_tcp(pts1, vis1, 0)
+            tip2 = _view_tip_tcp(pts2, vis2, 1)
+            if tip1 is not None and tip2 is not None and vis1[2] > 0.20 and vis2[2] > 0.20:
+                dw_obs1 = pts1[2] - tip1
+                dw_obs2 = pts2[2] - tip2
+                dw_obs4 = np.concatenate([dw_obs1, dw_obs2])
+                epi = epipolar_consistency_check(J_tcp, dw_obs4, tau_epi=0.28, min_disp_pixels=10.0, min_abs_epi_px=14.0)
+                err1 = float(np.linalg.norm(dw_obs1 - dw_pred[0]))
+                err2 = float(np.linalg.norm(dw_obs2 - dw_pred[1]))
+                if (not epi.is_consistent) or max(err1, err2) > 26.0:
+                    bad_views: list[int] = []
+                    if err1 > max(16.0, 1.5 * err2):
+                        bad_views.append(0)
+                    elif err2 > max(16.0, 1.5 * err1):
+                        bad_views.append(1)
+                    elif max(err1, err2) > 26.0:
+                        bad_views.append(0 if err1 >= err2 else 1)
+                    for bv in bad_views:
+                        pts_b = pts1 if bv == 0 else pts2
+                        vis_b = vis1 if bv == 0 else vis2
+                        m_b = m1 if bv == 0 else m2
+                        pr_b = pred1 if bv == 0 else pred2
+                        # Decide whether W drifted or L/R drifted
+                        w_culprit = False
+                        if pr_b is not None:
+                            tip_errs = [float(np.linalg.norm(pts_b[i] - pr_b[i])) for i in (0, 1) if vis_b[i] > 0.20]
+                            e_tips = float(np.mean(tip_errs)) if tip_errs else 999.0
+                            e_w = float(np.linalg.norm(pts_b[2] - pr_b[2]))
+                            w_culprit = e_w > 1.35 * e_tips + 6.0
+                        else:
+                            # Without pred, check if tips collapsed into W mask
+                            mh, mw = m_b[2].shape[:2]
+                            any_in_w = any(
+                                vis_b[i] > 0.20 and bool(m_b[2][
+                                    int(np.clip(round(float(pts_b[i, 1])), 0, mh - 1)),
+                                    int(np.clip(round(float(pts_b[i, 0])), 0, mw - 1)),
+                                ])
+                                for i in (0, 1)
+                            )
+                            w_culprit = not any_in_w and (float(np.linalg.norm(dw_obs1 if bv == 0 else dw_obs2)) > 1.45 * float(np.linalg.norm(dw_pred[bv])))
+                        if w_culprit:
+                            vis_b[2] = 0.0
+                        else:
+                            vis_b[0] = 0.0
+                            vis_b[1] = 0.0
+                        self.cross_view_audit_fixes += 1
+
+        # Step 2: Per-view rigid-hand consensus TCP from all healthy visible landmarks
+        tcp_out = np.zeros(4, dtype=np.float64)
+        vis_out = np.zeros(4, dtype=np.float64)
+        for v_idx, (pts_v, vis_v) in enumerate(((pts1, vis1), (pts2, vis2))):
+            sl = slice(0, 2) if v_idx == 0 else slice(2, 4)
+            ids = [i for i in range(k) if vis_v[i] > 0.20]
+            if not ids:
+                tcp_out[sl] = 0.5 * (pts_v[0] + pts_v[1]) if k >= 2 else pts_v[0]
+                vis_out[sl] = 0.0
+                continue
+            votes = {i: pts_v[i] - (J_tcp @ levers[i])[sl] for i in ids}
+            # 3-landmark outlier rejection: if 2 landmarks agree closely (<= 14px) and 1 disagrees (> 20px), drop outlier
+            if len(ids) == 3:
+                d01 = float(np.linalg.norm(votes[0] - votes[1]))
+                d02 = float(np.linalg.norm(votes[0] - votes[2]))
+                d12 = float(np.linalg.norm(votes[1] - votes[2]))
+                outlier: Optional[int] = None
+                if d01 <= 14.0 and d02 > 20.0 and d12 > 20.0:
+                    outlier = 2
+                elif d02 <= 14.0 and d01 > 20.0 and d12 > 20.0:
+                    outlier = 1
+                elif d12 <= 14.0 and d01 > 20.0 and d02 > 20.0:
+                    outlier = 0
+                if outlier is not None:
+                    vis_v[outlier] = 0.0
+                    ids = [i for i in ids if i != outlier]
+                    self.cross_view_audit_fixes += 1
+
+            # Weight fingertips and healthy W smoothly (if both L & R are healthy, they naturally dominate 2:1)
+            w_arr = np.array([float(vis_v[i]) for i in ids], dtype=np.float64)
+            v_arr = np.asarray([votes[i] for i in ids], dtype=np.float64)
+            tcp_out[sl] = np.average(v_arr, axis=0, weights=w_arr)
+            # Use max healthy landmark visibility so W cleanly carries stereo depth when L/R are occluded
+            tv = float(np.max(w_arr))
+            vis_out[sl] = tv
+        return tcp_out, vis_out
 
     def update(self, batch: CameraBatch) -> TrackingState:
         assert self._stream1 is not None and self._stream2 is not None
@@ -2082,18 +2345,37 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
             du2,
         )
 
+        # Cross-view SVD epipolar audit + rigid-hand consensus TCP (v9.8)
+        self._rigid_tcp_px, self._rigid_tcp_vis = self._cross_view_audit_and_consensus(
+            pts1, vis1, m1, pts2, vis2, m2, pred1, pred2
+        )
+
         self._last_pts1, self._last_vis1, self.last_masks1 = pts1, vis1, m1
         self._last_pts2, self._last_vis2, self.last_masks2 = pts2, vis2, m2
 
-        # Maintain continuous kinematic anchor `_kin_pts` even across occluded frames
+        # Maintain drift-free kinematic anchor `_kin_pts` even across long occlusions:
+        # if a landmark is occluded while rigid consensus TCP is healthy (e.g. from palm W),
+        # lock `_kin_pts[i]` directly to `rigid_tcp + J_tcp @ r_i` instead of open-loop prediction!
         if self._kin_pts1 is not None and self._kin_pts2 is not None:
+            have_rig = (
+                self.rigid_3pt_guard
+                and self._rigid_tcp_px is not None
+                and self._rigid_tcp_vis is not None
+                and self._last_J_tcp is not None
+                and self._lever_3d is not None
+            )
             for i in range(self._n_kpts):
                 if vis1[i] >= 0.25:
                     self._kin_pts1[i] = pts1[i]
+                elif have_rig and float(self._rigid_tcp_vis[0]) >= 0.20:
+                    self._kin_pts1[i] = self._rigid_tcp_px[0:2] + (self._last_J_tcp @ self._lever_3d[i])[0:2]
                 elif pred1 is not None:
                     self._kin_pts1[i] = pred1[i]
+
                 if vis2[i] >= 0.25:
                     self._kin_pts2[i] = pts2[i]
+                elif have_rig and float(self._rigid_tcp_vis[2]) >= 0.20:
+                    self._kin_pts2[i] = self._rigid_tcp_px[2:4] + (self._last_J_tcp @ self._lever_3d[i])[2:4]
                 elif pred2 is not None:
                     self._kin_pts2[i] = pred2[i]
 
@@ -2113,7 +2395,12 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
         v1 = np.clip(self._last_vis1, 0.0, 1.0)
         v2 = np.clip(self._last_vis2, 0.0, 1.0)
         vis = np.concatenate([np.repeat(v1, 2), np.repeat(v2, 2)])
-        return TrackingState(pixels=pixels.astype(np.float64), visibility=vis.astype(np.float64))
+        return TrackingState(
+            pixels=pixels.astype(np.float64),
+            visibility=vis.astype(np.float64),
+            rigid_tcp_pixels=(None if self._rigid_tcp_px is None else self._rigid_tcp_px.copy()),
+            rigid_tcp_visibility=(None if self._rigid_tcp_vis is None else self._rigid_tcp_vis.copy()),
+        )
 
 
 class GroundTruthNoisyTracker(BaseMultiViewTracker):
