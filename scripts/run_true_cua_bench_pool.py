@@ -122,8 +122,9 @@ def enforce_task_fail_video_cap(
 
 def render_markdown_report(summary: dict) -> str:
     """Render a concise, publication-ready BENCHMARK_REPORT.md."""
+    ver = summary.get("version", "v9.7-placement-fixes")
     lines = [
-        "# LIBERO 4-Suite 1,000-Episode Benchmark Report — True Multi-Turn CUA (`v9.3-hold-reanchor`)",
+        f"# LIBERO 4-Suite 1,000-Episode Benchmark Report — True Multi-Turn CUA (`{ver}`)",
         "",
         f"- **Updated**: `{summary['updated_at']}`",
         f"- **Progress**: **{summary['completed']} / {summary['expected_total']}** "
@@ -169,7 +170,13 @@ def render_markdown_report(summary: dict) -> str:
     return "\n".join(lines)
 
 
-def aggregate_report(out_dir: Path, suites: list[str], n_tasks: int, n_trials: int) -> dict:
+def aggregate_report(
+    out_dir: Path,
+    suites: list[str],
+    n_tasks: int,
+    n_trials: int,
+    version: str = "v9.7-placement-fixes",
+) -> dict:
     """Compute exact per-suite & per-task success rates + timing + video audit."""
     try:
         disk_free_gb = round(shutil.disk_usage(out_dir).free / (1024.0 ** 3), 2)
@@ -178,7 +185,7 @@ def aggregate_report(out_dir: Path, suites: list[str], n_tasks: int, n_trials: i
 
     summary: dict = {
         "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "version": "v9.3_hold_reanchor",
+        "version": version,
         "mode": "true_multiturn_cua_zero_hack",
         "expected_total": len(suites) * n_tasks * n_trials,
         "completed": 0,
@@ -374,7 +381,7 @@ def run_worker(args: argparse.Namespace) -> None:
             tb = traceback.format_exc(limit=8)
             res = {
                 "mode": "true_multiturn_cua_zero_hack",
-                "pinch_experiment": "v9.3_hold_reanchor",
+                "pinch_experiment": args.version,
                 "suite": s,
                 "task_id": tid,
                 "trial": tr,
@@ -410,12 +417,12 @@ def run_worker(args: argparse.Namespace) -> None:
         )
         if done_cnt % 2 == 0:
             try:
-                aggregate_report(out_dir, DEFAULT_SUITES, 10, args.n_trials)
+                aggregate_report(out_dir, DEFAULT_SUITES, 10, args.n_trials, version=args.version)
             except Exception:
                 pass
 
     try:
-        aggregate_report(out_dir, DEFAULT_SUITES, 10, args.n_trials)
+        aggregate_report(out_dir, DEFAULT_SUITES, 10, args.n_trials, version=args.version)
     except Exception:
         pass
 
@@ -435,6 +442,7 @@ def main() -> None:
     p_work.add_argument("--out-dir", required=True)
     p_work.add_argument("--base-url", required=True)
     p_work.add_argument("--model", default="qwen35-9b")
+    p_work.add_argument("--version", default="v9.7-placement-fixes")
     p_work.add_argument("--sam2-ckpt", default="/home/wxn/cgvm_pilot_20261030/weights/sam2.1_hiera_large.pt")
     p_work.add_argument("--n-trials", type=int, default=25)
     p_work.add_argument("--max-turns", type=int, default=12)
@@ -449,6 +457,7 @@ def main() -> None:
     p_rep = sub.add_parser("report")
     p_rep.add_argument("--out-dir", required=True)
     p_rep.add_argument("--n-trials", type=int, default=25)
+    p_rep.add_argument("--version", default="v9.7-placement-fixes")
 
     args = parser.parse_args()
     out_dir = Path(args.out_dir)
@@ -462,7 +471,7 @@ def main() -> None:
     elif args.cmd == "worker":
         run_worker(args)
     elif args.cmd == "report":
-        rep = aggregate_report(out_dir, DEFAULT_SUITES, 10, args.n_trials)
+        rep = aggregate_report(out_dir, DEFAULT_SUITES, 10, args.n_trials, version=args.version)
         print(json.dumps(rep, indent=2, ensure_ascii=False), flush=True)
 
 
