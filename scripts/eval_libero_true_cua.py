@@ -506,7 +506,7 @@ def run_true_cua_episode(
 
         res = {
             "mode": "true_multiturn_cua_zero_hack",
-            "pinch_experiment": "v9.6_action_guided_sam2",
+            "pinch_experiment": "v9.7_placement_fixes",
             "suite": suite_name,
             "task_id": task_id,
             "trial": trial,

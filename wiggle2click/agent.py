@@ -245,7 +245,8 @@ class WiggleToClickAgent:
             return base_hover
         assert self.state is not None
         d_curr = np.linalg.lstsq(J_tcp, self.state.tcp_pixels() - u_target_raw, rcond=None)[0]
-        clearance_z = max(base_hover, self._held_height_m + 0.5 * max(0.0, dest_height_m))
+        # Account for both the held object hanging below TCP and container rim sitting ~0.5*dest_height above bbox center
+        clearance_z = max(base_hover, self._held_height_m + 0.65 * max(0.0, dest_height_m) + 0.03)
         return float(max(clearance_z, float(d_curr[2])))
 
     def _measure_held_object_offset_xy(
@@ -474,16 +475,37 @@ class WiggleToClickAgent:
 
         if cmd.action == "gripper":
             assert cmd.gripper_state is not None
+            was_holding_before = self._is_holding_object(env)
             self._emit_target(f"GRIPPER {cmd.gripper_state.upper()}", None, None)
             self._gripper_cmd_state = cmd.gripper_state
             fb = env.set_gripper(cmd.gripper_state)
             if hasattr(self.tracker, "set_action_hint"):
                 self.tracker.set_action_hint(J=self.J, gripper_width_m=fb.gripper_width_m)
             self.state = self.tracker.update(env.read_cameras())
+            retract_note = ""
             if cmd.gripper_state == "open":
                 self._held_height_m = 0.0
                 self._held_target_desc = None
                 self._held_span_px = 0.0
+                # Clean post-release disengage: back off 6 cm straight along wrist axis +w_curr so open fingers
+                # cleanly clear the released object/rim and let it settle unobstructed for visual verification.
+                if was_holding_before:
+                    J_tcp_rel = extract_tcp_jacobian_4x3(self.J)
+                    w_rel = self._current_wrist_axis_3d(J_tcp_rel)
+                    retract_m = 0.06
+                    n_ret = 3
+                    d_step_3 = (retract_m / float(n_ret)) * w_rel
+                    d_step = np.zeros(self.config.dof, dtype=np.float64)
+                    d_step[:3] = d_step_3
+                    for _ in range(n_ret):
+                        fb_ret = env.move_delta(d_step)
+                        if hasattr(self.tracker, "set_action_hint"):
+                            self.tracker.set_action_hint(
+                                J=self.J,
+                                delta_x=(fb_ret.applied_delta if fb_ret.applied_delta is not None else d_step),
+                            )
+                        self.state = self.tracker.update(env.read_cameras())
+                    retract_note = " Retracted 6 cm clear of released object."
             else:
                 holding_ok = self._is_holding_object(env)
                 self._held_height_m = self._last_pinch_height_m if holding_ok else 0.0
@@ -509,7 +531,7 @@ class WiggleToClickAgent:
                     steps_taken=1,
                     final_pixel_error=0.0,
                     reprobe_count=0,
-                    message=f"Gripper set to {cmd.gripper_state}{gap_str}.",
+                    message=f"Gripper set to {cmd.gripper_state}{gap_str}.{retract_note}",
                 ),
                 None,
                 None,
@@ -686,47 +708,53 @@ class WiggleToClickAgent:
                 moved_to_target = True
             elif cmd.approach == "top" and self.config.hover_meters > 0.0 and not is_cur_tgt:
                 hover_z = self._safe_hover_z(env, J_tcp, u_target_raw, z_off_m, dest_height_m=dest_height_m)
-                # Stage 1: Lift straight up to self-measured hover_z before lateral transit when carrying an object
-                if self._is_holding_object(env):
+                is_holding_now = self._is_holding_object(env)
+                already_over_dest = False
+                if is_holding_now:
                     u_curr4 = self.state.tcp_pixels()
                     d_curr = np.linalg.lstsq(J_tcp, u_curr4 - u_target_raw, rcond=None)[0]
-                    dz_need = self._clamp_vertical_lift(
-                        u_curr4, J_tcp[:, 2], hover_z - float(d_curr[2]), batch.shape1, batch.shape2
-                    )
-                    if dz_need > 0.02:
-                        u_lift = u_curr4 + dz_need * J_tcp[:, 2]
-                        self._emit_target("CLICK CARRY LIFT", u_lift, cmd.grounding_info)
-                        self.J, self.state, lift_out = self.servo.servo_to_target(
-                            env, self.tracker, self.J, u_lift, tcp_only=True
+                    # If already positioned horizontally over destination (<= 4.5 cm) and above it,
+                    # skip redundant lift-away/re-hover so vertical placement adjustments don't bounce!
+                    already_over_dest = (float(np.linalg.norm(d_curr[:2])) < 0.045) and (float(d_curr[2]) >= -0.02)
+                    if not already_over_dest:
+                        dz_need = self._clamp_vertical_lift(
+                            u_curr4, J_tcp[:, 2], hover_z - float(d_curr[2]), batch.shape1, batch.shape2
                         )
-                        total_steps += lift_out.steps_taken
-                        total_reprobes += lift_out.reprobe_count
-                        J_tcp = extract_tcp_jacobian_4x3(self.J)
+                        if dz_need > 0.02:
+                            u_lift = u_curr4 + dz_need * J_tcp[:, 2]
+                            self._emit_target("CLICK CARRY LIFT", u_lift, cmd.grounding_info)
+                            self.J, self.state, lift_out = self.servo.servo_to_target(
+                                env, self.tracker, self.J, u_lift, tcp_only=True
+                            )
+                            total_steps += lift_out.steps_taken
+                            total_reprobes += lift_out.reprobe_count
+                            J_tcp = extract_tcp_jacobian_4x3(self.J)
                 # Stage 2: Transit laterally above target at hover_z (clamped in-frame)
-                hover_z_vis = self._clamp_vertical_lift(
-                    u_target_raw, J_tcp[:, 2], hover_z, batch.shape1, batch.shape2
-                )
-                if z_off_m < hover_z_vis - 0.02:
-                    u_hover = u_target_raw + hover_z_vis * J_tcp[:, 2]
-                    self._emit_target("CLICK HOVER ALIGN", u_hover, cmd.grounding_info)
-                    self.J, self.state, hover_out = self.servo.servo_to_target(
-                        env, self.tracker, self.J, u_hover, tcp_only=True
+                if not already_over_dest:
+                    hover_z_vis = self._clamp_vertical_lift(
+                        u_target_raw, J_tcp[:, 2], hover_z, batch.shape1, batch.shape2
                     )
-                    total_steps += hover_out.steps_taken
-                    total_reprobes += hover_out.reprobe_count
-                    J_tcp = extract_tcp_jacobian_4x3(self.J)
-                    did_hover = True
-                elif self._is_holding_object(env) and cmd.target is not None:
-                    # Target itself is already at/above hover_z -> move above target first before visual held-obj check
-                    u_target_tcp = u_target_raw + z_off_m * J_tcp[:, 2]
-                    self._emit_target("CLICK MOVE ALIGN", u_target_tcp, cmd.grounding_info)
-                    self.J, self.state, outcome = self.servo.servo_to_target(
-                        env, self.tracker, self.J, u_target_tcp, tcp_only=True
-                    )
-                    total_steps += outcome.steps_taken
-                    total_reprobes += outcome.reprobe_count
-                    J_tcp = extract_tcp_jacobian_4x3(self.J)
-                    moved_to_target = True
+                    if z_off_m < hover_z_vis - 0.02:
+                        u_hover = u_target_raw + hover_z_vis * J_tcp[:, 2]
+                        self._emit_target("CLICK HOVER ALIGN", u_hover, cmd.grounding_info)
+                        self.J, self.state, hover_out = self.servo.servo_to_target(
+                            env, self.tracker, self.J, u_hover, tcp_only=True
+                        )
+                        total_steps += hover_out.steps_taken
+                        total_reprobes += hover_out.reprobe_count
+                        J_tcp = extract_tcp_jacobian_4x3(self.J)
+                        did_hover = True
+                    elif is_holding_now and cmd.target is not None:
+                        # Target itself is already at/above hover_z -> move above target first before visual held-obj check
+                        u_target_tcp = u_target_raw + z_off_m * J_tcp[:, 2]
+                        self._emit_target("CLICK MOVE ALIGN", u_target_tcp, cmd.grounding_info)
+                        self.J, self.state, outcome = self.servo.servo_to_target(
+                            env, self.tracker, self.J, u_target_tcp, tcp_only=True
+                        )
+                        total_steps += outcome.steps_taken
+                        total_reprobes += outcome.reprobe_count
+                        J_tcp = extract_tcp_jacobian_4x3(self.J)
+                        moved_to_target = True
 
             # Stage 3 (Option A): Pure 2D visual closed-loop alignment of the HELD OBJECT itself over destination
             if (
@@ -797,6 +825,14 @@ class WiggleToClickAgent:
             outcome.steps_taken += total_steps
             outcome.reprobe_count += total_reprobes
             outcome.epipolar_residual = epi_res_val
+            if outcome.contact_triggered:
+                if self._is_holding_object(env):
+                    outcome.message += (
+                        " HOLDING OBJECT contacted surface — if positioned over the destination, "
+                        "call gripper 'open' to release!"
+                    )
+                else:
+                    outcome.message += " If aligned with the target, call gripper 'close'."
             if grounded_note:
                 outcome.message = outcome.message + grounded_note
             return outcome, None, None
@@ -999,6 +1035,11 @@ class WiggleToClickAgent:
             final_out.steps_taken += total_steps
             final_out.reprobe_count += total_reprobes
             final_out.epipolar_residual = epi_res_val
+            if final_out.contact_triggered:
+                if self._is_holding_object(env):
+                    final_out.message += " HOLDING OBJECT contacted surface — open gripper to release."
+                else:
+                    final_out.message += " If aligned with the object, call gripper 'close'."
             if grounded_note:
                 final_out.message = final_out.message + grounded_note
             return final_out, None, None
@@ -1361,6 +1402,7 @@ class WiggleToClickAgent:
 
         epipolar_line_v2 = None
         last_click_v1 = None
+        done_holding_guard_used = False
         target_adapter = getattr(env, "adapter", env)
 
         def _cursor_norm(batch_cur: CameraBatch, st_cur: TrackingState) -> dict:
@@ -1436,6 +1478,41 @@ class WiggleToClickAgent:
                     for k, v in asdict(cmd).items()
                     if k not in ("raw_text", "raw_reasoning", "grounding_info") and v is not None
                 }
+                # Proprioceptive safety guard (max 1 bounce-back): prevent premature DONE while still holding an object!
+                if (
+                    self._is_holding_object(env)
+                    and (not done_holding_guard_used)
+                    and (turn < self.config.max_vlm_turns - 1)
+                ):
+                    done_holding_guard_used = True
+                    guard_msg = (
+                        "DONE rejected: gripper proprioception shows you are STILL HOLDING an object! "
+                        "If the task requires placing/releasing the object, call gripper 'open' first, "
+                        "verify placement, then call 'done' (or emit 'done' again if holding is intended)."
+                    )
+                    log.history.append(f"Turn {turn + 1} [DONE]: {guard_msg}")
+                    trace = TurnTrace(
+                        turn=turn + 1,
+                        prompt_text=str(getattr(self.vlm, "last_prompt_text", "")),
+                        raw_reasoning=cmd.raw_reasoning,
+                        raw_content=cmd.raw_text,
+                        thought=cmd.thought,
+                        action="done",
+                        command=cmd_dict,
+                        gripper_status_before=grip_status,
+                        cursor_before_norm1000=cursor_before,
+                        cursor_after_norm1000=cursor_before,
+                        outcome_message=guard_msg,
+                        converged=False,
+                        vlm_time_s=round(float(getattr(self.vlm, "last_vlm_time_s", 0.0)), 2),
+                        sim_steps_after=int(getattr(target_adapter, "sim_steps", 0)),
+                        is_success_after=bool(env.is_success()) if hasattr(env, "is_success") else False,
+                    )
+                    log.traces.append(trace)
+                    if on_turn_callback is not None:
+                        on_turn_callback(trace, prompt_img)
+                    continue
+
                 log.history.append("Agent signaled DONE.")
                 done_ok = bool(env.is_success()) if hasattr(env, "is_success") else False
                 trace = TurnTrace(

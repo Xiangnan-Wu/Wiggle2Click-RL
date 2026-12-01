@@ -274,7 +274,7 @@ class WeightedBroydenServo:
                             message=(
                                 f"Stopped on physical contact at step {step + 1} (err={err_after:.1f}px"
                                 + (f", F={fb.contact_force_norm:.1f}N" if fb.contact_force_norm > 0.0 else "")
-                                + "). Check image — if aligned with the object, close gripper."
+                                + "). Check image to verify alignment."
                             ),
                             trajectory_errors=traj_errors,
                         ),

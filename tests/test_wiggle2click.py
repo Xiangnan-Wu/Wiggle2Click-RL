@@ -924,3 +924,92 @@ def test_action_guided_sam2_kinematics_and_reprompt():
     assert vis_out[0] >= 0.80 and float(np.linalg.norm(pts_out[0] - np.array([120.5, 105.5]))) < 1.5
     assert tr.guided_reprompt_count == 1 and tr.guided_recovered_count == 1 and tr.guided_rejected_count == 0
 
+
+def test_generic_placement_interaction_fixes():
+    """Verify v9.7 generic placement interaction fixes:
+    1. Holding-aware contact feedback says 'open to release' (NEVER 'close gripper') when holding;
+    2. Post-release 6cm disengage lift triggers ONLY when releasing a held object (not empty open);
+    3. Proprioceptive DONE-while-holding guard rejects premature DONE once, then permits second DONE."""
+    from wiggle2click.types import GUICommand, StepFeedback
+
+    env = SyntheticTabletopEnv(TabletopConfig(seed=7))
+    env.reset()
+    tracker = GroundTruthNoisyTracker(env, mode="fingertips", sigma_pix=0.0, seed=7)
+    cfg = WiggleToClickConfig(
+        dof=4,
+        mode="fingertips",
+        enable_self_discovery=False,
+        max_vlm_turns=5,
+        hover_meters=0.11,
+        early_stop_on_success=False,
+    )
+    agent = WiggleToClickAgent(vlm=ScriptedNoisyGUIAgent(env, []), tracker=tracker, config=cfg)
+    agent.initialize(env)
+
+    # Mock proprioceptive holding state on env
+    held_flag = [True]
+    env.gripper_opening_m = lambda: (0.035 if held_flag[0] else 0.001)  # type: ignore[attr-defined]
+    agent._gripper_cmd_state = "close"
+
+    # 1. Verify holding-aware contact feedback during click
+    orig_move = env.move_delta
+    def _contact_move(dx):
+        fb = orig_move(dx)
+        return StepFeedback(contact_triggered=True, applied_delta=fb.applied_delta, gripper_width_m=0.035)
+    env.move_delta = _contact_move  # type: ignore[method-assign]
+    u1, u2 = env.project_point_both_views(env.ee_pos + np.array([0.0, 0.0, -0.05]))
+    b_now = env.read_cameras()
+    from wiggle2click.geometry import pixels_to_norm1000
+    cmd_dn = GUICommand(
+        action="click",
+        view1=pixels_to_norm1000(u1, b_now.shape1).tolist(),
+        view2=pixels_to_norm1000(u2, b_now.shape2).tolist(),
+        approach="direct",
+    )
+    out_c, _, _ = agent.execute_command(env, cmd_dn, b_now)
+    assert out_c.contact_triggered is True
+    assert "open" in out_c.message.lower() and "close gripper" not in out_c.message.lower(), out_c.message
+    env.move_delta = orig_move  # type: ignore[method-assign]
+
+    # 2. Verify post-release 6cm vertical disengage lift when opening while holding (and NOT when empty!)
+    z_before_release = float(env.ee_pos[2])
+    out_open, _, _ = agent.execute_command(env, GUICommand(action="gripper", gripper_state="open"), env.read_cameras())
+    assert float(env.ee_pos[2]) - z_before_release > 0.045, f"Expected ~6cm post-release lift, got {env.ee_pos[2] - z_before_release:.3f}"
+    assert "Retracted 6 cm" in out_open.message
+
+    # Opening again while NOT holding should NOT retract
+    held_flag[0] = False
+    z_before_empty = float(env.ee_pos[2])
+    out_empty, _, _ = agent.execute_command(env, GUICommand(action="gripper", gripper_state="open"), env.read_cameras())
+    assert abs(float(env.ee_pos[2]) - z_before_empty) < 1e-6
+    assert "Retracted" not in out_empty.message
+
+    # 3. Verify proprioceptive DONE-while-holding guard rejects once, then allows second DONE
+    class _StubDoneVLM:
+        def __init__(self):
+            self.calls = 0
+        def predict(self, prompt_image, instruction, history, batch=None, state=None, gripper_status=None):
+            self.calls += 1
+            if self.calls == 1:
+                return GUICommand(action="done", thought="Premature done while holding.")
+            if self.calls == 2:
+                assert any("DONE rejected" in h for h in history)
+                return GUICommand(action="done", thought="Intentional hold task done.")
+            return GUICommand(action="done")
+
+    held_flag[0] = True
+    vlm_d = _StubDoneVLM()
+    agent2 = WiggleToClickAgent(vlm=vlm_d, tracker=tracker, config=cfg)  # type: ignore[arg-type]
+    # Pretend closed-and-holding right after initialize
+    orig_init = agent2.initialize
+    def _init_holding(e, init_kpts=None):
+        res = orig_init(e, init_kpts=init_kpts)
+        agent2._gripper_cmd_state = "close"
+        return res
+    agent2.initialize = _init_holding  # type: ignore[method-assign]
+    ep_log = agent2.run_episode(env, "test hold guard")
+    assert ep_log.turns == 2, f"Expected 1 rejection + 2nd accepted DONE, got {ep_log.turns}"
+    assert "DONE rejected" in ep_log.traces[0].outcome_message
+    assert ep_log.traces[1].outcome_message == "Agent signaled DONE."
+
+
