@@ -152,6 +152,7 @@ class WeightedBroydenServo:
         J: np.ndarray,
         u_target: np.ndarray,
         tcp_only: bool = False,
+        stop_on_contact: bool = True,
     ) -> tuple[np.ndarray, TrackingState, ServoOutcome]:
         """Run closed-loop visual servoing to pixel target `u_target`.
 
@@ -162,12 +163,15 @@ class WeightedBroydenServo:
             u_target: Target pixel vector. Either shape (m,) for full DoF or (4,) if `tcp_only=True`.
             tcp_only: If True, servos the 4D TCP center using only translation (x, y, z) while
                       holding orientation fixed (used for `click` and `drag` on a 4-DoF/6-DoF robot).
+            stop_on_contact: If True (default), halt on physical contact feedback; if False,
+                             continue exerting contact force during sustained pushes/pulls (`drag`).
         """
         J_curr = J.copy()
         state = tracker.update(env.read_cameras())
         reprobe_streak = 0
         reprobe_count = 0
         steps_since_reprobe = 0
+        contact_stall_streak = 0
         cum_rot_rad = 0.0
         traj_errors: list[float] = []
         # For locked-orientation 6-DoF translation (tcp_only=True): if both fingertips are occluded in a view
@@ -248,30 +252,59 @@ class WeightedBroydenServo:
             vis_joint = np.minimum(vis_before, state.visibility)
 
             if fb.contact_triggered:
-                err_after = self.weighted_rms_error(
-                    (state.tcp_pixels(locked_modes=locked_modes) - u_target)
-                    if tcp_only
-                    else self._pinch_error(state.pixels, u_target, state.visibility),
-                    state.tcp_visibility(locked_modes=locked_modes) if tcp_only else state.visibility,
-                )
-                traj_errors.append(err_after)
-                return (
-                    J_curr,
-                    state,
-                    ServoOutcome(
-                        converged=False,
-                        contact_triggered=True,
-                        steps_taken=step + 1,
-                        final_pixel_error=err_after,
-                        reprobe_count=reprobe_count,
-                        message=(
-                            f"Stopped on physical contact at step {step + 1} (err={err_after:.1f}px"
-                            + (f", F={fb.contact_force_norm:.1f}N" if fb.contact_force_norm > 0.0 else "")
-                            + "). Check image — if aligned with the object, close gripper."
+                if stop_on_contact:
+                    err_after = self.weighted_rms_error(
+                        (state.tcp_pixels(locked_modes=locked_modes) - u_target)
+                        if tcp_only
+                        else self._pinch_error(state.pixels, u_target, state.visibility),
+                        state.tcp_visibility(locked_modes=locked_modes) if tcp_only else state.visibility,
+                    )
+                    traj_errors.append(err_after)
+                    return (
+                        J_curr,
+                        state,
+                        ServoOutcome(
+                            converged=False,
+                            contact_triggered=True,
+                            steps_taken=step + 1,
+                            final_pixel_error=err_after,
+                            reprobe_count=reprobe_count,
+                            message=(
+                                f"Stopped on physical contact at step {step + 1} (err={err_after:.1f}px"
+                                + (f", F={fb.contact_force_norm:.1f}N" if fb.contact_force_norm > 0.0 else "")
+                                + "). Check image — if aligned with the object, close gripper."
+                            ),
+                            trajectory_errors=traj_errors,
                         ),
-                        trajectory_errors=traj_errors,
-                    ),
-                )
+                    )
+                # Contact-tolerant sweep (drag): allow sustained force, stop only if hard-stalled at mechanical limit
+                if float(np.linalg.norm(du_full * (vis_joint > 0.2))) < 0.8:
+                    contact_stall_streak += 1
+                    if contact_stall_streak >= 6:
+                        err_after = self.weighted_rms_error(
+                            (state.tcp_pixels(locked_modes=locked_modes) - u_target)
+                            if tcp_only
+                            else self._pinch_error(state.pixels, u_target, state.visibility),
+                            state.tcp_visibility(locked_modes=locked_modes) if tcp_only else state.visibility,
+                        )
+                        traj_errors.append(err_after)
+                        return (
+                            J_curr,
+                            state,
+                            ServoOutcome(
+                                converged=False,
+                                contact_triggered=True,
+                                steps_taken=step + 1,
+                                final_pixel_error=err_after,
+                                reprobe_count=reprobe_count,
+                                message=f"Drag sweep reached physical stop at step {step + 1} (err={err_after:.1f}px).",
+                                trajectory_errors=traj_errors,
+                            ),
+                        )
+                else:
+                    contact_stall_streak = 0
+            else:
+                contact_stall_streak = 0
 
             # Residual-based OR SO(3) large-rotation automatic refresh (template + local Jacobian)
             if (not tcp_only) and self.dof > 3 and len(dx_actual) > 3:
@@ -288,9 +321,9 @@ class WeightedBroydenServo:
                 and self.config.refresh_rot_rad > 0.0
                 and cum_rot_rad >= self.config.refresh_rot_rad
             )
-            # Do NOT run a 6-DoF rotational re-probe during locked-orientation 6-DoF drag (`tcp_only=True`),
-            # since twisting +-12 deg while clamped to a rigid handle would break grip.
-            allow_reprobe = not (tcp_only and self.dof == 6)
+            # Do NOT run a re-probe during contact-tolerant drag or locked-orientation 6-DoF drag (`tcp_only=True`),
+            # since wiggling/twisting while clamped to a rigid handle would break grip.
+            allow_reprobe = stop_on_contact and not (tcp_only and self.dof == 6)
             if (
                 allow_reprobe
                 and (reprobe_streak >= self.config.reprobe_streak_thresh or need_rot_refresh)

@@ -46,9 +46,14 @@ Respond with ONE concise JSON object (inside ```json ... ```) matching ONE of th
      {"thought": "...", "action": "click", "view1": [u1, v1], "view2": [u2, v2], "approach": "direct", "z_offset_cm": 0}
    - "approach": "top" safely hovers above the target first and then descends vertically to "z_offset_cm".
    - "z_offset_cm": vertical offset in cm relative to the target point (0 = right at the target; positive = above; negative = below).
-3. DRAG (linear sweep from start to end, orientation locked):
-   {"thought": "...", "action": "drag", "start_target": "...", "end_target": "...", "z_offset_cm": 0}
-   (or explicit "start_view1", "start_view2", "end_view1", "end_view2").
+3. DRAG (press-and-pull OR contact-tolerant push/slide along a 2D drag vector):
+   - Pull a horizontal handle / open a drawer or door (`hold: true` — automatically approaches horizontally from the pull side, clamps the handle, pulls open, and releases; do NOT use top-down `pinch` on vertical-face handles!):
+     {"thought": "...", "action": "drag", "start_target": "<exact narrow handle bar only>", "direction_v1": [dx, dy], "distance_cm": 22, "hold": true}
+     * `direction_v1` is a 2D drag direction in VIEW 1: e.g. `[1, 0]` = pull right, `[-1, 0]` = pull left, `[0, 1]` = pull down/forward, `[0, -1]` = pull up/away.
+     * IMPORTANT: `start_target` must name ONLY the narrow handle bar itself (e.g., "the silver handle on the middle drawer"), NEVER the whole cabinet or drawer front!
+   - Push or slide an object/lever across a surface (`hold: false` — closes fingers and sweeps through without clamping):
+     {"thought": "...", "action": "drag", "start_target": "<object or lever>", "end_target": "<destination>", "hold": false}
+     (or use `"direction_v1": [dx, dy], "distance_cm": 15`, or explicit `"start_view1"`, `"start_view2"`, `"end_view1"`, `"end_view2"`).
 4. GRIPPER (open or close parallel fingers; returns finger gap & whether an object is held):
    {"thought": "...", "action": "gripper", "state": "close"}   // or "open"
 5. DONE (declare task complete ONLY after visually confirming completion in the latest images):
@@ -274,14 +279,38 @@ def parse_gui_command(text: str, raw_reasoning: str = "") -> GUICommand:
         sv2 = _opt_pt(data.get("start_view2"))
         ev1 = _opt_pt(data.get("end_view1"))
         ev2 = _opt_pt(data.get("end_view2"))
-        if (s_tgt is None and (sv1 is None or sv2 is None)) or (e_tgt is None and (ev1 is None or ev2 is None)):
-            raise ValueError(f"drag requires start/end targets or coordinates: {data}")
+        raw_dir = data.get("direction_v1") if data.get("direction_v1") is not None else data.get("direction")
+        dir_v1: Optional[list[float]] = None
+        if isinstance(raw_dir, (list, tuple)) and len(raw_dir) == 2:
+            try:
+                dx_d, dy_d = float(raw_dir[0]), float(raw_dir[1])
+                if (dx_d * dx_d + dy_d * dy_d) > 1e-6:
+                    dir_v1 = [dx_d, dy_d]
+            except (TypeError, ValueError):
+                dir_v1 = None
+        dist_cm = 22.0
+        if data.get("distance_cm") is not None:
+            try:
+                dist_cm = float(np.clip(float(data["distance_cm"]), 5.0, 35.0))
+            except (TypeError, ValueError):
+                dist_cm = 22.0
+        hold_val = True
+        if "hold" in data:
+            hv = data["hold"]
+            hold_val = bool(hv) if isinstance(hv, bool) else (str(hv).strip().lower() not in ("false", "0", "no", "push"))
+        has_start = (s_tgt is not None) or (sv1 is not None and sv2 is not None)
+        has_end_or_dir = (dir_v1 is not None) or (e_tgt is not None) or (ev1 is not None and ev2 is not None)
+        if not has_start or not has_end_or_dir:
+            raise ValueError(f"drag requires start and (direction_v1 or end target/coordinates): {data}")
         return GUICommand(
             action="drag",
             start_view1=sv1,
             start_view2=sv2,
             end_view1=ev1,
             end_view2=ev2,
+            direction_v1=dir_v1,
+            distance_cm=dist_cm,
+            hold=hold_val,
             start_target=s_tgt,
             end_target=e_tgt,
             z_offset_cm=z_offset_cm,

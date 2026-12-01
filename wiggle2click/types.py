@@ -149,11 +149,14 @@ class GUICommand:
     # For `pinch`: [[uL, vL], [uR, vR]] in [0, 1000] (or 3 pts for 6-DoF)
     pinch_view1: Optional[list[list[float]]] = None
     pinch_view2: Optional[list[list[float]]] = None
-    # For `drag`: start and end [u, v] in [0, 1000]
+    # For `drag`: start and end [u, v] in [0, 1000], or relative 2D View-1 direction + distance
     start_view1: Optional[list[float]] = None
     start_view2: Optional[list[float]] = None
     end_view1: Optional[list[float]] = None
     end_view2: Optional[list[float]] = None
+    direction_v1: Optional[list[float]] = None
+    distance_cm: float = 22.0
+    hold: bool = True
     # Optional semantic target descriptions (resolved via clean single-image native bbox_2d grounding)
     target: Optional[str] = None
     start_target: Optional[str] = None

@@ -526,3 +526,163 @@ def test_span_invariant_4dof_pinch_error_and_visual_held_align():
     assert k1_h.shape == (2, 2) and k2_h.shape == (2, 2)
     assert float(np.linalg.norm(env.ee_pos - pos_before)) < 1e-6  # exact return to origin!
     assert int(np.count_nonzero(m1_h)) > 0 and int(np.count_nonzero(m2_h)) > 0
+
+
+
+def test_6dof_hold_drag_and_contact_tolerant_sweep():
+    """Verify v9.4-6dof-drag: dragRel JSON parsing, SO(3) horizontal wrist alignment, contact-tolerant pull, and end-to-end drawer opening."""
+    from scipy.spatial.transform import Rotation
+    from wiggle2click.types import CameraBatch, GUICommand, StepFeedback, TrackingState
+    from wiggle2click.vlm import parse_gui_command
+
+    # 1. Parse drag with direction_v1 + distance_cm + hold=True/False
+    c_pull = parse_gui_command(
+        '```json\n{"thought": "pull drawer open", "action": "drag", '
+        '"start_target": "the middle drawer handle", "direction_v1": [1, 0], "distance_cm": 22, "hold": true}\n```'
+    )
+    assert c_pull.action == "drag"
+    assert c_pull.start_target == "the middle drawer handle"
+    assert c_pull.direction_v1 == [1.0, 0.0]
+    assert abs(c_pull.distance_cm - 22.0) < 1e-6
+    assert c_pull.hold is True
+
+    c_push = parse_gui_command(
+        '{"action": "drag", "start_target": "plate", "end_target": "stove front", "hold": false}'
+    )
+    assert c_push.action == "drag" and c_push.hold is False and c_push.end_target == "stove front"
+
+    # 2. Verify exact zero-URDF SO(3) algebra across arbitrary pull directions and initial finger yaws
+    tilt_rad = float(np.deg2rad(85.0))
+    for pull_deg in (0.0, 45.0, 90.0, 150.0, -90.0):
+        p_hat = np.array([np.cos(np.deg2rad(pull_deg)), np.sin(np.deg2rad(pull_deg)), 0.0])
+        for init_yaw_deg in (-60.0, 0.0, 35.0, 125.0):
+            f_xy = np.array([np.cos(np.deg2rad(init_yaw_deg)), np.sin(np.deg2rad(init_yaw_deg))])
+            f_sym = f_xy if np.dot(f_xy, p_hat[:2]) >= 0 else -f_xy
+            yaw_align = float(np.arctan2(f_sym[0] * p_hat[1] - f_sym[1] * p_hat[0], np.clip(np.dot(f_sym, p_hat[:2]), -1.0, 1.0)))
+            k_axis = np.array([-p_hat[1], p_hat[0], 0.0])
+            R_yaw = Rotation.from_rotvec(np.array([0.0, 0.0, yaw_align])).as_matrix()
+            R_tilt = Rotation.from_rotvec(k_axis * tilt_rad).as_matrix()
+            R_tot = R_tilt @ R_yaw
+            # Pointing axis [0, 0, -1] tilts into -p_hat (85 deg -> cos(5 deg) = 0.9962)
+            a_after = R_tot @ np.array([0.0, 0.0, -1.0])
+            assert float(np.dot(a_after, -p_hat)) > 0.995
+            # Finger opening axis rotates to vertical +-z so fingers straddle horizontal handle!
+            f_after = R_tot @ np.array([f_xy[0], f_xy[1], 0.0])
+            assert abs(float(f_after[2])) > 0.995
+
+    # 3. End-to-end 6-DoF drawer-pull mock environment (uncalibrated dual-view projection + contact resistance!)
+    class _Mock6DoFDrawerEnv:
+        def __init__(self):
+            self.pos = np.array([0.0, 0.0, 0.20], dtype=np.float64)
+            self.R = np.eye(3, dtype=np.float64)  # columns: finger_x, palm_y, up_z; pointing=-R[:,2]
+            self.gripper_open = True
+            self.handle_pos = np.array([-0.10, -0.15, 0.12], dtype=np.float64)  # pulls along +y
+            self.handle_start_y = -0.15
+            self.clamped = False
+            self.pull_contacts = 0
+            # Two oblique uncalibrated linear cameras (512x512, matching real ~35 deg elevation!):
+            # View 1: u1 ~ +y, v1 ~ +x - z; View 2: u2 ~ +x, v2 ~ -y - z
+            self.P1 = np.array([[0.0, 420.0, 0.0], [220.0, 0.0, -380.0]], dtype=np.float64)
+            self.P2 = np.array([[420.0, 0.0, 0.0], [0.0, -220.0, -380.0]], dtype=np.float64)
+
+        def proj(self, pt3: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            return np.array([256.0, 256.0]) + self.P1 @ pt3, np.array([256.0, 256.0]) + self.P2 @ pt3
+
+        def read_cameras(self) -> CameraBatch:
+            blank = np.zeros((512, 512, 3), dtype=np.uint8)
+            return CameraBatch(view1=blank, view2=blank)
+
+        def gripper_opening_m(self) -> float:
+            if self.gripper_open:
+                return 0.08
+            return 0.022 if self.clamped else 0.002
+
+        def set_gripper(self, state: str) -> StepFeedback:
+            self.gripper_open = (state == "open")
+            if not self.gripper_open:
+                # Must be horizontally pointing into -y AND fingers vertical AND near handle!
+                pointing = self.R @ np.array([0.0, 0.0, -1.0])
+                finger_ax = self.R @ np.array([1.0, 0.0, 0.0])
+                dist = float(np.linalg.norm(self.pos - self.handle_pos))
+                if dist < 0.030 and float(pointing[1]) < -0.95 and abs(float(finger_ax[2])) > 0.95:
+                    self.clamped = True
+            else:
+                self.clamped = False
+            return StepFeedback(contact_triggered=False, gripper_width_m=self.gripper_opening_m())
+
+        def move_delta(self, delta: np.ndarray) -> StepFeedback:
+            d = np.asarray(delta, dtype=np.float64)
+            prev = self.pos.copy()
+            self.pos = self.pos + d[:3]
+            if len(d) == 4 and abs(d[3]) > 1e-8:
+                self.R = Rotation.from_rotvec(np.array([0.0, 0.0, d[3]])).as_matrix() @ self.R
+            elif len(d) >= 6 and float(np.linalg.norm(d[3:6])) > 1e-8:
+                self.R = Rotation.from_rotvec(d[3:6]).as_matrix() @ self.R
+            contact = False
+            if self.clamped:
+                # Simulate drawer friction triggering contact feedback on every pull step!
+                self.handle_pos[1] = max(self.handle_start_y, min(self.handle_start_y + 0.25, self.pos[1]))
+                if abs(d[1]) > 0.005:
+                    contact = True
+                    self.pull_contacts += 1
+            applied = d.copy()
+            applied[:3] = self.pos - prev
+            return StepFeedback(contact_triggered=contact, applied_delta=applied)
+
+        def is_success(self) -> bool:
+            return (self.handle_pos[1] - self.handle_start_y) >= 0.16
+
+    class _Mock6DoFTracker:
+        def __init__(self, env: _Mock6DoFDrawerEnv):
+            self.env = env
+        def initialize(self, batch, pts1, pts2):
+            return self.update(batch)
+        def update(self, batch) -> TrackingState:
+            hw = 0.04 if self.env.gripper_open else 0.01
+            f_ax = self.env.R @ np.array([1.0, 0.0, 0.0])
+            pL = self.env.pos - hw * f_ax
+            pR = self.env.pos + hw * f_ax
+            l1, l2 = self.env.proj(pL)
+            r1, r2 = self.env.proj(pR)
+            return TrackingState(
+                pixels=np.concatenate([l1, r1, l2, r2]),
+                visibility=np.ones(8, dtype=np.float64),
+            )
+
+    class _MockDragVLM:
+        def __init__(self, env: _Mock6DoFDrawerEnv):
+            self.env = env
+        def ground_target_dual_view(self, query, batch, state, J, tau_epi=0.22):
+            h1, h2 = self.env.proj(self.env.handle_pos)
+            return {
+                "query": query,
+                "center_v1_px": h1,
+                "center_v2_px": h2,
+                "center_v1_norm1000": [round(float(h1[0] * 1000 / 511), 1), round(float(h1[1] * 1000 / 511), 1)],
+                "center_v2_norm1000": [round(float(h2[0] * 1000 / 511), 1), round(float(h2[1] * 1000 / 511), 1)],
+                "epipolar_residual": 0.01,
+                "epipolar_consistent": True,
+                "epipolar_disambiguated": False,
+            }
+
+    env = _Mock6DoFDrawerEnv()
+    tracker = _Mock6DoFTracker(env)
+    vlm = _MockDragVLM(env)
+    agent = WiggleToClickAgent(
+        vlm=vlm,  # type: ignore[arg-type]
+        tracker=tracker,  # type: ignore[arg-type]
+        config=WiggleToClickConfig(dof=4),
+    )
+    agent.initialize(env, init_kpts=(np.zeros((2, 2)), np.zeros((2, 2))))
+    cmd = GUICommand(
+        action="drag",
+        start_target="the middle drawer handle",
+        direction_v1=[1.0, 0.0],
+        distance_cm=22.0,
+        hold=True,
+    )
+    out, _, _ = agent.execute_command(env, cmd, env.read_cameras())
+    assert env.is_success(), f"Drawer failed to open! handle_y={env.handle_pos[1]:.3f}, msg={out.message}"
+    assert env.pull_contacts >= 3, f"Expected contact-tolerant pull through friction, got {env.pull_contacts}"
+    assert cmd.grounding_info is not None and cmd.grounding_info["handle_gap_cm"] > 1.5
+    assert cmd.grounding_info["pull_travel_cm"] >= 15.0

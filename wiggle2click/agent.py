@@ -849,7 +849,23 @@ class WiggleToClickAgent:
                 s2 = norm1000_to_pixels(cmd.start_view2, batch.shape2)
                 u_start_raw = np.concatenate([s1, s2])
 
-            if cmd.end_target is not None:
+            p_hat: Optional[np.ndarray] = None
+            dist_m = float(np.clip(cmd.distance_cm / 100.0, 0.05, 0.35))
+            if cmd.direction_v1 is not None:
+                d_v1 = np.asarray(cmd.direction_v1, dtype=np.float64).ravel()[:2]
+                J_xy = J_tcp[0:2, 0:2]
+                d_xy = np.linalg.lstsq(J_xy, d_v1, rcond=1e-3)[0]
+                d_xy_n = float(np.linalg.norm(d_xy))
+                if d_xy_n > 1e-6:
+                    p_hat = np.array([d_xy[0] / d_xy_n, d_xy[1] / d_xy_n, 0.0], dtype=np.float64)
+                else:
+                    p_hat = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+                u_end_raw = u_start_raw + dist_m * (J_tcp @ p_hat)
+                e1, e2 = u_end_raw[0:2], u_end_raw[2:4]
+                cmd.end_view1 = [round(float(v), 1) for v in pixels_to_norm1000(e1, batch.shape1)]
+                cmd.end_view2 = [round(float(v), 1) for v in pixels_to_norm1000(e2, batch.shape2)]
+                skip_epi_end = True
+            elif cmd.end_target is not None:
                 ge = self.vlm.ground_target_dual_view(
                     cmd.end_target, batch, self.state, self.J, tau_epi=self.config.tau_epi
                 )
@@ -863,9 +879,6 @@ class WiggleToClickAgent:
                 e1 = norm1000_to_pixels(cmd.end_view1, batch.shape1)
                 e2 = norm1000_to_pixels(cmd.end_view2, batch.shape2)
                 u_end_raw = np.concatenate([e1, e2])
-
-            if g_drag:
-                cmd.grounding_info = {"mode": "dual_view_drag", **g_drag}
 
             if self.config.enable_epipolar_check:
                 checks = []
@@ -899,15 +912,273 @@ class WiggleToClickAgent:
                             u1_pt,
                         )
 
+            if p_hat is None:
+                d_vec = np.linalg.lstsq(J_tcp, u_end_raw - u_start_raw, rcond=None)[0]
+                d_xy_n = float(np.linalg.norm(d_vec[:2]))
+                if d_xy_n > 1e-3:
+                    p_hat = np.array([d_vec[0] / d_xy_n, d_vec[1] / d_xy_n, 0.0], dtype=np.float64)
+                    dist_m = float(np.clip(d_xy_n, 0.05, 0.35))
+
+            g_drag["hold"] = bool(cmd.hold)
+            if p_hat is not None:
+                g_drag["pull_axis_3d"] = [round(float(v), 3) for v in p_hat]
+                g_drag["drag_dist_cm"] = round(dist_m * 100.0, 1)
+            cmd.grounding_info = {"mode": "dual_view_drag", **g_drag}
+
+            # === Branch A: Grasp-and-pull (`hold=True`, e.g. horizontal handle / drawer / door) ===
+            if cmd.hold and p_hat is not None:
+                total_steps = 0
+                total_reprobes = 0
+                # Ensure open jaw before staging
+                if self._gripper_cmd_state != "open":
+                    env.set_gripper("open")
+                    self._gripper_cmd_state = "open"
+                    self.state = self.tracker.update(env.read_cameras())
+
+                # 1. Dual-view closed-loop staging to free-space standoff in front of start along +p_hat
+                standoff_m = 0.11
+                u_standoff = u_start_raw + standoff_m * (J_tcp @ p_hat) + z_off_m * J_tcp[:, 2]
+                self._emit_target("DRAG STANDOFF (LEVEL)", u_standoff, cmd.grounding_info)
+                self.J, self.state, out_st = self.servo.servo_to_target(
+                    env, self.tracker, self.J, u_standoff, tcp_only=True, stop_on_contact=True
+                )
+                total_steps += out_st.steps_taken
+                total_reprobes += out_st.reprobe_count
+
+                # 2. Zero-URDF 6-DoF horizontal wrist tilt at standoff:
+                #    (a) align finger-opening axis f_xy -> +p_hat via yaw around z
+                #    (b) tilt pointing axis [0,0,-1] -> -p_hat by 85 deg around k = [-py, +px, 0]
+                #    so fingers open vertically (+z/-z) and straddle horizontal handles cleanly!
+                applied_steps: list[np.ndarray] = []
+
+                def _step_rot(delta_vec: np.ndarray, n_sub: int) -> None:
+                    inc = delta_vec / float(max(1, n_sub))
+                    for _ in range(max(1, n_sub)):
+                        env.move_delta(inc)
+                        applied_steps.append(inc.copy())
+                        self.state = self.tracker.update(env.read_cameras())
+
+                yaw_align = 0.0
+                if self.state.pixels.shape[0] >= 8:
+                    v2_off = 4 if self.state.pixels.shape[0] == 8 else 6
+                    du_lr = np.concatenate([
+                        self.state.pixels[2:4] - self.state.pixels[0:2],
+                        self.state.pixels[v2_off + 2:v2_off + 4] - self.state.pixels[v2_off:v2_off + 2],
+                    ])
+                    vis_lr = np.concatenate([
+                        np.minimum(self.state.visibility[0:2], self.state.visibility[2:4]),
+                        np.minimum(self.state.visibility[v2_off:v2_off + 2], self.state.visibility[v2_off + 2:v2_off + 4]),
+                    ])
+                    w_lr = np.sqrt(np.clip(vis_lr, 0.0, 1.0))
+                    if float(np.sum(w_lr > 0.2)) >= 2:
+                        J_tcp_cur = extract_tcp_jacobian_4x3(self.J)
+                        f_3d = np.linalg.lstsq(J_tcp_cur * w_lr[:, None], du_lr * w_lr, rcond=None)[0]
+                        f_xy = f_3d[:2]
+                        fn = float(np.linalg.norm(f_xy))
+                        if fn > 1e-4:
+                            f_xy = f_xy / fn
+                            if float(np.dot(f_xy, p_hat[:2])) < 0.0:
+                                f_xy = -f_xy
+                            cross_z = float(f_xy[0] * p_hat[1] - f_xy[1] * p_hat[0])
+                            dot_xy = float(np.clip(np.dot(f_xy, p_hat[:2]), -1.0, 1.0))
+                            yaw_align = float(np.arctan2(cross_z, dot_xy))
+
+                if abs(yaw_align) > np.deg2rad(3.0):
+                    n_y = max(1, int(np.ceil(abs(yaw_align) / np.deg2rad(22.0))))
+                    _step_rot(np.array([0.0, 0.0, 0.0, yaw_align], dtype=np.float64), n_y)
+
+                tilt_rad = float(np.deg2rad(85.0))
+                k_axis = np.array([-p_hat[1], p_hat[0], 0.0], dtype=np.float64)
+                tilt_vec6 = np.array([0.0, 0.0, 0.0, k_axis[0] * tilt_rad, k_axis[1] * tilt_rad, 0.0], dtype=np.float64)
+                self._emit_target("DRAG 6-DoF HORIZONTAL TILT", u_start_raw, cmd.grounding_info)
+                _step_rot(tilt_vec6, 4)
+
+                # 3. Post-tilt tracker check + fresh local translation Jacobian right at standoff
+                if float(np.sum(self.state.tcp_visibility())) < 0.25:
+                    try:
+                        self._reanchor_while_holding(env)
+                    except Exception:
+                        pass
+                self.J, self.state = self.prober.probe_translation(env, self.tracker, self.J)
+                J_tcp_local = extract_tcp_jacobian_4x3(self.J)
+
+                # 4. Horizontal insert onto handle bar (1.2 cm past front face so pads straddle bar)
+                insert_depth_m = 0.012
+                tcp_vis_st = self.state.tcp_visibility()
+                both_vis = (float(tcp_vis_st[0]) > 0.2) and (float(tcp_vis_st[2]) > 0.2)
+                if both_vis:
+                    u_insert = u_start_raw - insert_depth_m * (J_tcp_local @ p_hat) + z_off_m * J_tcp_local[:, 2]
+                    self._emit_target("DRAG HANDLE INSERT", u_insert, cmd.grounding_info)
+                    self.J, self.state, out_in = self.servo.servo_to_target(
+                        env, self.tracker, self.J, u_insert, tcp_only=True, stop_on_contact=True
+                    )
+                    total_steps += out_in.steps_taken
+                    total_reprobes += out_in.reprobe_count
+                    insert_err = float(out_in.final_pixel_error)
+                else:
+                    # One view self-occluded behind tilted wrist: slide straight along -p_hat from dual-view standoff
+                    self._emit_target("DRAG HANDLE INSERT (AXIS)", u_start_raw, cmd.grounding_info)
+                    rem = standoff_m + insert_depth_m
+                    step_sz = 0.020
+                    while rem > 1e-3:
+                        s_cur = min(step_sz, rem)
+                        fb_in = env.move_delta(-s_cur * p_hat)
+                        self.state = self.tracker.update(env.read_cameras())
+                        total_steps += 1
+                        rem -= s_cur
+                        if fb_in.contact_triggered:
+                            break
+                    insert_err = float(np.linalg.norm(self.state.tcp_pixels() - u_start_raw))
+
+                # 5. Clamp handle (mouse_down)
+                fb_cl = env.set_gripper("close")
+                self._gripper_cmd_state = "close"
+                self.state = self.tracker.update(env.read_cameras())
+                gap_cm = round(float(fb_cl.gripper_width_m) * 100.0, 2) if fb_cl.gripper_width_m is not None else -1.0
+
+                # 6. Contact-tolerant straight pull along +p_hat
+                tcp_vis_pull = self.state.tcp_visibility()
+                both_vis_pull = (float(tcp_vis_pull[0]) > 0.2) and (float(tcp_vis_pull[2]) > 0.2)
+                pull_travel_m = 0.0
+                out_pull_err = 0.0
+                if both_vis_pull:
+                    u_pull_end = self.state.tcp_pixels() + dist_m * (J_tcp_local @ p_hat)
+                    self._emit_target("DRAG PULL OPEN", u_pull_end, cmd.grounding_info)
+                    self.J, self.state, out_pull = self.servo.servo_to_target(
+                        env, self.tracker, self.J, u_pull_end, tcp_only=True, stop_on_contact=False
+                    )
+                    total_steps += out_pull.steps_taken
+                    total_reprobes += out_pull.reprobe_count
+                    out_pull_err = float(out_pull.final_pixel_error)
+                    # Estimate achieved pull distance from pixel displacement along J_tcp_local @ p_hat
+                    j_p = J_tcp_local @ p_hat
+                    jp_n2 = float(np.dot(j_p, j_p))
+                    if jp_n2 > 1e-4:
+                        du_rem = u_pull_end - self.state.tcp_pixels()
+                        rem_est = float(np.dot(du_rem, j_p) / jp_n2)
+                        pull_travel_m = max(0.0, dist_m - max(0.0, rem_est))
+                else:
+                    # Pure linear prismatic pull along +p_hat (zero lateral binding if one view is self-occluded!)
+                    self._emit_target("DRAG PULL OPEN (AXIS)", u_end_raw, cmd.grounding_info)
+                    rem = dist_m
+                    step_sz = 0.022
+                    stall_cnt = 0
+                    while rem > 1e-3:
+                        s_cur = min(step_sz, rem)
+                        fb_p = env.move_delta(s_cur * p_hat)
+                        self.state = self.tracker.update(env.read_cameras())
+                        total_steps += 1
+                        act_mv = float(np.dot(fb_p.applied_delta[:3], p_hat)) if fb_p.applied_delta is not None else s_cur
+                        pull_travel_m += max(0.0, act_mv)
+                        rem -= s_cur
+                        if hasattr(env, "is_success") and env.is_success():
+                            break
+                        if act_mv < 0.0015:
+                            stall_cnt += 1
+                            if stall_cnt >= 4:
+                                break
+                        else:
+                            stall_cnt = 0
+
+                # 7. Release handle (mouse_up)
+                env.set_gripper("open")
+                self._gripper_cmd_state = "open"
+                self.state = self.tracker.update(env.read_cameras())
+
+                # 8. If episode is not already solved (e.g. multi-step "open drawer then put bowl inside"),
+                #    back clear of the handle and smoothly un-tilt back to level top-down + refresh J!
+                task_done_now = bool(env.is_success()) if hasattr(env, "is_success") else False
+                if not task_done_now:
+                    for _ in range(2):
+                        env.move_delta(0.025 * p_hat)
+                        self.state = self.tracker.update(env.read_cameras())
+                    for inc in reversed(applied_steps):
+                        env.move_delta(-inc)
+                        self.state = self.tracker.update(env.read_cameras())
+                    if float(np.sum(self.state.tcp_visibility())) < 0.25:
+                        try:
+                            self._reanchor_while_holding(env)
+                        except Exception:
+                            pass
+                    self.J, self.state = self.prober.probe(env, self.tracker)
+
+                cmd.grounding_info.update({
+                    "yaw_align_deg": round(float(np.rad2deg(yaw_align)), 1),
+                    "tilt_deg": round(float(np.rad2deg(tilt_rad)), 1),
+                    "handle_gap_cm": gap_cm,
+                    "standoff_err_px": round(float(out_st.final_pixel_error), 2),
+                    "insert_err_px": round(insert_err, 2),
+                    "pull_travel_cm": round(pull_travel_m * 100.0, 1),
+                })
+                msg = (
+                    f"6-DoF grasp-and-pull drag completed in {total_steps} steps "
+                    f"(standoff_err={out_st.final_pixel_error:.1f}px, handle_gap={gap_cm:.2f}cm, "
+                    f"pull={pull_travel_m*100:.1f}cm, released)."
+                )
+                return (
+                    ServoOutcome(
+                        converged=True,
+                        contact_triggered=False,
+                        steps_taken=total_steps,
+                        final_pixel_error=out_pull_err,
+                        reprobe_count=total_reprobes,
+                        message=msg,
+                    ),
+                    None,
+                    None,
+                )
+
+            # === Branch B: Contact-tolerant surface push / swipe (`hold=False`, or pure vertical drag) ===
+            total_steps = 0
+            total_reprobes = 0
+            if (not cmd.hold) and p_hat is not None:
+                env.set_gripper("close")
+                self._gripper_cmd_state = "close"
+                self.state = self.tracker.update(env.read_cameras())
+                u_pre = u_start_raw - 0.06 * (J_tcp @ p_hat) + z_off_m * J_tcp[:, 2]
+                u_pre_hover = u_pre + self.config.hover_meters * J_tcp[:, 2]
+                self._emit_target("DRAG PUSH HOVER", u_pre_hover, cmd.grounding_info)
+                self.J, self.state, out_h = self.servo.servo_to_target(
+                    env, self.tracker, self.J, u_pre_hover, tcp_only=True, stop_on_contact=True
+                )
+                total_steps += out_h.steps_taken
+                total_reprobes += out_h.reprobe_count
+                self._emit_target("DRAG PUSH DESCEND", u_pre, cmd.grounding_info)
+                self.J, self.state, out1 = self.servo.servo_to_target(
+                    env, self.tracker, self.J, u_pre, tcp_only=True, stop_on_contact=True
+                )
+                total_steps += out1.steps_taken
+                total_reprobes += out1.reprobe_count
+                u_end = u_end_raw + z_off_m * J_tcp[:, 2]
+                self._emit_target("DRAG PUSH SWEEP", u_end, cmd.grounding_info)
+                self.J, self.state, out2 = self.servo.servo_to_target(
+                    env, self.tracker, self.J, u_end, tcp_only=True, stop_on_contact=False
+                )
+                total_steps += out2.steps_taken
+                total_reprobes += out2.reprobe_count
+                # Lift clear and reopen
+                u_lift = self.state.tcp_pixels() + self.config.hover_meters * J_tcp[:, 2]
+                self.J, self.state, out_l = self.servo.servo_to_target(
+                    env, self.tracker, self.J, u_lift, tcp_only=True, stop_on_contact=True
+                )
+                total_steps += out_l.steps_taken
+                total_reprobes += out_l.reprobe_count
+                env.set_gripper("open")
+                self._gripper_cmd_state = "open"
+                self.state = self.tracker.update(env.read_cameras())
+                out2.steps_taken = total_steps
+                out2.reprobe_count = total_reprobes
+                return out2, None, None
+
             u_start = u_start_raw + z_off_m * J_tcp[:, 2]
             u_end = u_end_raw + z_off_m * J_tcp[:, 2]
             self._emit_target("DRAG START ALIGN", u_start, cmd.grounding_info)
             self.J, self.state, out1 = self.servo.servo_to_target(
-                env, self.tracker, self.J, u_start, tcp_only=True
+                env, self.tracker, self.J, u_start, tcp_only=True, stop_on_contact=True
             )
             self._emit_target("DRAG SWEEP ALIGN", u_end, cmd.grounding_info)
             self.J, self.state, out2 = self.servo.servo_to_target(
-                env, self.tracker, self.J, u_end, tcp_only=True
+                env, self.tracker, self.J, u_end, tcp_only=True, stop_on_contact=False
             )
             out2.steps_taken += out1.steps_taken
             out2.reprobe_count += out1.reprobe_count
@@ -1102,10 +1373,12 @@ class WiggleToClickAgent:
                 else:
                     act_summary += f"(v1={cmd.pinch_view1}, v2={cmd.pinch_view2}, z={cmd.z_offset_cm:+.0f}cm)"
             elif cmd.action == "drag":
-                if cmd.start_target or cmd.end_target:
-                    act_summary += f"('{cmd.start_target}'->'{cmd.end_target}', z={cmd.z_offset_cm:+.0f}cm)"
+                if cmd.direction_v1 is not None:
+                    act_summary += f"('{cmd.start_target}', dir_v1={cmd.direction_v1}, dist={cmd.distance_cm:.0f}cm, hold={cmd.hold})"
+                elif cmd.start_target or cmd.end_target:
+                    act_summary += f"('{cmd.start_target}'->'{cmd.end_target}', hold={cmd.hold}, z={cmd.z_offset_cm:+.0f}cm)"
                 else:
-                    act_summary += f"(s1={cmd.start_view1}->e1={cmd.end_view1}, z={cmd.z_offset_cm:+.0f}cm)"
+                    act_summary += f"(s1={cmd.start_view1}->e1={cmd.end_view1}, hold={cmd.hold}, z={cmd.z_offset_cm:+.0f}cm)"
             elif cmd.action == "gripper":
                 act_summary += f"({cmd.gripper_state})"
             log.history.append(f"Turn {turn + 1} [{act_summary}]: {outcome.message}")

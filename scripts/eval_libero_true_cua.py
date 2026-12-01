@@ -441,9 +441,15 @@ def run_true_cua_episode(
                 b_now = adapter.read_cameras()
                 if b_now.wrist is not None:
                     Image.fromarray(b_now.wrist).save(ep_dir / f"turn_{trace.turn:02d}_wrist.png")
-                if isinstance(trace.grounding_info, dict) and "bbox_v1" in trace.grounding_info:
-                    g_img = _render_grounding_overlay(prompt_img, trace.grounding_info, render_size)
-                    Image.fromarray(g_img).save(ep_dir / f"turn_{trace.turn:02d}_grounded.png")
+                if isinstance(trace.grounding_info, dict):
+                    g_show = (
+                        trace.grounding_info
+                        if "bbox_v1" in trace.grounding_info
+                        else (trace.grounding_info.get("start") if isinstance(trace.grounding_info.get("start"), dict) and "bbox_v1" in trace.grounding_info.get("start") else None)
+                    )
+                    if g_show is not None:
+                        g_img = _render_grounding_overlay(prompt_img, g_show, render_size)
+                        Image.fromarray(g_img).save(ep_dir / f"turn_{trace.turn:02d}_grounded.png")
                 if trace.action == "pinch" and getattr(vlm, "last_closeup_img", None) is not None:
                     Image.fromarray(vlm.last_closeup_img).save(ep_dir / f"turn_{trace.turn:02d}_closeup.png")
                     vlm.last_closeup_img = None
@@ -499,7 +505,7 @@ def run_true_cua_episode(
 
         res = {
             "mode": "true_multiturn_cua_zero_hack",
-            "pinch_experiment": "v9.3_hold_reanchor",
+            "pinch_experiment": "v9.4_6dof_drag",
             "suite": suite_name,
             "task_id": task_id,
             "trial": trial,
