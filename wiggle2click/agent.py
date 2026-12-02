@@ -133,6 +133,8 @@ class WiggleToClickAgent:
         self._last_pinch_span_px: float = 0.0
         self._held_target_desc: Optional[str] = None
         self._held_span_px: float = 0.0
+        self._max_open_jaw_m: Optional[float] = None
+        self._init_visual_L_f: Optional[float] = None
         self._wrist_axis_3d: np.ndarray = np.array([0.0, 0.0, 1.0], dtype=np.float64)
         self._target_cb: Optional[Callable[[str, Optional[np.ndarray], Optional[dict]], None]] = None
 
@@ -176,6 +178,28 @@ class WiggleToClickAgent:
         if w_m is None:
             return True
         return float(w_m) >= 0.0035
+
+    def _open_jaw_width_m(self, env, J_tcp: np.ndarray) -> float:
+        """Embodiment-agnostic physical open jaw width (in meters).
+
+        Prefers live proprioception `gripper_opening_m()` when the gripper is open (> 1 cm),
+        falls back to the cached open-jaw reading if temporarily closed, and only falls back
+        to clean initial visual calibration when the robot has no finger joint encoder.
+        """
+        ta = getattr(env, "adapter", env)
+        gw = ta.gripper_opening_m() if hasattr(ta, "gripper_opening_m") else None
+        if gw is not None and float(gw) > 0.01:
+            gw_f = float(gw)
+            if self._gripper_cmd_state == "open":
+                self._max_open_jaw_m = max(self._max_open_jaw_m or 0.0, gw_f)
+                return gw_f
+        if self._max_open_jaw_m is not None and self._max_open_jaw_m > 0.01:
+            return float(self._max_open_jaw_m)
+        if self._init_visual_L_f is not None and self._init_visual_L_f > 0.005:
+            return 2.0 * float(self._init_visual_L_f)
+        assert self.state is not None
+        L_f_vis, _ = estimate_hand_lever_arms(J_tcp, self.state)
+        return 2.0 * float(L_f_vis)
 
     @staticmethod
     def _estimate_bbox_height_m(
@@ -517,8 +541,10 @@ class WiggleToClickAgent:
         if hasattr(target_adapter, "on_substep_callback") and isinstance(self.tracker, RigidHandFlowTracker):
             target_adapter.on_substep_callback = self.tracker.update
         self.J, self.state = self.prober.probe(env, self.tracker)
+        gw0 = target_adapter.gripper_opening_m() if hasattr(target_adapter, "gripper_opening_m") else None
+        self._max_open_jaw_m = float(gw0) if (gw0 is not None and float(gw0) > 0.01) else None
+        self._init_visual_L_f, _ = estimate_hand_lever_arms(extract_tcp_jacobian_4x3(self.J), self.state)
         if hasattr(self.tracker, "sync_kinematics"):
-            gw0 = target_adapter.gripper_opening_m() if hasattr(target_adapter, "gripper_opening_m") else None
             self.tracker.sync_kinematics(self.J, gripper_width_m=gw0)
         return self.J, self.state
 
@@ -984,16 +1010,17 @@ class WiggleToClickAgent:
                     abs(float(b1_g[2]) - float(b1_g[0])) * (batch.shape1[1] - 1) / 1000.0,
                     abs(float(b1_g[3]) - float(b1_g[1])) * (batch.shape1[0] - 1) / 1000.0,
                 ))
+                jaw_w_m = self._open_jaw_width_m(env, J_tcp)
                 p_info = self.vlm.ground_pinch_contacts_closeup(
-                    cmd.target, g["bbox_v1"], batch, self.state, self.J
+                    cmd.target, g["bbox_v1"], batch, self.state, self.J, gripper_width_m=jaw_w_m
                 )
                 epi_res_val = float(g["epipolar_residual"])
                 c1_src, c2_src = g["center_v1_px"], g["center_v2_px"]
                 p1_v1, p2_v1 = p_info["pt1_v1_px"], p_info["pt2_v1_px"]
                 g_center_v1 = 0.5 * (p1_v1 + p2_v1)
 
-                # Pure 6-line zero-magic differential geometry directly from VLM's free (pt1, pt2) and probed J_tcp!
-                L_f, _ = estimate_hand_lever_arms(J_tcp, self.state)
+                # Pure 6-line zero-magic differential geometry directly from VLM's free (pt1, pt2), proprioception & J_tcp!
+                L_f, _ = estimate_hand_lever_arms(J_tcp, self.state, gripper_width_m=jaw_w_m)
                 J_xy = J_tcp[0:2, 0:2]
                 bx1 = float(g["bbox_v1"][0]) * (batch.shape1[1] - 1) / 1000.0
                 by1 = float(g["bbox_v1"][1]) * (batch.shape1[0] - 1) / 1000.0
@@ -1095,7 +1122,8 @@ class WiggleToClickAgent:
 
                 # Enforce physical rigid finger span if explicit span is incompatible with open jaw width
                 if self.state.pixels.shape[0] == 8 and len(pts1) == 2 and len(pts2) == 2:
-                    L_f, _ = estimate_hand_lever_arms(J_tcp, self.state)
+                    jaw_w_m = self._open_jaw_width_m(env, J_tcp)
+                    L_f, _ = estimate_hand_lever_arms(J_tcp, self.state, gripper_width_m=jaw_w_m)
                     d_px = np.concatenate([pts1[1] - pts1[0], pts2[1] - pts2[0]])
                     d_3d = np.linalg.lstsq(J_tcp, d_px, rcond=None)[0]
                     half_span_3d = 0.5 * float(np.linalg.norm(d_3d[:2]))

@@ -304,7 +304,7 @@ def test_minimal_zero_magic_free_pinch_transfer():
                 "epipolar_line_v2": None,
             }
 
-        def ground_pinch_contacts_closeup(self, query, bbox_v1, b, st, J):
+        def ground_pinch_contacts_closeup(self, query, bbox_v1, b, st, J, gripper_width_m=None):
             # Free VLM outputs a vertical radial rim straddle (pt1 inside, pt2 outside front rim)
             cx = 0.535 * (b.shape1[1] - 1)
             cy_rim = 0.610 * (b.shape1[0] - 1)
@@ -1423,6 +1423,62 @@ def test_v983_placement_hang_compensation_radius_guard_and_click_grasp_metadata(
     )
     assert out_slip.converged is False
     assert "slipped out" in out_slip.message.lower()
+
+
+def test_proprioceptive_jaw_width_embodiment_agnostic():
+    """Verify proprioceptive gripper_opening_m() yields exact L_f across robot embodiments
+    (Franka 8cm, Robotiq 14cm, WidowX 6cm), immune to visual fingertip occlusion/collapse,
+    while preserving clean initial visual fallback for encoder-less robots."""
+    from wiggle2click.geometry import estimate_hand_lever_arms, extract_tcp_jacobian_4x3
+    from wiggle2click.types import TrackingState
+
+    env = SyntheticTabletopEnv(TabletopConfig(seed=44))
+    env.reset(ee_pos=np.array([0.0, 0.0, 0.22]))
+    agent = WiggleToClickAgent(
+        vlm=ScriptedNoisyGUIAgent(env, [], seed=44),
+        tracker=GroundTruthNoisyTracker(env, mode="fingertips", sigma_pix=0.0),
+        config=WiggleToClickConfig(dof=4, mode="fingertips", enable_self_discovery=False),
+    )
+
+    # 1. Embodiment-agnostic proprioception: exact L_f for 6cm / 8cm / 14cm jaws even under collapsed/noisy keypoints
+    jaw_val = [0.080]
+    env.gripper_opening_m = lambda: jaw_val[0]  # type: ignore[attr-defined]
+    agent.initialize(env)
+    J_tcp = extract_tcp_jacobian_4x3(agent.J)
+
+    collapsed_state = TrackingState(
+        pixels=np.array([150.0, 150.0, 150.0, 150.0, 150.0, 150.0, 150.0, 150.0], dtype=np.float64),
+        visibility=np.ones(8, dtype=np.float64),
+    )
+    noisy_state = TrackingState(
+        pixels=np.array([50.0, 150.0, 290.0, 150.0, 50.0, 150.0, 290.0, 150.0], dtype=np.float64),
+        visibility=np.ones(8, dtype=np.float64),
+    )
+    for width_m in (0.060, 0.080, 0.140):
+        jaw_val[0] = width_m
+        w_read = agent._open_jaw_width_m(env, J_tcp)
+        assert abs(w_read - width_m) < 1e-9
+        L_f_c, _ = estimate_hand_lever_arms(J_tcp, collapsed_state, gripper_width_m=w_read)
+        L_f_n, _ = estimate_hand_lever_arms(J_tcp, noisy_state, gripper_width_m=w_read)
+        assert abs(L_f_c - 0.5 * width_m) < 1e-9
+        assert abs(L_f_n - 0.5 * width_m) < 1e-9
+
+    # 2. If gripper is currently CLOSED (gap = 2mm), _open_jaw_width_m retains cached open width instead of 2mm
+    jaw_val[0] = 0.080
+    agent._max_open_jaw_m = 0.080
+    agent._gripper_cmd_state = "close"
+    jaw_val[0] = 0.002
+    assert abs(agent._open_jaw_width_m(env, J_tcp) - 0.080) < 1e-9
+
+    # 3. Encoder-less robot (gripper_opening_m -> None) falls back cleanly to cached initial visual L_f
+    env.gripper_opening_m = lambda: None  # type: ignore[attr-defined]
+    agent.initialize(env)
+    assert agent._max_open_jaw_m is None
+    assert agent._init_visual_L_f is not None and agent._init_visual_L_f > 0.01
+    agent.state = collapsed_state  # simulate mid-episode occlusion
+    w_fallback = agent._open_jaw_width_m(env, extract_tcp_jacobian_4x3(agent.J))
+    assert abs(w_fallback - 2.0 * agent._init_visual_L_f) < 1e-9
+
 
 
 

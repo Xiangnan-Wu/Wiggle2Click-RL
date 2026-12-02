@@ -864,9 +864,10 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         batch: CameraBatch,
         state: TrackingState,
         J: np.ndarray,
+        gripper_width_m: Optional[float] = None,
     ) -> dict[str, Any]:
         """Minimal Zero-Magic Free VLM Grounding: shows ONE tight 2x-bbox close-up with ONLY
-        the thin cyan target box + self-calibrated cyan `MAX JAW OPENING` ruler (from probed J_tcp & L_f),
+        the thin cyan target box + self-calibrated cyan `MAX JAW OPENING` ruler (from proprioception / J_tcp),
         and lets the VLM freely output open fingertip positions `{"pt1": [x1, y1], "pt2": [x2, y2]}`.
         """
         h1, w1 = batch.shape1
@@ -879,7 +880,7 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         bh_px = max(by2 - by1, 12.0)
 
         J_tcp = extract_tcp_jacobian_4x3(J)
-        L_f, _ = estimate_hand_lever_arms(J_tcp, state)
+        L_f, _ = estimate_hand_lever_arms(J_tcp, state, gripper_width_m=gripper_width_m)
         jaw_m = 2.0 * L_f
         px_per_m_v1 = 0.5 * (
             float(np.linalg.norm(J_tcp[0:2, 0])) + float(np.linalg.norm(J_tcp[0:2, 1]))

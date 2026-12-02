@@ -208,24 +208,33 @@ def estimate_hand_lever_arms(
     state: TrackingState,
     default_finger_half: float = 0.036,
     default_wrist_len: float = 0.090,
+    gripper_width_m: Optional[float] = None,
 ) -> tuple[float, float]:
     """Zero-calibration rigid hand lever-arm calibration (embodiment-agnostic).
 
-    Directly measures the real 3D wrist offset `L_w` and fingertip half-span `L_f` (in meters)
-    of the discovered RGB keypoints purely from the probed translation Jacobian `J_tcp` (4x3).
-    Prevents non-conformal 2D-to-3D foreshortening tilt bias when surface keypoints sit at
-    an unknown distance from the TCP (e.g., 11.5 cm vs 8.5 cm).
+    When proprioceptive finger opening `gripper_width_m` is available (> 1 cm), uses the exact
+    physical parallel-jaw half-span `0.5 * gripper_width_m` (immune to fingertip occlusion or
+    outer-blade silhouette inflation, working identically on Franka 8 cm, Robotiq 14 cm, WidowX 6 cm, etc.).
+    Otherwise falls back to measuring `L_f` (and `L_w`) directly from the probed Jacobian `J_tcp`.
     """
     m = state.pixels.shape[0]
     if m < 8:
-        return default_finger_half, default_wrist_len
+        L_f_fb = (
+            0.5 * float(gripper_width_m)
+            if (gripper_width_m is not None and float(gripper_width_m) > 0.01)
+            else default_finger_half
+        )
+        return L_f_fb, default_wrist_len
     v2_off = 4 if m == 8 else 6
     u_L0 = np.concatenate([state.pixels[0:2], state.pixels[v2_off:v2_off + 2]])
     u_R0 = np.concatenate([state.pixels[2:4], state.pixels[v2_off + 2:v2_off + 4]])
     u_mid0 = 0.5 * (u_L0 + u_R0)
 
-    r_lr = np.linalg.lstsq(J_tcp, u_R0 - u_L0, rcond=None)[0]
-    L_f = float(np.clip(0.5 * float(np.linalg.norm(r_lr)), 0.005, 0.25))
+    if gripper_width_m is not None and float(gripper_width_m) > 0.01:
+        L_f = 0.5 * float(gripper_width_m)
+    else:
+        r_lr = np.linalg.lstsq(J_tcp, u_R0 - u_L0, rcond=None)[0]
+        L_f = float(np.clip(0.5 * float(np.linalg.norm(r_lr)), 0.005, 0.25))
 
     L_w = default_wrist_len
     if m == 12:
