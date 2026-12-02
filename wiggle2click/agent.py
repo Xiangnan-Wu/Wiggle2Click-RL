@@ -129,8 +129,6 @@ class WiggleToClickAgent:
         self._held_height_m: float = 0.0
         self._last_pinch_diam_m: float = 0.0
         self._held_diam_m: float = 0.0
-        self._last_pinch_xy_diam_m: float = 0.0
-        self._held_xy_diam_m: float = 0.0
         self._last_pinch_desc: Optional[str] = None
         self._last_pinch_span_px: float = 0.0
         self._held_target_desc: Optional[str] = None
@@ -294,8 +292,8 @@ class WiggleToClickAgent:
             return base_hover
         assert self.state is not None
         d_curr = np.linalg.lstsq(J_tcp, self.state.tcp_pixels() - u_target_raw, rcond=None)[0]
-        # Account for both the held object hanging below TCP and container rim sitting ~0.5*dest_height above bbox center
-        clearance_z = max(base_hover, self._held_height_m + 0.65 * max(0.0, dest_height_m) + 0.03)
+        # Account for both the held object hanging below TCP and container rim sitting 0.5*dest_height above bbox center
+        clearance_z = max(base_hover, self._held_height_m + 0.5 * max(0.0, dest_height_m) + 0.03)
         return float(max(clearance_z, float(d_curr[2])))
 
     def _measure_held_object_offset(
@@ -306,8 +304,8 @@ class WiggleToClickAgent:
         """Option A: Pure 2D visual closed-loop measurement of the held object's live 3D offset
         from the tracked TCP (`d_held_3d = p_held - p_tcp`) across both uncalibrated fixed views.
 
-        Zero hardcoded magic numbers: validated purely by SVD epipolar consistency and the rigid
-        physical boundary invariant `||p_held - p_tcp|| <= 0.55 * D_eff` (since the grasp contact
+        Zero hardcoded magic numbers: validated purely by SVD epipolar consistency and the exact
+        rigid-body circumradius invariant `||p_held - p_tcp|| <= 0.5 * D_eff` (since the grasp contact
         lies on or inside the object boundary, centroid distance cannot exceed the object's radius).
         """
         if not hasattr(self.vlm, "ground_target_dual_view") or self.state is None or self.J is None:
@@ -340,29 +338,19 @@ class WiggleToClickAgent:
         u_tcp4 = self.state.tcp_pixels()
         d_held_3d = np.linalg.lstsq(J_tcp, u_held4 - u_tcp4, rcond=None)[0]
 
-        d_xy_m = self._estimate_bbox_xy_diam_m(
+        diam_m = self._estimate_bbox_diam_m(
             g_held.get("bbox_v1"), g_held.get("bbox_v2"), batch_live.shape1, batch_live.shape2, J_tcp
         )
-        h_z_m = self._estimate_bbox_height_m(
-            g_held.get("bbox_v1"), g_held.get("bbox_v2"), batch_live.shape1, batch_live.shape2, J_tcp
-        )
-        diam_m = float(np.hypot(d_xy_m, h_z_m))
-        eff_diam_m = min(diam_m, 1.4 * self._held_diam_m) if self._held_diam_m > 1e-3 else diam_m
-        eff_xy_m = min(d_xy_m, 1.4 * self._held_xy_diam_m) if self._held_xy_diam_m > 1e-3 else d_xy_m
-        r_bound_m = 0.55 * eff_diam_m
-        r_xy_bound_m = 0.55 * max(eff_xy_m, 0.06)
-        accepted = (
-            eff_diam_m > 1e-3
-            and float(np.linalg.norm(d_held_3d)) <= r_bound_m
-            and float(np.linalg.norm(d_held_3d[:2])) <= r_xy_bound_m
-        )
+        # Rigid-body size conservation + circumradius invariant: grasp point lies on/inside object -> ||d|| <= D / 2
+        eff_diam_m = min(diam_m, self._held_diam_m) if self._held_diam_m > 1e-3 else diam_m
+        r_bound_m = 0.5 * eff_diam_m
+        accepted = eff_diam_m > 1e-3 and float(np.linalg.norm(d_held_3d)) <= r_bound_m
         meta = {
             **g_held,
             "accepted": bool(accepted),
             "d_held_cm": [round(float(x) * 100.0, 2) for x in d_held_3d],
             "diam_cm": round(diam_m * 100.0, 2),
             "r_bound_cm": round(r_bound_m * 100.0, 2),
-            "r_xy_bound_cm": round(r_xy_bound_m * 100.0, 2),
         }
         if not accepted:
             return np.zeros(3, dtype=np.float64), meta
@@ -451,7 +439,12 @@ class WiggleToClickAgent:
             else (1 if self.config.mode in ("tcp", "tool_tip") else 2)
         )
         k1, k2, b_restored, fg_masks = reanchor_held_hand_by_wiggle(
-            env, dof=self.config.dof, num_kpts=num_kpts, wiggle_m=float(self.config.probe.delta_trans)
+            env,
+            dof=self.config.dof,
+            num_kpts=num_kpts,
+            wiggle_m=float(self.config.probe.delta_trans),
+            J_tcp=extract_tcp_jacobian_4x3(self.J),
+            wrist_axis_3d=self._wrist_axis_3d,
         )
         if isinstance(self.tracker, SAM2HandMaskTracker):
             self.state = self.tracker.initialize(b_restored, k1, k2, fg_masks=fg_masks)
@@ -475,8 +468,6 @@ class WiggleToClickAgent:
         self._held_height_m = 0.0
         self._last_pinch_diam_m = 0.0
         self._held_diam_m = 0.0
-        self._last_pinch_xy_diam_m = 0.0
-        self._held_xy_diam_m = 0.0
         self._last_pinch_desc = None
         self._last_pinch_span_px = 0.0
         self._held_target_desc = None
@@ -553,7 +544,6 @@ class WiggleToClickAgent:
             if cmd.gripper_state == "open":
                 self._held_height_m = 0.0
                 self._held_diam_m = 0.0
-                self._held_xy_diam_m = 0.0
                 self._held_target_desc = None
                 self._held_span_px = 0.0
                 # Clean post-release disengage: back off 6 cm straight along wrist axis +w_curr so open fingers
@@ -562,7 +552,7 @@ class WiggleToClickAgent:
                     J_tcp_rel = extract_tcp_jacobian_4x3(self.J)
                     w_rel = self._current_wrist_axis_3d(J_tcp_rel)
                     retract_m = 0.06
-                    n_ret = 3
+                    n_ret = max(1, int(np.ceil(retract_m / max(self.config.servo.max_step_trans, 1e-3))))
                     d_step_3 = (retract_m / float(n_ret)) * w_rel
                     d_step = np.zeros(self.config.dof, dtype=np.float64)
                     d_step[:3] = d_step_3
@@ -579,7 +569,6 @@ class WiggleToClickAgent:
                 holding_ok = self._is_holding_object(env)
                 self._held_height_m = self._last_pinch_height_m if holding_ok else 0.0
                 self._held_diam_m = self._last_pinch_diam_m if holding_ok else 0.0
-                self._held_xy_diam_m = self._last_pinch_xy_diam_m if holding_ok else 0.0
                 self._held_target_desc = self._last_pinch_desc if holding_ok else None
                 self._held_span_px = self._last_pinch_span_px if holding_ok else 0.0
             gap_str = ""
@@ -660,10 +649,9 @@ class WiggleToClickAgent:
                     # so any subsequent grasp still gets full _safe_hover_z clearance & Option A held-object context!
                     if not self._is_holding_object(env):
                         self._last_pinch_height_m = dest_height_m
-                        self._last_pinch_xy_diam_m = self._estimate_bbox_xy_diam_m(
+                        self._last_pinch_diam_m = self._estimate_bbox_diam_m(
                             g.get("bbox_v1"), g.get("bbox_v2"), batch.shape1, batch.shape2, J_tcp
                         )
-                        self._last_pinch_diam_m = float(np.hypot(self._last_pinch_xy_diam_m, dest_height_m))
                         self._last_pinch_desc = cmd.target
                         b1_c = g.get("bbox_v1") or [0.0, 0.0, 0.0, 0.0]
                         self._last_pinch_span_px = float(max(
@@ -730,8 +718,7 @@ class WiggleToClickAgent:
 
             if tilted_mode and cmd.approach == "top" and self.config.hover_meters > 0.0:
                 # Universal 6-DoF pre-approach along the live wrist axis +w_curr (generalizes top-down +z!):
-                # Stage 1: Stage clear along +w_curr (e.g. 11 cm in front of a horizontal handle, zero collision)
-                pre_m = max(self.config.hover_meters, 0.11)
+                pre_m = self.config.hover_meters
                 u_pre = u_target_raw + pre_m * (J_tcp @ w_curr) + z_off_m * J_tcp[:, 2]
                 self._emit_target("CLICK WRIST-AXIS PRE-APPROACH", u_pre, cmd.grounding_info)
                 self.J, self.state, hover_out = self.servo.servo_to_target(
@@ -761,7 +748,7 @@ class WiggleToClickAgent:
                     # One camera self-occluded behind tilted wrist: slide linearly along -w_curr from pre-approach
                     self._emit_target("CLICK WRIST-AXIS INSERT (AXIS)", u_target_raw, cmd.grounding_info)
                     rem = pre_m + insert_m
-                    step_sz = 0.020
+                    step_sz = self.config.servo.max_step_trans
                     steps_in = 0
                     hit_contact = False
                     while rem > 1e-3:
@@ -882,7 +869,7 @@ class WiggleToClickAgent:
             ):
                 # If J_tcp drifted (e.g., after a large 90-deg pinch yaw rotation -> destination epi > tau_epi),
                 # run a safe 0.3s translation-only micro-reprobe in free air BEFORE visual held-object alignment!
-                in_free_air = did_hover or moved_to_target or z_off_m >= 0.03
+                in_free_air = did_hover or moved_to_target or z_off_m >= self.config.probe.delta_trans
                 reprobed_j_tcp = False
                 if in_free_air and epi_res_val > self.config.tau_epi:
                     self._emit_target("CLICK REPROBE J_TCP", None, cmd.grounding_info)
@@ -909,18 +896,16 @@ class WiggleToClickAgent:
                     d_held_3d, g_held = self._measure_held_object_offset(batch_live, J_tcp)
 
                 d_held_xy = d_held_3d[:2]
-                # Vertical hang compensation: when the held object center hangs below TCP (`d_held_z < 0`)
-                # during a low placement descent (`z_off_m <= 6 cm`), lift TCP by `-d_held_z` so the object
-                # itself lands gently on the destination instead of slamming 4-8 cm underground!
+                # Exact 3D held-object centroid placement: when the held object center hangs below TCP
+                # (`d_held_z < 0`), lift TCP by `-d_held_z` (already naturally bounded by circumradius 0.5*D!).
                 dz_hang = 0.0
                 if (
                     g_held is not None
                     and g_held.get("accepted", False)
                     and not moved_to_target
-                    and z_off_m <= 0.06
-                    and float(d_held_3d[2]) < -0.005
+                    and float(d_held_3d[2]) < 0.0
                 ):
-                    dz_hang = float(np.clip(-float(d_held_3d[2]), 0.0, 0.08))
+                    dz_hang = -float(d_held_3d[2])
                     g_held["dz_hang_comp_cm"] = round(dz_hang * 100.0, 2)
 
                 if isinstance(cmd.grounding_info, dict) and g_held is not None:
@@ -931,7 +916,7 @@ class WiggleToClickAgent:
                     u_shift_xy = -(J_tcp[:, 0:2] @ d_held_xy)
                     grounded_note += (
                         f" [visual held-obj align: dxy=({d_held_xy[0]*100:+.1f},{d_held_xy[1]*100:+.1f})cm"
-                        + (f", dz_comp=+{dz_hang*100:.1f}cm" if dz_hang > 0.0 else "")
+                        + (f", dz_comp=+{dz_hang*100:.1f}cm" if dz_hang > 0.010 else "")
                         + "]"
                     )
                     if moved_to_target:
@@ -952,7 +937,7 @@ class WiggleToClickAgent:
                             total_reprobes += align_out.reprobe_count
                             J_tcp = extract_tcp_jacobian_4x3(self.J)
                         u_target_tcp = u_target_raw + (z_off_m + dz_hang) * J_tcp[:, 2] + u_shift_xy
-                elif dz_hang > 0.0 and not moved_to_target:
+                elif dz_hang > 0.010 and not moved_to_target:
                     grounded_note += f" [visual held-obj z-comp: +{dz_hang*100:.1f}cm]"
                     u_target_tcp = u_target_raw + (z_off_m + dz_hang) * J_tcp[:, 2]
 
@@ -990,10 +975,9 @@ class WiggleToClickAgent:
                 self._last_pinch_height_m = self._estimate_bbox_height_m(
                     g.get("bbox_v1"), g.get("bbox_v2"), batch.shape1, batch.shape2, J_tcp
                 )
-                self._last_pinch_xy_diam_m = self._estimate_bbox_xy_diam_m(
+                self._last_pinch_diam_m = self._estimate_bbox_diam_m(
                     g.get("bbox_v1"), g.get("bbox_v2"), batch.shape1, batch.shape2, J_tcp
                 )
-                self._last_pinch_diam_m = float(np.hypot(self._last_pinch_xy_diam_m, self._last_pinch_height_m))
                 self._last_pinch_desc = cmd.target
                 b1_g = g.get("bbox_v1") or [0.0, 0.0, 0.0, 0.0]
                 self._last_pinch_span_px = float(max(
@@ -1286,7 +1270,7 @@ class WiggleToClickAgent:
                                 dot_xy = float(np.clip(np.dot(f_xy, p_xy), -1.0, 1.0))
                                 yaw_align = float(np.arctan2(cross_z, dot_xy))
                     if abs(yaw_align) > np.deg2rad(3.0):
-                        n_y = max(1, int(np.ceil(abs(yaw_align) / np.deg2rad(22.0))))
+                        n_y = max(1, int(np.ceil(abs(yaw_align) / max(self.config.servo.max_step_rot, 1e-3))))
                         _apply_rot(np.array([0.0, 0.0, 0.0, yaw_align], dtype=np.float64), n_y)
 
                 # Exact SO(3) geodesic rotation mapping w_curr -> w_tgt around pinned TCP
@@ -1298,7 +1282,7 @@ class WiggleToClickAgent:
                 self._emit_target("DRAG WRIST HANDLE W", None, cmd.grounding_info)
                 if rot_rad > np.deg2rad(2.0) and kn > 1e-5:
                     k_unit = k_vec / kn
-                    n_r = max(1, int(np.ceil(rot_rad / np.deg2rad(22.0))))
+                    n_r = max(1, int(np.ceil(rot_rad / max(self.config.servo.max_step_rot, 1e-3))))
                     rv = k_unit * rot_rad
                     _apply_rot(np.array([0.0, 0.0, 0.0, rv[0], rv[1], rv[2]], dtype=np.float64), n_r)
 
@@ -1476,7 +1460,7 @@ class WiggleToClickAgent:
                 # Occlusion-safe straight linear drag along p_hat (keeps prismatic motion dead-straight!)
                 self._emit_target("DRAG LINEAR SWEEP (AXIS)", u_end, cmd.grounding_info)
                 rem = dist_m
-                step_sz = 0.022
+                step_sz = self.config.servo.max_step_trans
                 travel_m = 0.0
                 stall_cnt = 0
                 while rem > 1e-3:
@@ -1493,7 +1477,7 @@ class WiggleToClickAgent:
                     act_mv = float(np.dot(fb_d.applied_delta[:3], p_hat)) if fb_d.applied_delta is not None else s_cur
                     travel_m += max(0.0, act_mv)
                     rem -= s_cur
-                    if hasattr(env, "is_success") and env.is_success():
+                    if self.config.early_stop_on_success and hasattr(env, "is_success") and env.is_success():
                         break
                     if act_mv < 0.0015:
                         stall_cnt += 1
@@ -1538,8 +1522,6 @@ class WiggleToClickAgent:
         """Execute a complete multi-turn task episode from raw uncalibrated cameras."""
         log = EpisodeLog(instruction=instruction)
         self._was_holding = False
-        self._pending_grasp_offset_xy = np.zeros(2, dtype=np.float64)
-        self._held_grasp_offset_xy = np.zeros(2, dtype=np.float64)
         self._target_cb = on_servo_target_callback
         J0, _ = self.initialize(env, init_kpts=init_kpts)
         log.initial_jacobian = J0.copy()
@@ -1565,7 +1547,6 @@ class WiggleToClickAgent:
             cursor_before = _cursor_norm(batch, self.state)
             cur_holding = self._is_holding_object(env)
             if self._was_holding and not cur_holding and self._gripper_cmd_state == "close":
-                self._held_grasp_offset_xy = np.zeros(2, dtype=np.float64)
                 log.history.append(
                     "PROPRIOCEPTIVE ALERT: Finger gap dropped to empty — the held object SLIPPED OUT during movement! "
                     "You are NO LONGER holding it. Open the gripper and re-grasp the target object."

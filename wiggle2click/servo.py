@@ -18,7 +18,6 @@ class BroydenServoConfig:
     lam0: float = 1e-2                  # base LM damping (for sub-millimeter precision near target)
     lam_gamma: float = 1e-3             # error-proportional LM damping (smooth motion when far)
     max_step_trans: float = 0.022       # max 2.2 cm translation per servo tick (safe & tracker-friendly)
-    max_step_trans_holding: float = 0.014  # gentler max 1.4 cm/tick when carrying a held object to prevent slip
     max_step_rot: float = np.deg2rad(12.0)  # max 12 deg rotation per servo tick
     pixel_tol: float = 1.6              # convergence threshold (weighted RMS pixel error)
     max_servo_steps: int = 45           # max closed-loop iterations per GUI primitive
@@ -48,13 +47,12 @@ class WeightedBroydenServo:
         self.prober = prober or ActiveJacobianProber(dof=dof)
         self.config = config or BroydenServoConfig()
 
-    def clip_delta(self, dx: np.ndarray, max_step_trans: Optional[float] = None) -> np.ndarray:
+    def clip_delta(self, dx: np.ndarray) -> np.ndarray:
         """Separately clip translation norm and rotation norm for safe compliant control."""
         out = dx.copy()
-        trans_cap = self.config.max_step_trans if max_step_trans is None else float(max_step_trans)
         trans_norm = float(np.linalg.norm(out[:3]))
-        if trans_norm > trans_cap:
-            out[:3] *= trans_cap / trans_norm
+        if trans_norm > self.config.max_step_trans:
+            out[:3] *= self.config.max_step_trans / trans_norm
         if self.dof > 3:
             rot_norm = float(np.linalg.norm(out[3:]))
             if rot_norm > self.config.max_step_rot:
@@ -74,7 +72,6 @@ class WeightedBroydenServo:
         error: np.ndarray,
         visibility: np.ndarray,
         active_dof: Optional[int] = None,
-        max_step_trans: Optional[float] = None,
     ) -> np.ndarray:
         """Compute one Weighted LM-IBVS step:
             dx = -alpha * (J^T W J + lam * D_metric)^{-1} J^T W e.
@@ -97,7 +94,7 @@ class WeightedBroydenServo:
 
         dx = np.zeros(self.dof, dtype=np.float64)
         dx[:d] = dx_sub
-        return self.clip_delta(dx, max_step_trans=max_step_trans)
+        return self.clip_delta(dx)
 
     def broyden_update(
         self,
@@ -250,8 +247,7 @@ class WeightedBroydenServo:
                         ),
                     )
 
-            step_trans_cap = self.config.max_step_trans_holding if holding_object else self.config.max_step_trans
-            dx = self.compute_control_step(J_eff, e, vis, active_dof=active_dof, max_step_trans=step_trans_cap)
+            dx = self.compute_control_step(J_eff, e, vis, active_dof=active_dof)
             if float(np.linalg.norm(dx)) < 1e-6:
                 break
 

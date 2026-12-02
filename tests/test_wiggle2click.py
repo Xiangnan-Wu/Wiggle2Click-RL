@@ -465,8 +465,9 @@ def test_span_invariant_4dof_pinch_error_and_visual_held_align():
     u0_tcp = st_c.tcp_pixels()
     h1, w1 = batch_c.shape1
     h2, w2 = batch_c.shape2
-    r1 = int(np.clip(round(max(112.0, 2.0 * 40.0)), 96, min(h1, w1) // 2 - 4))
-    r2 = int(np.clip(round(max(112.0, 2.0 * 40.0)), 96, min(h2, w2) // 2 - 4))
+    s1_m, s2_m = min(h1, w1), min(h2, w2)
+    r1 = int(np.clip(round(max(0.29 * s1_m, 2.0 * 40.0)), int(round(0.25 * s1_m)), s1_m // 2 - 4))
+    r2 = int(np.clip(round(max(0.29 * s2_m, 2.0 * 40.0)), int(round(0.25 * s2_m)), s2_m // 2 - 4))
     x0_1 = int(np.clip(round(float(u0_tcp[0])) - r1, 0, w1 - 2 * r1))
     y0_1 = int(np.clip(round(float(u0_tcp[1])) - r1, 0, h1 - 2 * r1))
     x0_2 = int(np.clip(round(float(u0_tcp[2])) - r2, 0, w2 - 2 * r2))
@@ -1271,14 +1272,26 @@ def test_v982_perspective_magnification_immunity_and_pure_api_prompt():
 
 
 def test_v983_placement_hang_compensation_radius_guard_and_click_grasp_metadata():
-    """Verify v9.8.3b general placement & carry fixes:
+    """Verify v9.8.3b Tier-3-cleaned general placement, embodiment-agnostic levers, and purity invariants:
     1. Open-gripper semantic click records held object height/diam/desc/span for _safe_hover_z & Option A;
-    2. Option A enforces physical radius invariant (<= 0.55 * eff_diam) rejecting bogus large shifts;
-    3. Vertical hang compensation (`d_held_z < 0`) lands the held object center at dest z (no underground slam);
-    4. Holding servo clips per-tick translation to gentler `max_step_trans_holding`;
-    5. Early slip detection aborts descent immediately if object slips during carry lift."""
-    from wiggle2click.geometry import extract_tcp_jacobian_4x3
-    from wiggle2click.types import GUICommand
+    2. Option A enforces exact zero-magic circumradius invariant (<= 0.5 * min(diam, _held_diam));
+    3. Vertical hang compensation (`-d_held_z`) lands the held object center at dest z (no underground slam);
+    4. Early slip detection aborts descent immediately if object slips during carry lift;
+    5. Wide-jaw embodiment generality (14 cm jaw not clipped to Franka 8 cm), pure default prompt, no personal path."""
+    import inspect
+    from wiggle2click.geometry import estimate_hand_lever_arms, extract_tcp_jacobian_4x3
+    from wiggle2click.tracker import SAM2HandMaskTracker
+    from wiggle2click.types import GUICommand, TrackingState
+
+    # Zero-hack hygiene & embodiment-agnostic checks
+    assert not hasattr(BroydenServoConfig(), "max_step_trans_holding")
+    assert inspect.signature(OpenAICompatibleGUIAgent.__init__).parameters["prompt_mode"].default == "pure"
+    assert "/home/wxn" not in SAM2HandMaskTracker().checkpoint
+    J_test = np.array([[400.0, 0.0, 0.0], [0.0, 400.0, 0.0], [400.0, 0.0, 0.0], [0.0, 400.0, 0.0]])
+    # Simulate a 14 cm Robotiq-scale parallel jaw (half-span = 7 cm -> 56 px separation at 400 px/m)
+    st_wide = TrackingState(pixels=np.array([200.0, 200.0, 256.0, 200.0, 200.0, 200.0, 256.0, 200.0]), visibility=np.ones(8))
+    L_f_wide, _ = estimate_hand_lever_arms(J_test, st_wide)
+    assert abs(L_f_wide - 0.07) < 1e-3, f"Wide 14cm jaw must not be clipped to Franka 8cm: got L_f={L_f_wide}"
 
     env = SyntheticTabletopEnv(TabletopConfig(seed=42))
     env.reset(
@@ -1294,21 +1307,9 @@ def test_v983_placement_hang_compensation_radius_guard_and_click_grasp_metadata(
             dof=4,
             mode="fingertips",
             enable_self_discovery=False,
-            servo=BroydenServoConfig(max_step_trans=0.022, max_step_trans_holding=0.012),
         ),
     )
     agent.initialize(env)
-
-    # 1. Gentle holding step cap verified directly
-    J_tcp = agent.J[:4, :3]
-    dx_open = agent.servo.compute_control_step(
-        agent.J, np.ones(8) * 100.0, np.ones(8), active_dof=3, max_step_trans=agent.servo.config.max_step_trans
-    )
-    dx_hold = agent.servo.compute_control_step(
-        agent.J, np.ones(8) * 100.0, np.ones(8), active_dof=3, max_step_trans=agent.servo.config.max_step_trans_holding
-    )
-    assert float(np.linalg.norm(dx_open[:3])) > 0.018
-    assert float(np.linalg.norm(dx_hold[:3])) <= 0.012 + 1e-6
 
     # Helper to project a realistic 3D box around `p3`
     def _make_ground(query: str, p3: np.ndarray, rx: float, rz: float):

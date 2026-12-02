@@ -281,8 +281,6 @@ def self_discover_tcp(
         arm_bin = (fg_z >= fg_thresh).astype(np.uint8) * 255
         arm_bin = cv2.morphologyEx(arm_bin, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
         h_img, w_img = g0.shape
-        # Exclude lower tabletop region where faint cast shadows may appear during Z-wiggle
-        arm_bin[int(0.68 * h_img):, :] = 0
         num_c, labels_c, stats_c, _ = cv2.connectedComponentsWithStats(arm_bin, connectivity=8)
         arm_mask = np.zeros_like(arm_bin)
         for cid in range(1, num_c):
@@ -296,7 +294,6 @@ def self_discover_tcp(
         g_thresh = max(18, int(0.28 * float(diff_grip.max())))
         grip_bin = (diff_grip >= g_thresh).astype(np.uint8) * 255
         grip_bin = cv2.morphologyEx(grip_bin, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-        grip_bin[int(0.68 * h_img):, :] = 0
 
         g_ys, g_xs = np.nonzero(grip_bin)
         if len(g_xs) >= 120:
@@ -395,19 +392,19 @@ def self_discover_hand_keypoints(
     from wiggle2click.tracker import RigidHandFlowTracker
 
     def _fg_z_mask(im0: np.ndarray, imp: np.ndarray, imn: np.ndarray) -> np.ndarray:
-        # Use full RGB L2 difference (much stronger than grayscale for dark black fingertips over warm wood!)
+        # Use full RGB L2 difference (stronger than grayscale for dark fingertips over textured backgrounds)
         f0 = im0.astype(np.float32)
         dp = np.linalg.norm(f0 - imp.astype(np.float32), axis=2)
         dn = np.linalg.norm(f0 - imn.astype(np.float32), axis=2)
         fg = np.minimum(dp, dn)
-        h, _ = fg.shape
-        fg[int(0.68 * h):, :] = 0.0
         thr = max(14.0, 0.12 * float(fg.max()))
-        return (fg >= thr)
+        mask = (fg >= thr).astype(np.uint8) * 255
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        return mask > 0
 
     # Quick Z-wiggle to isolate moving robot hand foreground mask & rough hand center for J_tcp probing
     b_pre = env.read_cameras()
-    delta_m = 0.022
+    delta_m = 0.015
     dz_fg = np.zeros(dof, dtype=np.float64)
     dz_fg[2] = delta_m
     env.move_delta(dz_fg)
@@ -420,22 +417,21 @@ def self_discover_hand_keypoints(
     fg1_init = _fg_z_mask(b_mid.view1, b_zp0.view1, b_zn0.view1)
     fg2_init = _fg_z_mask(b_mid.view2, b_zp0.view2, b_zn0.view2)
 
-    def _mask_bottom_center(fg: np.ndarray) -> np.ndarray:
+    def _mask_centroid(fg: np.ndarray) -> np.ndarray:
+        # Camera-orientation-agnostic moving-hand centroid for relative J_tcp probing
         ys, xs = np.nonzero(fg)
         if len(xs) == 0:
-            return np.array([[fg.shape[1] * 0.5, fg.shape[0] * 0.45]], dtype=np.float64)
-        y_hi = float(np.percentile(ys, 92.0))
-        sel = ys >= y_hi - 24.0
-        return np.array([[float(xs[sel].mean()), float(ys[sel].mean())]], dtype=np.float64)
+            return np.array([[fg.shape[1] * 0.5, fg.shape[0] * 0.5]], dtype=np.float64)
+        return np.array([[float(xs.mean()), float(ys.mean())]], dtype=np.float64)
 
-    scale = b_mid.view1.shape[0] / 384.0
+    roi_sym = int(round(0.16 * min(b_mid.view1.shape[:2])))
     tmp_tr = RigidHandFlowTracker(
         hand_masks=(fg1_init.astype(np.uint8) * 255, fg2_init.astype(np.uint8) * 255),
-        roi_half_width=int(round(52 * scale)),
-        roi_up=int(round(72 * scale)),
-        roi_down=int(round(18 * scale)),
+        roi_half_width=roi_sym,
+        roi_up=roi_sym,
+        roi_down=roi_sym,
     )
-    tmp_tr.initialize(b_mid, _mask_bottom_center(fg1_init), _mask_bottom_center(fg2_init))
+    tmp_tr.initialize(b_mid, _mask_centroid(fg1_init), _mask_centroid(fg2_init))
     J_tcp = np.zeros((4, 3), dtype=np.float64)
     b_zp = b_zp0
     b_zn = b_zn0
@@ -467,13 +463,23 @@ def self_discover_hand_keypoints(
     fg1 = _fg_z_mask(b_open.view1, b_zp.view1, b_zn.view1)
     fg2 = _fg_z_mask(b_open.view2, b_zp.view2, b_zn.view2)
 
-    def _discover_two_tips_clean(img_open: np.ndarray, img_closed: np.ndarray, fg_arm: np.ndarray) -> np.ndarray:
+    def _distal_dir(jz_2d: np.ndarray) -> np.ndarray:
+        # Camera-orientation-agnostic distal direction: world -z (pointing from wrist toward fingertips)
+        n = float(np.linalg.norm(jz_2d))
+        if n > 1e-3:
+            return (-jz_2d / n).astype(np.float64)
+        return np.array([0.0, 1.0], dtype=np.float64)
+
+    distal1 = _distal_dir(J_tcp[0:2, 2])
+    distal2 = _distal_dir(J_tcp[2:4, 2])
+
+    def _discover_two_tips_clean(
+        img_open: np.ndarray, img_closed: np.ndarray, fg_arm: np.ndarray, d_distal: np.ndarray
+    ) -> np.ndarray:
         """Pure-RGB foreground-intersected anti-parallel flow clustering for solid fingertip pads."""
         h, w = img_open.shape[:2]
         diff = np.linalg.norm(img_open.astype(np.float32) - img_closed.astype(np.float32), axis=2)
-        diff[int(0.68 * h):, :] = 0.0
         # STRICTLY intersect with exact un-dilated moving-arm foreground in `img_open`!
-        # Never dilate outward into static background (dark robot base / striped wine rack).
         diff_fg = diff * fg_arm.astype(np.float32)
         dmax = float(diff_fg.max())
         if dmax < 15.0:
@@ -488,9 +494,10 @@ def self_discover_hand_keypoints(
         if len(xs) < 16:
             return _extract_two_fingertips(img_open, img_closed, cfg)
 
-        # Keep distal 60% of moving foreground finger pixels (= actual black fingertips!)
-        y_cut = float(np.percentile(ys, 40.0))
-        sel = ys >= y_cut
+        # Keep distal 60% of moving foreground finger pixels along world -z (camera-orientation-agnostic!)
+        proj_all = xs.astype(np.float64) * d_distal[0] + ys.astype(np.float64) * d_distal[1]
+        s_cut = float(np.percentile(proj_all, 40.0))
+        sel = proj_all >= s_cut
         xs_f, ys_f = xs[sel], ys[sel]
         pts = np.stack([xs_f, ys_f], axis=1).astype(np.float32)
         wts = diff_fg[ys_f, xs_f].astype(np.float64)
@@ -507,7 +514,7 @@ def self_discover_hand_keypoints(
         _, labels, _ = cv2.kmeans(feats, 2, None, criteria, 10, cv2.KMEANS_PP_CENTERS)
         labels = labels.ravel()
 
-        # Prefer interior pixels of `fg_arm` (higher distance transform) so CoTracker3 query patches
+        # Prefer interior pixels of `fg_arm` (higher distance transform) so tracker query patches
         # sit squarely on the solid moving finger rather than on a 1px silhouette boundary!
         fg_dist = cv2.distanceTransform(fg_arm.astype(np.uint8) * 255, cv2.DIST_L2, 3)
 
@@ -519,8 +526,9 @@ def self_discover_hand_keypoints(
             else:
                 cp = pts[idx]
                 cw = wts[idx]
-                vc = float(np.percentile(cp[:, 1], 45.0))
-                sub = cp[:, 1] >= vc
+                cp_proj = cp[:, 0].astype(np.float64) * d_distal[0] + cp[:, 1].astype(np.float64) * d_distal[1]
+                sc = float(np.percentile(cp_proj, 45.0))
+                sub = cp_proj >= sc
                 cand_pts = cp[sub] if np.sum(sub) >= 3 else cp
                 cand_w = cw[sub] if np.sum(sub) >= 3 else cw
                 # Weight by interior distance so centroid stays solidly inside the finger pad
@@ -537,31 +545,32 @@ def self_discover_hand_keypoints(
         tips.sort(key=lambda p: (float(p[0]), float(p[1])))
         return np.array(tips, dtype=np.float64)
 
-    tips1 = _discover_two_tips_clean(b_open.view1, b_closed.view1, fg1)  # (2, 2)
-    tips2 = _discover_two_tips_clean(b_open.view2, b_closed.view2, fg2)  # (2, 2)
+    tips1 = _discover_two_tips_clean(b_open.view1, b_closed.view1, fg1, distal1)  # (2, 2)
+    tips2 = _discover_two_tips_clean(b_open.view2, b_closed.view2, fg2, distal2)  # (2, 2)
 
     def _find_coupled_pair(
         img_open: np.ndarray,
         img_closed: np.ndarray,
         fg_arm: np.ndarray,
         d_pred: np.ndarray,
+        d_distal: np.ndarray,
     ) -> np.ndarray | None:
         """Recover both solid foreground fingertip pads (p0, p1) in `fg_arm` whose separation matches `d_pred`
         (predicted purely from the other view via probed J_tcp, zero calibration!)."""
         h, w = img_open.shape[:2]
         diff = np.linalg.norm(img_open.astype(np.float32) - img_closed.astype(np.float32), axis=2)
-        diff[int(0.68 * h):, :] = 0.0
         fg_dist = cv2.distanceTransform(fg_arm.astype(np.uint8) * 255, cv2.DIST_L2, 3)
         score = np.where(fg_arm & (diff >= 10.0), np.sqrt(diff) * (fg_dist + 0.5), 0.0).astype(np.float32)
         ys, xs = np.nonzero(score > 0.0)
         if len(xs) < 4:
-            # Fallback to fg_arm interior even if gripper diff is faint over matching-color wood
+            # Fallback to fg_arm interior even if gripper diff is faint over matching-color background
             score = np.where(fg_arm, fg_dist + 0.5, 0.0).astype(np.float32)
             ys, xs = np.nonzero(score > 0.0)
         if len(xs) < 4:
             return None
-        y_cut = float(np.percentile(ys, 35.0))
-        sel = ys >= y_cut
+        proj_c = xs.astype(np.float64) * d_distal[0] + ys.astype(np.float64) * d_distal[1]
+        s_cut = float(np.percentile(proj_c, 35.0))
+        sel = proj_c >= s_cut
         xs_c, ys_c = (xs[sel], ys[sel]) if np.sum(sel) >= 4 else (xs, ys)
 
         dx, dy = float(d_pred[0]), float(d_pred[1])
@@ -574,9 +583,10 @@ def self_discover_hand_keypoints(
         xs_v, ys_v, px1_v, py1_v = xs_c[valid], ys_c[valid], px1[valid], py1[valid]
         s0 = score[ys_v, xs_v]
         s1_near = score_dil[py1_v, px1_v]
-        y_norm = (ys_v - ys_v.min()) / max(float(ys_v.max() - ys_v.min()), 1.0)
+        proj_v = xs_v.astype(np.float64) * d_distal[0] + ys_v.astype(np.float64) * d_distal[1]
+        p_norm = (proj_v - proj_v.min()) / max(float(proj_v.max() - proj_v.min()), 1.0)
         # Geometric mean requires BOTH endpoints to be genuine moving foreground fingers!
-        pair_score = np.sqrt(s0 * s1_near) * (0.80 + 0.40 * y_norm)
+        pair_score = np.sqrt(s0 * s1_near) * (0.80 + 0.40 * p_norm)
         best = int(np.argmax(pair_score))
         if float(pair_score[best]) <= 0.0:
             return None
@@ -606,7 +616,7 @@ def self_discover_hand_keypoints(
                 float(np.linalg.norm(d2_vec + d2_pred)),
             )
             if err_dir > 0.22 * max(float(np.linalg.norm(d2_pred)), 1.0):
-                rec2 = _find_coupled_pair(b_open.view2, b_closed.view2, fg2, d2_pred)
+                rec2 = _find_coupled_pair(b_open.view2, b_closed.view2, fg2, d2_pred, distal2)
                 if rec2 is not None:
                     tips2 = rec2
         else:
@@ -616,7 +626,7 @@ def self_discover_hand_keypoints(
                 float(np.linalg.norm(d1_vec + d1_pred)),
             )
             if err_dir > 0.22 * max(float(np.linalg.norm(d1_pred)), 1.0):
-                rec1 = _find_coupled_pair(b_open.view1, b_closed.view1, fg1, d1_pred)
+                rec1 = _find_coupled_pair(b_open.view1, b_closed.view1, fg1, d1_pred, distal1)
                 if rec1 is not None:
                     tips1 = rec1
 
@@ -653,6 +663,9 @@ def reanchor_held_hand_by_wiggle(
     dof: int = 4,
     num_kpts: int = 2,
     wiggle_m: float = 0.025,
+    J_tcp: np.ndarray | None = None,
+    wrist_axis_3d: np.ndarray | None = None,
+    wrist_offset_m: float = 0.065,
 ) -> tuple[np.ndarray, np.ndarray, CameraBatch, tuple[np.ndarray, np.ndarray]]:
     """Hold-safe tracker recovery (ZERO gripper opening, ZERO wrist twist).
 
@@ -676,7 +689,13 @@ def reanchor_held_hand_by_wiggle(
     env.move_delta(-dx)
     b_restored = env.read_cameras()
 
-    def _locate_moving_tip(img0: np.ndarray, img_z: np.ndarray, img_x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def _locate_moving_tip(
+        img0: np.ndarray,
+        img_z: np.ndarray,
+        img_x: np.ndarray,
+        jz_2d: np.ndarray | None,
+        dw_2d: np.ndarray | None,
+    ) -> tuple[np.ndarray, np.ndarray]:
         g0 = cv2.cvtColor(img0, cv2.COLOR_RGB2GRAY)
         gz = cv2.cvtColor(img_z, cv2.COLOR_RGB2GRAY)
         gx = cv2.cvtColor(img_x, cv2.COLOR_RGB2GRAY)
@@ -695,26 +714,52 @@ def reanchor_held_hand_by_wiggle(
             c = np.array([0.5 * w_img, 0.5 * h_img], dtype=np.float64)
             return np.tile(c, (num_kpts, 1)), binary
 
-        # Locate the distal (bottom-most) moving tip band of the gripper + held object
-        v_bot = int(np.percentile(ys, 92))
-        band = (ys >= v_bot - 22) & (ys <= v_bot + 4)
+        # Camera-orientation-agnostic distal band along -J_tcp[:, 2] (falls back to +y if J_tcp not supplied)
+        if jz_2d is not None and float(np.linalg.norm(jz_2d)) > 1e-3:
+            d_distal = -jz_2d / float(np.linalg.norm(jz_2d))
+        else:
+            d_distal = np.array([0.0, 1.0], dtype=np.float64)
+        proj = xs.astype(np.float64) * d_distal[0] + ys.astype(np.float64) * d_distal[1]
+        band_px = 0.06 * min(h_img, w_img)
+        p_hi = float(np.percentile(proj, 92.0))
+        band = (proj >= p_hi - band_px) & (proj <= p_hi + 0.2 * band_px)
         bx, by = (xs[band], ys[band]) if int(np.sum(band)) >= 12 else (xs, ys)
         w_pix = fg[by, bx].astype(np.float64) + 1.0
         cx = float(np.average(bx, weights=w_pix))
         cy = float(np.average(by, weights=w_pix))
         if num_kpts == 1:
             return np.array([[cx, cy]], dtype=np.float64), binary
-        spread = float(np.clip(0.25 * (float(np.percentile(bx, 85)) - float(np.percentile(bx, 15))), 3.0, 14.0))
+        t_perp = np.array([-d_distal[1], d_distal[0]], dtype=np.float64)
+        proj_t = bx.astype(np.float64) * t_perp[0] + by.astype(np.float64) * t_perp[1]
+        spread = float(np.clip(
+            0.25 * (float(np.percentile(proj_t, 85)) - float(np.percentile(proj_t, 15))),
+            3.0,
+            0.04 * min(h_img, w_img),
+        ))
+        p_mid = np.array([cx, cy], dtype=np.float64)
         pts = [
-            np.array([np.clip(cx - spread, 2.0, w_img - 3.0), np.clip(cy, 2.0, h_img - 3.0)], dtype=np.float64),
-            np.array([np.clip(cx + spread, 2.0, w_img - 3.0), np.clip(cy, 2.0, h_img - 3.0)], dtype=np.float64),
+            np.clip(p_mid - spread * t_perp, [2.0, 2.0], [w_img - 3.0, h_img - 3.0]),
+            np.clip(p_mid + spread * t_perp, [2.0, 2.0], [w_img - 3.0, h_img - 3.0]),
         ]
         while len(pts) < num_kpts:
-            pts.append(np.array([cx, max(2.0, cy - 28.0)], dtype=np.float64))
+            if dw_2d is not None:
+                w_pt = p_mid + dw_2d
+            else:
+                w_pt = p_mid - (0.075 * min(h_img, w_img)) * d_distal
+            pts.append(np.clip(w_pt, [2.0, 2.0], [w_img - 3.0, h_img - 3.0]))
         return np.stack(pts[:num_kpts], axis=0), binary
 
-    k1, m1 = _locate_moving_tip(b0.view1, b_z.view1, b_x.view1)
-    k2, m2 = _locate_moving_tip(b0.view2, b_z.view2, b_x.view2)
+    dw1 = dw2 = None
+    jz1 = jz2 = None
+    if J_tcp is not None and J_tcp.shape == (4, 3):
+        jz1, jz2 = J_tcp[0:2, 2], J_tcp[2:4, 2]
+        w_u = np.asarray(wrist_axis_3d if wrist_axis_3d is not None else [0.0, 0.0, 1.0], dtype=np.float64).ravel()[:3]
+        w_u = w_u / (float(np.linalg.norm(w_u)) + 1e-9)
+        dw4 = float(wrist_offset_m) * (J_tcp @ w_u)
+        dw1, dw2 = dw4[0:2], dw4[2:4]
+
+    k1, m1 = _locate_moving_tip(b0.view1, b_z.view1, b_x.view1, jz1, dw1)
+    k2, m2 = _locate_moving_tip(b0.view2, b_z.view2, b_x.view2, jz2, dw2)
     return k1, k2, b_restored, (m1, m2)
 
 

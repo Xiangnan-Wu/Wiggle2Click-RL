@@ -459,7 +459,7 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         grounding_enable_thinking: bool = False,
         extra_body: Optional[dict] = None,
         system_prompt: Optional[str] = None,
-        prompt_mode: str = "legacy",
+        prompt_mode: str = "pure",
         timeout: float = 180.0,
     ):
         from openai import OpenAI  # type: ignore
@@ -712,7 +712,8 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
 
         def _make_tcp_crop(img: np.ndarray, tc: np.ndarray, span_px: float) -> tuple[np.ndarray, int, int, int]:
             hh, ww = img.shape[:2]
-            r = int(np.clip(round(max(112.0, 2.0 * span_px)), 96, min(hh, ww) // 2 - 4))
+            s_min = min(hh, ww)
+            r = int(np.clip(round(max(0.29 * s_min, 2.0 * span_px)), int(round(0.25 * s_min)), s_min // 2 - 4))
             x0 = int(np.clip(round(float(tc[0])) - r, 0, ww - 2 * r))
             y0 = int(np.clip(round(float(tc[1])) - r, 0, hh - 2 * r))
             side = 2 * r
@@ -744,7 +745,7 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         p_held = (
             f'This close-up is centered on the robot gripper fingertips, which are currently holding an object{desc_hint}.\n'
             'Locate the tight 2D bounding box [x1, y1, x2, y2] (integers 0..1000 inside this close-up) of ONLY the held object itself — '
-            'strictly EXCLUDE the grey/silver robot gripper body, wrist, and fingers.\n'
+            'strictly EXCLUDE the robot gripper body, wrist, and fingers.\n'
             'Output ONLY JSON: {"bbox_2d": [x1, y1, x2, y2]}'
         )
         t_h0 = time.time()
@@ -786,7 +787,7 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
                 p_epi2 = (
                     f'The bright green line passes through the held object{desc_hint}.\n'
                     'Locate the tight 2D bounding box [x1, y1, x2, y2] (0..1000) of ONLY the held object lying ON the green line '
-                    '(strictly EXCLUDE the grey/silver robot gripper and fingers).\n'
+                    '(strictly EXCLUDE the robot gripper and fingers).\n'
                     'Output ONLY JSON: {"bbox_2d": [x1, y1, x2, y2]}'
                 )
                 try:
@@ -815,7 +816,7 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
                 p_epi1 = (
                     f'The bright green line passes through the held object{desc_hint}.\n'
                     'Locate the tight 2D bounding box [x1, y1, x2, y2] (0..1000) of ONLY the held object lying ON the green line '
-                    '(strictly EXCLUDE the grey/silver robot gripper and fingers).\n'
+                    '(strictly EXCLUDE the robot gripper and fingers).\n'
                     'Output ONLY JSON: {"bbox_2d": [x1, y1, x2, y2]}'
                 )
                 try:
@@ -1049,9 +1050,9 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
             im1_rgb = prompt_image[:, :w1]
             im2_rgb = prompt_image[:, w1 + sep_w:]
             user_content = [
-                {"type": "text", "text": "Image 1 — VIEW 1 (front view):"},
+                {"type": "text", "text": "Image 1 — VIEW 1:"},
                 {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{_encode_image_b64(im1_rgb)}"}},
-                {"type": "text", "text": "Image 2 — VIEW 2 (side view):"},
+                {"type": "text", "text": "Image 2 — VIEW 2:"},
                 {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{_encode_image_b64(im2_rgb)}"}},
             ]
             if batch.wrist is not None:

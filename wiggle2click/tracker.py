@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import os
 from typing import Optional
 import cv2
 import numpy as np
@@ -1060,6 +1061,8 @@ class _SingleViewSAM2Stream:
             if (fg_mask is not None and int(np.count_nonzero(fg_mask)) >= 20)
             else None
         )
+        img_area = int(masks.shape[1] * masks.shape[2])
+        max_init_tip_area = max(650, int(round(0.0045 * img_area)))
         for _ in range(2):
             reprompt = False
             for i in range(min(k, 2)):
@@ -1077,7 +1080,7 @@ class _SingleViewSAM2Stream:
                             extra_neg[i].append(np.array([float(xs_l[far_l]), float(ys_l[far_l])], dtype=np.float64))
                             reprompt = True
                             continue
-                if area_i > 650:
+                if area_i > max_init_tip_area:
                     ys_m, xs_m = np.nonzero(masks[i])
                     d_far = np.hypot(xs_m - kpts[i, 0], ys_m - kpts[i, 1])
                     far_idx = int(np.argmax(d_far))
@@ -1266,7 +1269,7 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
 
     def __init__(
         self,
-        checkpoint: str = "/home/wxn/cgvm_pilot_20261030/weights/sam2.1_hiera_large.pt",
+        checkpoint: Optional[str] = None,
         model_cfg: str = "configs/sam2.1/sam2.1_hiera_l.yaml",
         device: str = "cuda",
         score_thresh: float = 0.62,
@@ -1276,7 +1279,7 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
         action_guided: bool = True,
         rigid_3pt_guard: bool = True,
     ):
-        self.checkpoint = checkpoint
+        self.checkpoint = checkpoint or os.environ.get("SAM2_CHECKPOINT", "weights/sam2.1_hiera_large.pt")
         self.model_cfg = model_cfg
         self.device = device
         self.score_thresh = float(score_thresh)
@@ -1328,7 +1331,7 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
 
     @staticmethod
     def load_shared_predictor(
-        checkpoint: str = "/home/wxn/cgvm_pilot_20261030/weights/sam2.1_hiera_large.pt",
+        checkpoint: Optional[str] = None,
         model_cfg: str = "configs/sam2.1/sam2.1_hiera_l.yaml",
         device: str = "cuda",
     ):
@@ -1336,8 +1339,9 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
         import torch  # type: ignore
         from sam2.build_sam import build_sam2_video_predictor  # type: ignore
 
+        ckpt = checkpoint or os.environ.get("SAM2_CHECKPOINT", "weights/sam2.1_hiera_large.pt")
         dev = device if torch.cuda.is_available() else "cpu"
-        pred = build_sam2_video_predictor(model_cfg, checkpoint, device=dev)
+        pred = build_sam2_video_predictor(model_cfg, ckpt, device=dev)
         pred.eval()
         return pred
 
@@ -1560,7 +1564,7 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
             lr_b = blended[1] - blended[0]
             lr_bn = float(np.linalg.norm(lr_b))
             if lr_bn > 1e-6:
-                half_w = 0.5 * float(np.clip(self._last_grip_w_m, 0.006, 0.10)) if self._last_grip_w_m is not None else 0.5 * lr_bn
+                half_w = 0.5 * float(np.clip(self._last_grip_w_m, 0.004, 0.30)) if self._last_grip_w_m is not None else 0.5 * lr_bn
                 ja = lr_b / lr_bn
                 blended[0] = -half_w * ja
                 blended[1] = +half_w * ja
@@ -1757,7 +1761,7 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
                     step_du2[i] = du_tcp4[2:4]
 
         if gripper_width_m is not None and k >= 2 and self._lever_3d is not None and self._jaw_axis_3d is not None:
-            g_new = float(np.clip(gripper_width_m, 0.006, 0.10))
+            g_new = float(np.clip(gripper_width_m, 0.004, 0.30))
             half_new = 0.5 * g_new
             rL_old = self._lever_3d[0].copy()
             rR_old = self._lever_3d[1].copy()
@@ -1830,12 +1834,15 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
                     axis=2,
                 )
 
+        img_area = int(masks.shape[1] * masks.shape[2])
+        large_area_thr = 0.0055 * float(img_area)
+        min_max_area_floor = int(round(0.0033 * float(img_area)))
         for i in range(k):
             ia = float(init_areas[i])
-            min_frac = 0.08 if (ia >= 800.0 and float(scores[i]) >= 0.78) else self.min_area_frac
+            min_frac = 0.08 if (ia >= large_area_thr and float(scores[i]) >= 0.78) else self.min_area_frac
             min_area = max(20, int(round(min_frac * ia)))
             max_mult = (2.2 if (self.rigid_3pt_guard and i >= 2) else 2.6) * a_scale
-            max_area = max(480, int(round(max_mult * ia)))
+            max_area = max(min_max_area_floor, int(round(max_mult * ia)))
             du_i = du_pred[i] if du_pred is not None else None
             pred_i = pred_pts[i] if pred_pts is not None else None
             du_mag = float(np.linalg.norm(du_i)) if du_i is not None else 0.0
@@ -2188,12 +2195,14 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
         self._init_areas1, self._init_areas2 = a1.copy(), a2.copy()
         self._max_pair1 = CoTracker3OnlineTracker._rigid_pair_bounds(c1)
         self._max_pair2 = CoTracker3OnlineTracker._rigid_pair_bounds(c2)
-        # Tighter fingertip-to-fingertip bound (two jaws <= 8cm apart cannot drift >58px apart!)
+        # Resolution-relative fingertip-to-fingertip bound (scales cleanly with jaw width & image resolution)
         if self._n_kpts >= 2:
             d01_1 = float(np.linalg.norm(c1[0] - c1[1]))
             d01_2 = float(np.linalg.norm(c2[0] - c2[1]))
-            self._max_pair1[0, 1] = self._max_pair1[1, 0] = max(2.1 * d01_1, 58.0)
-            self._max_pair2[0, 1] = self._max_pair2[1, 0] = max(2.1 * d01_2, 58.0)
+            s1_min = float(min(batch.shape1))
+            s2_min = float(min(batch.shape2))
+            self._max_pair1[0, 1] = self._max_pair1[1, 0] = max(2.1 * d01_1, 0.15 * s1_min)
+            self._max_pair2[0, 1] = self._max_pair2[1, 0] = max(2.1 * d01_2, 0.15 * s2_min)
         self._last_img1, self._last_img2 = batch.view1.copy(), batch.view2.copy()
         self._last_pts1, self._last_pts2 = c1.copy(), c2.copy()
         self._last_vis1 = np.clip(sc1, 0.5, 1.0)
