@@ -315,6 +315,7 @@ def test_minimal_zero_magic_free_pinch_transfer():
             }
 
     agent.vlm = _StubFreeVLM(env, [], seed=33)
+    from wiggle2click.geometry import extract_tcp_jacobian_4x3
     from wiggle2click.types import GUICommand
     cmd = GUICommand(action="pinch", target="wide container", approach="direct", z_offset_cm=0.0)
     agent.execute_command(env, cmd, batch)
@@ -435,6 +436,7 @@ def test_span_invariant_4dof_pinch_error_and_visual_held_align():
                 "ground_time_s": 1.0,
             }
 
+    from wiggle2click.geometry import extract_tcp_jacobian_4x3
     from wiggle2click.types import GUICommand
     agent.vlm = _StubVisualAlignVLM(env, reject_far=False)
     cmd = GUICommand(action="click", target="the stove", approach="top", z_offset_cm=0.0)
@@ -930,6 +932,7 @@ def test_generic_placement_interaction_fixes():
     1. Holding-aware contact feedback says 'open to release' (NEVER 'close gripper') when holding;
     2. Post-release 6cm disengage lift triggers ONLY when releasing a held object (not empty open);
     3. Proprioceptive DONE-while-holding guard rejects premature DONE once, then permits second DONE."""
+    from wiggle2click.geometry import extract_tcp_jacobian_4x3
     from wiggle2click.types import GUICommand, StepFeedback
 
     env = SyntheticTabletopEnv(TabletopConfig(seed=7))
@@ -1263,7 +1266,163 @@ def test_v982_perspective_magnification_immunity_and_pure_api_prompt():
     ):
         assert forbidden.lower() not in PURE_SYSTEM_PROMPT.lower(), f"Forbidden term in PURE_SYSTEM_PROMPT: {forbidden}"
     assert "do NOT use `drag` to grasp or carry" in PURE_SYSTEM_PROMPT
-    assert "PRIMARY ACTION FOR POSITIONING, LIFTING, CARRYING" in PURE_SYSTEM_PROMPT
+    assert "PRIMARY ACTION FOR APPROACHING AND GRASPING A TARGET" in PURE_SYSTEM_PROMPT
+    assert "PRIMARY ACTION FOR LIFTING, CARRYING A HELD OBJECT, PLACING" in PURE_SYSTEM_PROMPT
+
+
+def test_v983_placement_hang_compensation_radius_guard_and_click_grasp_metadata():
+    """Verify v9.8.3b general placement & carry fixes:
+    1. Open-gripper semantic click records held object height/diam/desc/span for _safe_hover_z & Option A;
+    2. Option A enforces physical radius invariant (<= 0.55 * eff_diam) rejecting bogus large shifts;
+    3. Vertical hang compensation (`d_held_z < 0`) lands the held object center at dest z (no underground slam);
+    4. Holding servo clips per-tick translation to gentler `max_step_trans_holding`;
+    5. Early slip detection aborts descent immediately if object slips during carry lift."""
+    from wiggle2click.geometry import extract_tcp_jacobian_4x3
+    from wiggle2click.types import GUICommand
+
+    env = SyntheticTabletopEnv(TabletopConfig(seed=42))
+    env.reset(
+        ee_pos=np.array([0.0, 0.0, 0.22]),
+        obj_pos=np.array([0.0, 0.0, 0.025]),
+        goal_pos=np.array([0.08, 0.04, 0.05]),
+    )
+    tracker = GroundTruthNoisyTracker(env, mode="fingertips", sigma_pix=0.0)
+    agent = WiggleToClickAgent(
+        vlm=ScriptedNoisyGUIAgent(env, [], seed=42),
+        tracker=tracker,
+        config=WiggleToClickConfig(
+            dof=4,
+            mode="fingertips",
+            enable_self_discovery=False,
+            servo=BroydenServoConfig(max_step_trans=0.022, max_step_trans_holding=0.012),
+        ),
+    )
+    agent.initialize(env)
+
+    # 1. Gentle holding step cap verified directly
+    J_tcp = agent.J[:4, :3]
+    dx_open = agent.servo.compute_control_step(
+        agent.J, np.ones(8) * 100.0, np.ones(8), active_dof=3, max_step_trans=agent.servo.config.max_step_trans
+    )
+    dx_hold = agent.servo.compute_control_step(
+        agent.J, np.ones(8) * 100.0, np.ones(8), active_dof=3, max_step_trans=agent.servo.config.max_step_trans_holding
+    )
+    assert float(np.linalg.norm(dx_open[:3])) > 0.018
+    assert float(np.linalg.norm(dx_hold[:3])) <= 0.012 + 1e-6
+
+    # Helper to project a realistic 3D box around `p3`
+    def _make_ground(query: str, p3: np.ndarray, rx: float, rz: float):
+        b = env.read_cameras()
+        u1, u2 = env.project_point_both_views(p3)
+        corners = [
+            np.array([-rx, -rx, -rz]), np.array([rx, rx, rz]),
+            np.array([-rx, rx, rz]), np.array([rx, -rx, -rz]),
+            np.array([rx, -rx, rz]), np.array([-rx, rx, -rz]),
+        ]
+        pts1 = np.array([env.project_point_both_views(p3 + d)[0] for d in corners])
+        pts2 = np.array([env.project_point_both_views(p3 + d)[1] for d in corners])
+        h1, w1 = b.shape1
+        h2, w2 = b.shape2
+        b1 = [
+            float(np.min(pts1[:, 0]) * 1000.0 / (w1 - 1)),
+            float(np.min(pts1[:, 1]) * 1000.0 / (h1 - 1)),
+            float(np.max(pts1[:, 0]) * 1000.0 / (w1 - 1)),
+            float(np.max(pts1[:, 1]) * 1000.0 / (h1 - 1)),
+        ]
+        b2 = [
+            float(np.min(pts2[:, 0]) * 1000.0 / (w2 - 1)),
+            float(np.min(pts2[:, 1]) * 1000.0 / (h2 - 1)),
+            float(np.max(pts2[:, 0]) * 1000.0 / (w2 - 1)),
+            float(np.max(pts2[:, 1]) * 1000.0 / (h2 - 1)),
+        ]
+        return {
+            "query": query,
+            "bbox_v1": b1,
+            "bbox_v2": b2,
+            "center_v1_px": u1,
+            "center_v2_px": u2,
+            "epipolar_residual": 0.02,
+            "epipolar_consistent": True,
+            "epipolar_disambiguated": False,
+            "epipolar_line_v2": None,
+            "ground_time_s": 0.5,
+        }
+
+    # 2. Open-gripper semantic click populates pre-grasp object metadata -> transferred on gripper close!
+    dest_3d = np.array([0.08, 0.04, 0.05])
+    hang_offset_3d = np.array([-0.030, 0.015, -0.045])  # tall object hanging 4.5 cm below fingertips!
+
+    class _StubV983VLM(ScriptedNoisyGUIAgent):
+        def __init__(self, e):
+            super().__init__(e, [], seed=42)
+            self.bogus_offset = False
+
+        def ground_target_dual_view(self, query, b, st, J, tau_epi=0.28):
+            if "currently grasped" in query:
+                if self.bogus_offset:
+                    # Bogus huge background box (rx=0.18 -> ~38cm) shifted 11 cm sideways!
+                    return _make_ground(query, self.env.ee_pos + np.array([0.11, 0.0, -0.02]), rx=0.18, rz=0.08)
+                return _make_ground(query, self.env.ee_pos + hang_offset_3d, rx=0.04, rz=0.065)
+            if "tall item" in query:
+                return _make_ground(query, np.array([0.0, 0.0, 0.07]), rx=0.04, rz=0.065)
+            return _make_ground(query, dest_3d, rx=0.06, rz=0.02)
+
+    vlm_stub = _StubV983VLM(env)
+    agent.vlm = vlm_stub
+    # Click an object while gripper is OPEN -> must populate _last_pinch_* metadata
+    agent.execute_command(env, GUICommand(action="click", target="tall item", approach="direct"), env.read_cameras())
+    assert agent._last_pinch_desc == "tall item"
+    assert agent._last_pinch_height_m > 0.08
+    assert agent._last_pinch_diam_m > 0.10
+    assert agent._last_pinch_span_px > 5.0
+
+    # Mock holding gripper gap -> close transfers metadata to _held_*
+    held_gap = [0.035]
+    env.gripper_opening_m = lambda: held_gap[0]  # type: ignore[attr-defined]
+    agent.execute_command(env, GUICommand(action="gripper", gripper_state="close"), env.read_cameras())
+    assert agent._held_target_desc == "tall item"
+    assert agent._held_height_m > 0.08
+    assert agent._held_diam_m > 0.10
+
+    # 3. Radius guard rejects bogus 11cm shift even if bogus box claims 38cm diameter!
+    vlm_stub.bogus_offset = True
+    d_bad, meta_bad = agent._measure_held_object_offset(env.read_cameras(), extract_tcp_jacobian_4x3(agent.J))
+    assert np.allclose(d_bad, 0.0)
+    assert meta_bad is not None and meta_bad["accepted"] is False
+
+    # 4. Valid hanging object (`d_held_z = -4.5cm`): vertical hang compensation lands object center right on dest_3d!
+    vlm_stub.bogus_offset = False
+    cmd_place = GUICommand(action="click", target="the destination", approach="top", z_offset_cm=0.0)
+    agent.execute_command(env, cmd_place, env.read_cameras())
+    held_obj_center = env.ee_pos + hang_offset_3d
+    assert float(np.linalg.norm(held_obj_center[:2] - dest_3d[:2])) < 0.015, (
+        f"XY alignment off: obj={held_obj_center}, dest={dest_3d}"
+    )
+    assert abs(float(held_obj_center[2] - dest_3d[2])) < 0.018, (
+        f"Vertical hang compensation failed (slammed underground?): obj_z={held_obj_center[2]:.3f} vs dest_z={dest_3d[2]:.3f}, ee_z={env.ee_pos[2]:.3f}"
+    )
+    assert cmd_place.grounding_info["held_object_align"]["dz_hang_comp_cm"] > 3.0
+
+    # 5. Early slip detection aborts carry descent immediately if object slips during carry lift!
+    env.reset(ee_pos=np.array([0.0, 0.0, 0.10]), obj_pos=np.array([0.0, 0.0, 0.025]), goal_pos=dest_3d)
+    agent.initialize(env)
+    agent._gripper_cmd_state = "close"
+    agent._held_height_m = 0.10
+    call_cnt = [0]
+    orig_move = env.move_delta
+    def _slip_on_lift(dx):
+        call_cnt[0] += 1
+        if call_cnt[0] >= 2:
+            held_gap[0] = 0.001  # object slips out mid-lift!
+        return orig_move(dx)
+    held_gap[0] = 0.035
+    env.move_delta = _slip_on_lift  # type: ignore[method-assign]
+    out_slip, _, _ = agent.execute_command(
+        env, GUICommand(action="click", target="the destination", approach="top", z_offset_cm=0.0), env.read_cameras()
+    )
+    assert out_slip.converged is False
+    assert "slipped out" in out_slip.message.lower()
+
 
 
 

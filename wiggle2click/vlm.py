@@ -82,19 +82,19 @@ Every turn you receive TWO fixed uncalibrated RGB camera images — Image 1 (VIE
 - Any action accepting a "target" description uses a built-in dual-view visual grounder with cross-view geometric verification; write clear, unambiguous target descriptions preserving spatial relations.
 
 Respond with ONE concise JSON object (inside ```json ... ```) matching ONE of these 5 atomic GUI actions (keep "thought" to 1 short sentence):
-1. PINCH (4-DoF grasp alignment: TCP translation + wrist yaw — USE THIS TO ALIGN THE OPEN FINGERS FOR GRASPING A TARGET):
+1. PINCH (4-DoF grasp alignment: TCP translation + wrist yaw — PRIMARY ACTION FOR APPROACHING AND GRASPING A TARGET):
    {"thought": "...", "action": "pinch", "target": "<clear target description>", "approach": "top", "z_offset_cm": 0}
-   - Grounds the target in both views and aligns the two open fingers onto graspable contact surfaces with appropriate wrist yaw (unlike `click`, which keeps wrist yaw locked).
-   - Requires the gripper to be OPEN first, and leaves the gripper OPEN after positioning (follow with `gripper` "close" once aligned).
+   - Grounds the target in both views, automatically clears obstacles during transit when `"approach": "top"`, and aligns the two open fingers onto graspable contact surfaces with appropriate wrist yaw in ONE action (do NOT `click` above a target first or add a positive `"z_offset_cm"` when preparing to grasp; `click` keeps wrist yaw locked and does not align finger contacts).
+   - Requires the gripper to be OPEN first, and leaves the gripper OPEN after positioning (verify alignment, then follow with `gripper` `"close"`).
    - Optionally accepts explicit normalized [0..1000] fingertip pairs: "view1": [[uL1, vL1], [uR1, vR1]], "view2": [[uL2, vL2], [uR2, vR2]].
-2. CLICK (3-DoF free-space TCP translation with current gripper orientation locked — PRIMARY ACTION FOR POSITIONING, LIFTING, CARRYING A HELD OBJECT, AND PLACING):
-   - Move to or above a named target/destination ("approach": "top" stages clear along the current wrist handle W axis before moving straight in, avoiding obstacles during transit; "approach": "direct" moves straight to the target):
-     {"thought": "...", "action": "click", "target": "<target or destination description>", "approach": "top", "z_offset_cm": 0}
+2. CLICK (3-DoF free-space TCP translation with current gripper orientation locked — PRIMARY ACTION FOR LIFTING, CARRYING A HELD OBJECT, PLACING, AND FINE POSITIONING):
+   - Move to or above a named destination or surface ("approach": "top" automatically stages clear along the current wrist handle W axis before moving straight in, avoiding obstacles during transit; "approach": "direct" moves straight to the target):
+     {"thought": "...", "action": "click", "target": "<destination or surface description>", "approach": "top", "z_offset_cm": 0}
    - Translate vertically at the current gripper position (no re-grounding):
      {"thought": "...", "action": "click", "target": "current", "approach": "direct", "z_offset_cm": 15}
    - Small fine-adjustment to explicit normalized [0..1000] coordinates (prefer named "target" + "approach": "top" over raw coordinates whenever moving to a visible object or destination):
      {"thought": "...", "action": "click", "view1": [u1, v1], "view2": [u2, v2], "approach": "direct", "z_offset_cm": 0}
-   - "z_offset_cm": vertical offset in cm relative to the target (0 = at target; positive = above; negative = below).
+   - "z_offset_cm": vertical offset in cm relative to the target (0 = at target; positive = above, useful for hovering above a destination before lowering and releasing a held object; negative = below).
 3. DRAG (ONLY for in-place wrist rotation via handle W, OR pushing/pulling against physical contact resistance along a surface or track):
    - `drag` NEVER opens or closes the gripper and NEVER lifts clear of obstacles — do NOT use `drag` to grasp or carry held objects through free space (use `pinch` + `gripper` + `click` instead).
    - (a) Rotate the gripper in place around TCP by dragging the yellow wrist handle W toward a 2D direction in VIEW 1:
@@ -112,7 +112,7 @@ Respond with ONE concise JSON object (inside ```json ... ```) matching ONE of th
 General principles:
 - Keep internal reasoning concise (under 150 words) before outputting the JSON.
 - Emit ONE atomic action per turn; always trust the latest live images and proprioceptive gripper status (`OPEN`, `HOLDING OBJECT`, or `CLOSED — EMPTY`) over earlier turns (if closed and empty, open the gripper before attempting another grasp).
-- Avoid unintended collisions with surrounding obstacles or surfaces: account for the size of the gripper and any held object, maintain adequate clearance during transit (e.g., `"approach": "top"` or a positive `"z_offset_cm"`), and verify alignment before lowering, closing, or releasing.
+- Avoid unintended collisions: `"approach": "top"` already lifts clear of obstacles automatically during transit. To grasp a target, call `pinch` directly at `"z_offset_cm": 0` (do not close the gripper while hovering above a target). When carrying a held object to a destination, hover above the destination with a positive `"z_offset_cm"` if needed to verify alignment before lowering gently and releasing.
 """
 
 
