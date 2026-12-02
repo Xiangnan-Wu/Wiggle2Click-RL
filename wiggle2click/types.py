@@ -7,7 +7,7 @@ from typing import Literal, Optional
 import numpy as np
 
 
-ActionType = Literal["click", "pinch", "drag", "gripper", "done"]
+ActionType = Literal["click", "rotate", "pinch", "drag", "gripper", "done"]
 ApproachMode = Literal["top", "direct"]
 GripperState = Literal["open", "close"]
 CameraLayout = Literal["dual_fixed", "fixed_wrist"]
@@ -163,6 +163,7 @@ class GUICommand:
     end_view1: Optional[list[float]] = None
     end_view2: Optional[list[float]] = None
     direction_v1: Optional[list[float]] = None
+    angle_deg: Optional[float] = None
     distance_cm: float = 22.0
     hold: bool = True
     # Optional semantic target descriptions (resolved via clean single-image native bbox_2d grounding)

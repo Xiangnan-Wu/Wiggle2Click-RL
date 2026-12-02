@@ -1106,9 +1106,10 @@ def test_v98_pure_prompt_mode_and_holding_servo_no_yaw_reprobe():
     # Pure prompt must contain ZERO LIBERO-like SOP flows or directional handle hints!
     for forbidden in ("Standard tabletop pick-and-place flow", "Side/horizontal handle", "LEFT side of VIEW 1", "z_offset_cm`: -2", "hollow_wide_rim"):
         assert forbidden not in PURE_SYSTEM_PROMPT, f"Forbidden SOP leaked into PURE_SYSTEM_PROMPT: {forbidden}"
-    # Still defines all 5 atomic GUI primitives cleanly
-    for required in ("PINCH", "CLICK", "DRAG", "GRIPPER", "DONE"):
+    # Still defines all 5 strictly orthogonal atomic GUI primitives cleanly (zero 'pinch' grasp ambiguity)
+    for required in ("CLICK", "ROTATE", "DRAG", "GRIPPER", "DONE"):
         assert required in PURE_SYSTEM_PROMPT
+    assert '"action": "pinch"' not in PURE_SYSTEM_PROMPT
 
     # Verify holding_object=True during tcp_only servo calls probe_translation() instead of 4-DoF probe()!
     env = SyntheticTabletopEnv(TabletopConfig(seed=11))
@@ -1267,8 +1268,8 @@ def test_v982_perspective_magnification_immunity_and_pure_api_prompt():
     ):
         assert forbidden.lower() not in PURE_SYSTEM_PROMPT.lower(), f"Forbidden term in PURE_SYSTEM_PROMPT: {forbidden}"
     assert "do NOT use `drag` to grasp or carry" in PURE_SYSTEM_PROMPT
-    assert "PRIMARY ACTION FOR APPROACHING AND GRASPING A TARGET" in PURE_SYSTEM_PROMPT
-    assert "PRIMARY ACTION FOR LIFTING, CARRYING A HELD OBJECT, PLACING" in PURE_SYSTEM_PROMPT
+    assert "3-DoF free-space TCP translation ONLY" in PURE_SYSTEM_PROMPT
+    assert "1-DoF in-place wrist yaw rotation ONLY" in PURE_SYSTEM_PROMPT
 
 
 def test_v983_placement_hang_compensation_radius_guard_and_click_grasp_metadata():
@@ -1478,6 +1479,152 @@ def test_proprioceptive_jaw_width_embodiment_agnostic():
     agent.state = collapsed_state  # simulate mid-episode occlusion
     w_fallback = agent._open_jaw_width_m(env, extract_tcp_jacobian_4x3(agent.J))
     assert abs(w_fallback - 2.0 * agent._init_visual_L_f) < 1e-9
+
+
+def test_pinch_ill_conditioned_jxy_guard():
+    """Verify near-singular View-1 J_xy (cond ~ 200) never blows up obj_w_cm (507cm) or
+    dxy_shift (283cm) or projects View-2 grasp center outside bbox_v2."""
+    from wiggle2click.types import GUICommand
+    from wiggle2click.vlm import OpenAICompatibleGUIAgent
+
+    env = SyntheticTabletopEnv(TabletopConfig(seed=51))
+    env.reset(ee_pos=np.array([0.0, 0.0, 0.22]))
+    agent = WiggleToClickAgent(
+        vlm=ScriptedNoisyGUIAgent(env, [], seed=51),
+        tracker=GroundTruthNoisyTracker(env, mode="fingertips", sigma_pix=0.0),
+        config=WiggleToClickConfig(dof=4, mode="fingertips", enable_self_discovery=False),
+    )
+    agent.initialize(env)
+    batch = env.read_cameras()
+
+    # Corrupt View-1 J_xy into a near-singular matrix (s_max=400, s_min=2 -> cond=200 < 1e3!)
+    J_bad = agent.J.copy()
+    for r0 in (0, 2):
+        J_bad[r0 : r0 + 2, 0:2] = np.array([[400.0, 398.0], [2.0, 0.0]], dtype=np.float64)
+        J_bad[r0 : r0 + 2, 2] = np.array([0.0, -360.0], dtype=np.float64)
+    agent.J = J_bad
+
+    # 1. Verify vlm.py lateral sensitivity estimate does not explode to 500+ cm on near-singular J_xy
+    vlm_dummy = object.__new__(OpenAICompatibleGUIAgent)
+    vlm_dummy.prompt_mode = "pure"
+    vlm_dummy._call_json_single_image = lambda img, p: ({"pt1": [350, 500], "pt2": [650, 500]}, "", 0.01)
+    p_res = vlm_dummy.ground_pinch_contacts_closeup(
+        "black bowl", [400.0, 450.0, 560.0, 610.0], batch, agent.state, J_bad, gripper_width_m=0.08
+    )
+    assert 3.0 < p_res["obj_width_cm"] < 25.0, f"obj_width_cm exploded: {p_res['obj_width_cm']}"
+
+    # 2. Verify agent.py pinch shift stays within target bbox circumradius & View-2 stays inside bbox_v2
+    class _StubShiftVLM(ScriptedNoisyGUIAgent):
+        def ground_target_dual_view(self, query, b, st, J, tau_epi=0.28):
+            return {
+                "query": query,
+                "bbox_v1": [400.0, 450.0, 560.0, 610.0],
+                "bbox_v2": [320.0, 460.0, 480.0, 620.0],
+                "center_v1_px": np.array([0.48 * (b.shape1[1] - 1), 0.53 * (b.shape1[0] - 1)]),
+                "center_v2_px": np.array([0.40 * (b.shape2[1] - 1), 0.54 * (b.shape2[0] - 1)]),
+                "epipolar_residual": 0.05,
+                "epipolar_consistent": True,
+                "epipolar_disambiguated": False,
+                "epipolar_line_v2": None,
+            }
+
+        def ground_pinch_contacts_closeup(self, query, bbox_v1, b, st, J, gripper_width_m=None):
+            # Shift 16 px downward in View 1 (aligned with the tiny singular value s_min=2!)
+            c1x = 0.48 * (b.shape1[1] - 1)
+            c1y = 0.53 * (b.shape1[0] - 1) + 16.0
+            return {
+                "pinch_mode": "minimal_free",
+                "pt1_v1_px": np.array([c1x - 10.0, c1y]),
+                "pt2_v1_px": np.array([c1x + 10.0, c1y]),
+            }
+
+    agent.vlm = _StubShiftVLM(env, [], seed=51)
+    cmd = GUICommand(action="pinch", target="black bowl", approach="direct", z_offset_cm=0.0)
+    agent.execute_command(env, cmd, batch)
+    gi = cmd.grounding_info
+    assert gi is not None
+    assert gi["pinch_shift_cm"] <= 0.5 * agent._last_pinch_diam_m * 100.0 + 0.1, (
+        f"pinch_shift_cm exploded: {gi['pinch_shift_cm']} cm"
+    )
+    c2 = gi["pinch_center_v2_norm1000"]
+    assert 320.0 <= c2[0] <= 480.0 and 460.0 <= c2[1] <= 620.0, f"View-2 center escaped bbox_v2: {c2}"
+
+
+def test_orthogonal_rotate_yaw_only_and_four_step_grasp():
+    """Verify strictly orthogonal 1-DoF in-place `rotate` primitive:
+    1. Parses angle_deg, direction_v1, and target forms cleanly;
+    2. Rotates wrist yaw in-place with ZERO TCP translation and ZERO gripper change;
+    3. Enforces 180-deg parallel-jaw shortest-angle symmetry (|yaw| <= 90 deg);
+    4. Clean 4-step workflow: click(above) -> rotate(in-place) -> click(current, lower) -> gripper(close)."""
+    from wiggle2click.types import GUICommand
+
+    c1 = parse_gui_command('```json\n{"thought": "Align fingers.", "action": "rotate", "angle_deg": 45}\n```')
+    assert c1.action == "rotate" and c1.angle_deg == 45.0
+    c2 = parse_gui_command('```json\n{"thought": "Align vertical.", "action": "rotate", "direction_v1": [0, 1]}\n```')
+    assert c2.action == "rotate" and c2.direction_v1 == [0.0, 1.0]
+    c3 = parse_gui_command('```json\n{"thought": "Match target.", "action": "rotate", "target": "narrow block"}\n```')
+    assert c3.action == "rotate" and c3.target == "narrow block"
+
+    env = SyntheticTabletopEnv(TabletopConfig(seed=61))
+    env.reset(ee_pos=np.array([0.0, 0.0, 0.22]), obj_pos=np.array([0.06, -0.04, 0.04]), obj_yaw=np.deg2rad(50.0))
+    agent = WiggleToClickAgent(
+        vlm=ScriptedNoisyGUIAgent(env, [], seed=61),
+        tracker=GroundTruthNoisyTracker(env, mode="fingertips", sigma_pix=0.0),
+        config=WiggleToClickConfig(dof=4, mode="fingertips", enable_self_discovery=False),
+    )
+    agent.initialize(env)
+
+    # 1. Pure in-place angle_deg rotation: EXACT +45 deg yaw, ZERO position drift, gripper stays OPEN
+    pos0 = env.ee_pos.copy()
+    yaw0 = float(env.ee_yaw)
+    out1, _, _ = agent.execute_command(env, GUICommand(action="rotate", angle_deg=45.0), env.read_cameras())
+    assert out1.converged is True
+    assert out1.reprobe_count == 0
+    assert float(np.linalg.norm(env.ee_pos - pos0)) < 1e-9, f"rotate translated TCP: {env.ee_pos - pos0}"
+    assert abs(float(np.rad2deg(env.ee_yaw - yaw0)) - 45.0) < 1e-6
+    assert agent._gripper_cmd_state == "open"
+
+    # 2. Pure in-place direction_v1 rotation: shortest 180-deg symmetric turn (|yaw| <= 90 deg), ZERO translation
+    pos1 = env.ee_pos.copy()
+    cmd_dir = GUICommand(action="rotate", direction_v1=[0.0, 1.0])
+    out2, _, _ = agent.execute_command(env, cmd_dir, env.read_cameras())
+    assert out2.converged is True
+    assert float(np.linalg.norm(env.ee_pos - pos1)) < 1e-9
+    assert cmd_dir.grounding_info is not None
+    assert abs(float(cmd_dir.grounding_info["yaw_cmd_deg"])) <= 90.01
+
+    # 3. Clean 4-step workflow: click(above) -> rotate(in-place) -> click(current, -8cm) -> gripper(close)
+    env.reset(ee_pos=np.array([-0.08, 0.06, 0.22]), obj_pos=np.array([0.05, -0.03, 0.04]), obj_yaw=np.deg2rad(55.0))
+    agent.initialize(env)
+    u1_obj, u2_obj = env.project_point_both_views(env.obj_pos)
+    b0 = env.read_cameras()
+    from wiggle2click.geometry import pixels_to_norm1000
+    v1_n = [float(x) for x in pixels_to_norm1000(u1_obj, b0.shape1)]
+    v2_n = [float(x) for x in pixels_to_norm1000(u2_obj, b0.shape2)]
+
+    # Step 1: click above object (z=+8cm)
+    agent.execute_command(
+        env, GUICommand(action="click", view1=v1_n, view2=v2_n, approach="top", z_offset_cm=8.0), env.read_cameras()
+    )
+    assert float(np.linalg.norm(env.ee_pos[:2] - env.obj_pos[:2])) < 0.015
+    assert abs(float(env.ee_pos[2] - (env.obj_pos[2] + 0.08))) < 0.015
+
+    # Step 2: rotate in-place by +55 deg (zero XY/Z drift!)
+    pos_hover = env.ee_pos.copy()
+    agent.execute_command(env, GUICommand(action="rotate", angle_deg=55.0), env.read_cameras())
+    assert float(np.linalg.norm(env.ee_pos - pos_hover)) < 1e-9
+
+    # Step 3: click(current, z=-8cm) straight down
+    agent.execute_command(
+        env, GUICommand(action="click", target="current", approach="direct", z_offset_cm=-8.0), env.read_cameras()
+    )
+    assert float(np.linalg.norm(env.ee_pos - env.obj_pos)) < 0.015
+
+    # Step 4: gripper(close) -> grasps cleanly!
+    agent.execute_command(env, GUICommand(action="gripper", gripper_state="close"), env.read_cameras())
+    assert env.grasped is True
+
+
 
 
 

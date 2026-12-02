@@ -604,8 +604,8 @@ class WiggleToClickAgent:
                     if gap_cm < 0.35:
                         gap_str = (
                             f" (finger gap = {gap_cm:.2f} cm -> EMPTY GRASP: fingers closed on air; "
-                            "nothing is held! Open gripper first and align directly onto the target with pinch "
-                            "at z_offset_cm=0, or slightly lower with a small negative z_offset_cm)"
+                            "nothing is held! Open gripper first, re-align position/orientation directly onto "
+                            "a graspable surface or slightly lower with a small negative z_offset_cm, then close again)"
                         )
                     else:
                         gap_str = f" (finger gap = {gap_cm:.2f} cm -> OBJECT GRASPED!)"
@@ -988,6 +988,155 @@ class WiggleToClickAgent:
                 outcome.message = outcome.message + grounded_note
             return outcome, None, None
 
+        if cmd.action == "rotate":
+            # === Strictly orthogonal 1-DoF in-place wrist yaw rotation around pinned TCP (ZERO translation!) ===
+            if self.config.dof < 4:
+                raise ValueError("rotate requires dof >= 4.")
+            yaw_rad = 0.0
+            rot_mode = "angle_deg"
+            rot_meta: dict[str, object] = {}
+
+            def _current_finger_axis_xy() -> np.ndarray:
+                assert self.state is not None
+                m_s = self.state.pixels.shape[0]
+                if m_s < 8:
+                    raise ValueError("rotate with direction_v1/target requires tracked L/R fingertips (m >= 8).")
+                v2_o = 4 if m_s == 8 else 6
+                du_lr = np.concatenate([
+                    self.state.pixels[2:4] - self.state.pixels[0:2],
+                    self.state.pixels[v2_o + 2:v2_o + 4] - self.state.pixels[v2_o:v2_o + 2],
+                ])
+                vis_lr = np.concatenate([
+                    np.minimum(self.state.visibility[0:2], self.state.visibility[2:4]),
+                    np.minimum(self.state.visibility[v2_o:v2_o + 2], self.state.visibility[v2_o + 2:v2_o + 4]),
+                ])
+                w_lr = np.sqrt(np.clip(vis_lr, 0.0, 1.0))
+                if float(np.sum(w_lr > 0.2)) < 2:
+                    raise ValueError("Fingertips L/R not sufficiently visible to measure current yaw axis.")
+                f_3d = np.linalg.lstsq(J_tcp * w_lr[:, None], du_lr * w_lr, rcond=None)[0]
+                fn = float(np.linalg.norm(f_3d[:2]))
+                if fn < 1e-5:
+                    raise ValueError("Degenerate fingertip axis during rotate.")
+                return f_3d[:2] / fn
+
+            def _dir_v1_to_world_xy(v_2d: np.ndarray) -> np.ndarray:
+                J_xy = J_tcp[0:2, 0:2]
+                s_xy = np.linalg.svd(J_xy, compute_uv=False)
+                s_max = float(s_xy[0]) if s_xy.size >= 1 else 0.0
+                s_min = float(s_xy[-1]) if s_xy.size >= 2 else 0.0
+                if s_max > 1e-3 and s_min >= 0.08 * s_max:
+                    d_xy = np.linalg.lstsq(J_xy, v_2d, rcond=None)[0]
+                elif s_max > 1e-3:
+                    reg = (0.08 * s_max) ** 2 * np.eye(2, dtype=np.float64)
+                    d_xy = np.linalg.solve(J_xy.T @ J_xy + reg, J_xy.T @ v_2d)
+                else:
+                    raise ValueError("Degenerate View-1 J_xy during rotate.")
+                dn = float(np.linalg.norm(d_xy))
+                if dn < 1e-6:
+                    raise ValueError("Zero target direction during rotate.")
+                return d_xy / dn
+
+            if cmd.angle_deg is not None:
+                rot_mode = "angle_deg"
+                yaw_rad = float(np.deg2rad(np.clip(float(cmd.angle_deg), -180.0, 180.0)))
+            else:
+                if cmd.direction_v1 is not None:
+                    rot_mode = "direction_v1"
+                    v_dir = np.asarray(cmd.direction_v1, dtype=np.float64).ravel()[:2]
+                    if float(np.linalg.norm(v_dir)) < 1e-6:
+                        raise ValueError("rotate direction_v1 cannot be zero.")
+                elif cmd.target is not None:
+                    rot_mode = "target_yaw_only"
+                    if not hasattr(self.vlm, "ground_target_dual_view") or not hasattr(self.vlm, "ground_pinch_contacts_closeup"):
+                        raise ValueError("VLM backend lacks target grounding for rotate(target=...).")
+                    g = self.vlm.ground_target_dual_view(
+                        cmd.target, batch, self.state, self.J, tau_epi=self.config.tau_epi
+                    )
+                    jaw_w_m = self._open_jaw_width_m(env, J_tcp)
+                    p_info = self.vlm.ground_pinch_contacts_closeup(
+                        cmd.target, g["bbox_v1"], batch, self.state, self.J, gripper_width_m=jaw_w_m
+                    )
+                    v_dir = np.asarray(p_info["pt2_v1_px"] - p_info["pt1_v1_px"], dtype=np.float64).ravel()[:2]
+                    if float(np.linalg.norm(v_dir)) < 1e-3:
+                        v_dir = np.array([1.0, 0.0], dtype=np.float64)
+                    rot_meta = {**_json_safe_ground(g), **_json_safe_ground(p_info)}
+                else:
+                    raise ValueError("rotate requires angle_deg, direction_v1, or target.")
+
+                f_xy = _current_finger_axis_xy()
+                t_xy = _dir_v1_to_world_xy(v_dir)
+                # 180-deg parallel-jaw symmetry: always take the shortest rotation in [-90, +90] deg!
+                if float(np.dot(f_xy, t_xy)) < 0.0:
+                    t_xy = -t_xy
+                cross_z = float(f_xy[0] * t_xy[1] - f_xy[1] * t_xy[0])
+                dot_xy = float(np.clip(np.dot(f_xy, t_xy), -1.0, 1.0))
+                yaw_rad = float(np.arctan2(cross_z, dot_xy))
+
+            self._emit_target("ROTATE WRIST YAW", None, cmd.grounding_info)
+            steps_taken = 0
+            hit_contact = False
+            applied_rad = 0.0
+            if abs(yaw_rad) > np.deg2rad(1.0):
+                w_curr = self._current_wrist_axis_3d(J_tcp)
+                n_sub = max(1, int(np.ceil(abs(yaw_rad) / max(self.config.servo.max_step_rot, 1e-3))))
+                step_rad = yaw_rad / float(n_sub)
+                use_6dof_axis = (abs(float(w_curr[2])) <= 0.98) or (self.config.dof >= 6)
+                if use_6dof_axis:
+                    rv_step = step_rad * w_curr
+                    inc = np.array([0.0, 0.0, 0.0, rv_step[0], rv_step[1], rv_step[2]], dtype=np.float64)
+                else:
+                    inc = np.array([0.0, 0.0, 0.0, step_rad], dtype=np.float64)
+                for _ in range(n_sub):
+                    fb_r = env.move_delta(inc)
+                    steps_taken += 1
+                    dx_r = fb_r.applied_delta if fb_r.applied_delta is not None else inc
+                    if len(dx_r) == 4:
+                        applied_rad += float(dx_r[3])
+                    elif len(dx_r) >= 6:
+                        applied_rad += float(np.dot(dx_r[3:6], w_curr))
+                    if hasattr(self.tracker, "set_action_hint"):
+                        self.tracker.set_action_hint(J=self.J, delta_x=dx_r)
+                    self.state = self.tracker.update(env.read_cameras())
+                    if fb_r.contact_triggered:
+                        hit_contact = True
+                        break
+
+            if (
+                self._gripper_cmd_state == "open"
+                and (not self._is_holding_object(env))
+                and self._fingertips_lost()
+            ):
+                try:
+                    self._reanchor_open_fingertips(env)
+                except Exception:
+                    pass
+
+            yaw_deg_cmd = float(np.rad2deg(yaw_rad))
+            yaw_deg_app = float(np.rad2deg(applied_rad))
+            cmd.grounding_info = {
+                "mode": f"in_place_yaw_{rot_mode}",
+                "yaw_cmd_deg": round(yaw_deg_cmd, 2),
+                "yaw_applied_deg": round(yaw_deg_app, 2),
+                **rot_meta,
+            }
+            grip_note = "HOLDING OBJECT" if self._is_holding_object(env) else self._gripper_cmd_state.upper()
+            return (
+                ServoOutcome(
+                    converged=(not hit_contact),
+                    contact_triggered=hit_contact,
+                    steps_taken=steps_taken,
+                    final_pixel_error=0.0,
+                    reprobe_count=0,
+                    message=(
+                        f"Rotated wrist yaw in-place by {yaw_deg_app:+.1f} deg in {steps_taken} steps "
+                        f"(TCP position held fixed; gripper unchanged — {grip_note}). "
+                        f"Check WRIST VIEW to verify alignment."
+                    ),
+                ),
+                None,
+                None,
+            )
+
         if cmd.action == "pinch":
             grounded_note = ""
             epi_res_val = 0.0
@@ -1034,15 +1183,42 @@ class WiggleToClickAgent:
                 v_pinch_v1 = p2_v1 - p1_v1
                 if float(np.linalg.norm(v_pinch_v1)) < 1e-3:
                     v_pinch_v1 = np.array([1.0, 0.0], dtype=np.float64)
-                dxy_unit = np.linalg.lstsq(J_xy, v_pinch_v1, rcond=None)[0]
+                s_xy = np.linalg.svd(J_xy, compute_uv=False)
+                s_max_xy = float(s_xy[0]) if s_xy.size >= 1 else 0.0
+                s_min_xy = float(s_xy[-1]) if s_xy.size >= 2 else 0.0
+                if s_max_xy > 1e-3 and s_min_xy >= 0.08 * s_max_xy:
+                    dxy_unit = np.linalg.lstsq(J_xy, v_pinch_v1, rcond=None)[0]
+                    dxy_shift = np.linalg.lstsq(J_xy, g_center_v1 - c1_src, rcond=None)[0]
+                elif s_max_xy > 1e-3:
+                    # Damped Tikhonov solve when J_xy is near-singular (prevents 100x+ shift blow-up)
+                    reg = (0.08 * s_max_xy) ** 2 * np.eye(2, dtype=np.float64)
+                    dxy_unit = np.linalg.solve(J_xy.T @ J_xy + reg, J_xy.T @ v_pinch_v1)
+                    dxy_shift = np.linalg.solve(J_xy.T @ J_xy + reg, J_xy.T @ (g_center_v1 - c1_src))
+                else:
+                    dxy_unit = np.array([1.0, 0.0], dtype=np.float64)
+                    dxy_shift = np.zeros(2, dtype=np.float64)
                 dxy_unit = dxy_unit / (float(np.linalg.norm(dxy_unit)) + 1e-9)
 
-                dxy_shift = (
-                    np.linalg.lstsq(J_xy, g_center_v1 - c1_src, rcond=None)[0]
-                    if float(np.linalg.cond(J_xy)) < 1e3
-                    else np.zeros(2, dtype=np.float64)
-                )
+                # Exact zero-magic rigid-body circumradius bound: g_center_v1 is inside bbox_v1 around c1_src,
+                # so its physical shift cannot exceed 0.5 * target 3D bbox diameter.
+                if self._last_pinch_diam_m > 1e-3:
+                    r_shift_max = 0.5 * self._last_pinch_diam_m
+                    sh_norm = float(np.linalg.norm(dxy_shift))
+                    if sh_norm > r_shift_max:
+                        dxy_shift = dxy_shift * (r_shift_max / sh_norm)
+
                 g_center_v2 = c2_src + J_tcp[2:4, 0:2] @ dxy_shift
+                # Exact projective containment invariant: a contact point inside bbox_v1 also lies inside bbox_v2.
+                b2_g = g.get("bbox_v2")
+                if b2_g is not None and len(b2_g) == 4:
+                    bx1_2 = min(float(b2_g[0]), float(b2_g[2])) * (batch.shape2[1] - 1) / 1000.0
+                    bx2_2 = max(float(b2_g[0]), float(b2_g[2])) * (batch.shape2[1] - 1) / 1000.0
+                    by1_2 = min(float(b2_g[1]), float(b2_g[3])) * (batch.shape2[0] - 1) / 1000.0
+                    by2_2 = max(float(b2_g[1]), float(b2_g[3])) * (batch.shape2[0] - 1) / 1000.0
+                    g_center_v2 = np.array([
+                        float(np.clip(g_center_v2[0], bx1_2, bx2_2)),
+                        float(np.clip(g_center_v2[1], by1_2, by2_2)),
+                    ], dtype=np.float64)
                 u_grasp_c4 = np.concatenate([g_center_v1, g_center_v2])
 
                 pad_depth_m = self.config.pinch_pad_depth_m
@@ -1749,6 +1925,13 @@ class WiggleToClickAgent:
                     act_summary += f"(target='{cmd.target}', z={cmd.z_offset_cm:+.0f}cm)"
                 else:
                     act_summary += f"(v1={cmd.view1}, v2={cmd.view2}, z={cmd.z_offset_cm:+.0f}cm)"
+            elif cmd.action == "rotate":
+                if cmd.angle_deg is not None:
+                    act_summary += f"(angle={cmd.angle_deg:+.0f}deg)"
+                elif cmd.direction_v1 is not None:
+                    act_summary += f"(dir_v1={cmd.direction_v1})"
+                elif cmd.target:
+                    act_summary += f"(target='{cmd.target}')"
             elif cmd.action == "pinch":
                 if cmd.target:
                     act_summary += f"(target='{cmd.target}', z={cmd.z_offset_cm:+.0f}cm)"

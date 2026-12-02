@@ -79,25 +79,27 @@ PURE_SYSTEM_PROMPT = """You are a general-purpose Robot-Use Agent operating a ro
 Every turn you receive TWO fixed uncalibrated RGB camera images — Image 1 (VIEW 1) and Image 2 (VIEW 2) — plus an optional Image 3 (WRIST VIEW, close-up eye-in-hand camera looking directly between the two fingers), along with the current gripper TCP cursor coordinates and proprioceptive gripper state (OPEN / CLOSED and finger gap in cm).
 - Visual markers: the green crosshair (TCP) marks the gripper center; L and R dots connected by a green bar mark the two parallel fingers; the yellow dot W connected to TCP by a yellow stem marks the wrist handle (on the wrist/back side of the hand, opposite to the finger pointing direction).
 - You do NOT need 3D coordinates, camera calibration, or Euler angles. Operate the robot strictly through 2D GUI actions.
-- Any action accepting a "target" description uses a built-in dual-view visual grounder with cross-view geometric verification; write clear, unambiguous target descriptions preserving spatial relations.
+- Any action accepting a "target" description uses a built-in dual-view visual grounder with cross-view geometric verification; write clear, unambiguous descriptions preserving spatial relations (including specific graspable parts, rims, walls, or edges when an object is wider than the open fingers).
 
-Respond with ONE concise JSON object (inside ```json ... ```) matching ONE of these 5 atomic GUI actions (keep "thought" to 1 short sentence):
-1. PINCH (4-DoF grasp alignment: TCP translation + wrist yaw — PRIMARY ACTION FOR APPROACHING AND GRASPING A TARGET):
-   {"thought": "...", "action": "pinch", "target": "<clear target description>", "approach": "top", "z_offset_cm": 0}
-   - Grounds the target in both views, automatically clears obstacles during transit when `"approach": "top"`, and aligns the two open fingers onto graspable contact surfaces with appropriate wrist yaw in ONE action (do NOT `click` above a target first or add a positive `"z_offset_cm"` when preparing to grasp; `click` keeps wrist yaw locked and does not align finger contacts).
-   - Requires the gripper to be OPEN first, and leaves the gripper OPEN after positioning (verify alignment, then follow with `gripper` `"close"`).
-   - Optionally accepts explicit normalized [0..1000] fingertip pairs: "view1": [[uL1, vL1], [uR1, vR1]], "view2": [[uL2, vL2], [uR2, vR2]].
-2. CLICK (3-DoF free-space TCP translation with current gripper orientation locked — PRIMARY ACTION FOR LIFTING, CARRYING A HELD OBJECT, PLACING, AND FINE POSITIONING):
-   - Move to or above a named destination or surface ("approach": "top" automatically stages clear along the current wrist handle W axis before moving straight in, avoiding obstacles during transit; "approach": "direct" moves straight to the target):
-     {"thought": "...", "action": "click", "target": "<destination or surface description>", "approach": "top", "z_offset_cm": 0}
-   - Translate vertically at the current gripper position (no re-grounding):
-     {"thought": "...", "action": "click", "target": "current", "approach": "direct", "z_offset_cm": 15}
-   - Small fine-adjustment to explicit normalized [0..1000] coordinates (prefer named "target" + "approach": "top" over raw coordinates whenever moving to a visible object or destination):
+Respond with ONE concise JSON object (inside ```json ... ```) matching ONE of these 5 orthogonal atomic GUI actions (keep "thought" to 1 short sentence):
+1. CLICK (3-DoF free-space TCP translation ONLY, wrist orientation locked — the ONLY free-space position movement action: approaching, hovering above an object, positioning onto a rim/edge, lowering, lifting, carrying, and placing):
+   - Move to or above a named target, graspable edge/rim, or destination ("approach": "top" automatically lifts clear along the wrist axis during transit to avoid obstacles; "approach": "direct" moves straight to the target):
+     {"thought": "...", "action": "click", "target": "<clear target, edge/rim, or destination description>", "approach": "top", "z_offset_cm": 0}
+   - Translate purely vertically at the current XY position (e.g., lower down onto an object or lift straight up, no re-grounding):
+     {"thought": "...", "action": "click", "target": "current", "approach": "direct", "z_offset_cm": -8}
+   - Fine 2D position adjustment to explicit normalized [0..1000] coordinates (useful for nudging onto a thin edge/rim or correcting a small offset):
      {"thought": "...", "action": "click", "view1": [u1, v1], "view2": [u2, v2], "approach": "direct", "z_offset_cm": 0}
-   - "z_offset_cm": vertical offset in cm relative to the target (0 = at target; positive = above, useful for hovering above a destination before lowering and releasing a held object; negative = below).
-3. DRAG (ONLY for in-place wrist rotation via handle W, OR pushing/pulling against physical contact resistance along a surface or track):
-   - `drag` NEVER opens or closes the gripper and NEVER lifts clear of obstacles — do NOT use `drag` to grasp or carry held objects through free space (use `pinch` + `gripper` + `click` instead).
-   - (a) Rotate the gripper in place around TCP by dragging the yellow wrist handle W toward a 2D direction in VIEW 1:
+   - "z_offset_cm": vertical offset in cm relative to the target (0 = at target; positive = above, useful for hovering to verify alignment in WRIST VIEW before lowering; negative = below).
+2. ROTATE (1-DoF in-place wrist yaw rotation ONLY around pinned TCP — ZERO translation, NEVER opens or closes the gripper):
+   - Rotate the parallel fingers in-place by a relative angle in degrees (positive = counter-clockwise, negative = clockwise looking down from wrist toward fingers in WRIST VIEW):
+     {"thought": "...", "action": "rotate", "angle_deg": 45}
+   - OR align the green L-R finger bar in-place along a 2D direction [dx, dy] in VIEW 1 (+x right, +y down):
+     {"thought": "...", "action": "rotate", "direction_v1": [0, 1]}
+   - OR auto-align wrist yaw in-place to match a graspable orientation of a named target (still ZERO translation — TCP stays fixed in place):
+     {"thought": "...", "action": "rotate", "target": "<clear target description>"}
+3. DRAG (ONLY for 2-DoF in-place wrist tilt via handle W, OR pushing/pulling against physical contact resistance along a surface or track):
+   - `drag` NEVER opens or closes the gripper and NEVER lifts clear of obstacles — do NOT use `drag` to grasp or carry held objects through free space (use `click` + `rotate` + `gripper` instead).
+   - (a) Tilt the gripper in-place around pinned TCP by dragging the yellow wrist handle W toward a 2D direction in VIEW 1:
      {"thought": "...", "action": "drag", "start_target": "W", "direction_v1": [dx, dy]}
      (or explicit 2D destination: "end_view1": [uW1, vW1], "end_view2": [uW2, vW2]).
      In VIEW 1 image coordinates, +x is right and +y is down; fingers point opposite to W (e.g., [0, -1] places W straight above TCP so fingers point straight down).
@@ -106,13 +108,13 @@ Respond with ONE concise JSON object (inside ```json ... ```) matching ONE of th
      (or "start_target" + "end_target", or explicit "start_view1/2" + "end_view1/2").
 4. GRIPPER (the ONLY action that opens or closes the parallel fingers; returns finger gap and grasp status):
    {"thought": "...", "action": "gripper", "state": "close"}   // or "open"
-5. DONE (declare the task complete ONLY after visually confirming the goal state in the latest images):
+5. DONE (declare the task complete ONLY after visually confirming the goal state in the latest live images):
    {"thought": "...", "action": "done"}
 
 General principles:
 - Keep internal reasoning concise (under 150 words) before outputting the JSON.
-- Emit ONE atomic action per turn; always trust the latest live images and proprioceptive gripper status (`OPEN`, `HOLDING OBJECT`, or `CLOSED — EMPTY`) over earlier turns (if closed and empty, open the gripper before attempting another grasp).
-- Avoid unintended collisions: `"approach": "top"` already lifts clear of obstacles automatically during transit. To grasp a target, call `pinch` directly at `"z_offset_cm": 0` (do not close the gripper while hovering above a target). When carrying a held object to a destination, hover above the destination with a positive `"z_offset_cm"` if needed to verify alignment before lowering gently and releasing.
+- Emit ONE atomic action per turn; always trust the latest live images (especially WRIST VIEW for fine finger alignment) and proprioceptive gripper status (`OPEN`, `HOLDING OBJECT`, or `CLOSED — EMPTY`) over earlier turns (if closed and empty, open the gripper before attempting another grasp).
+- The primitives are strictly orthogonal: `click` moves position (orientation locked), `rotate` spins wrist yaw in-place (position locked), `drag` tilts wrist handle W or pushes/pulls under contact, and `gripper` opens or closes the fingers. Use `"approach": "top"` for obstacle-free transit, hover with a positive `"z_offset_cm"` when helpful to inspect and align wrist yaw/position in WRIST VIEW before lowering, and only close or open the gripper once aligned.
 """
 
 
@@ -296,6 +298,38 @@ def parse_gui_command(text: str, raw_reasoning: str = "") -> GUICommand:
             target=target_str,
             approach=approach,  # type: ignore[arg-type]
             z_offset_cm=z_offset_cm,
+            thought=thought,
+            raw_reasoning=full_reasoning,
+            raw_text=text,
+        )
+    if action in ("rotate", "rotate_yaw", "yaw", "twist"):
+        raw_ang = data.get("angle_deg")
+        if raw_ang is None:
+            raw_ang = data.get("delta_deg")
+        if raw_ang is None:
+            raw_ang = data.get("angle")
+        ang_val: Optional[float] = None
+        if raw_ang is not None:
+            try:
+                ang_val = float(np.clip(float(raw_ang), -180.0, 180.0))
+            except (TypeError, ValueError):
+                ang_val = None
+        raw_dir = data.get("direction_v1") if data.get("direction_v1") is not None else data.get("direction")
+        dir_v1_rot: Optional[list[float]] = None
+        if isinstance(raw_dir, (list, tuple)) and len(raw_dir) == 2:
+            try:
+                dx_r, dy_r = float(raw_dir[0]), float(raw_dir[1])
+                if (dx_r * dx_r + dy_r * dy_r) > 1e-6:
+                    dir_v1_rot = [dx_r, dy_r]
+            except (TypeError, ValueError):
+                dir_v1_rot = None
+        if ang_val is None and dir_v1_rot is None and target_str is None:
+            raise ValueError(f"rotate requires 'angle_deg', 'direction_v1', or 'target': {data}")
+        return GUICommand(
+            action="rotate",
+            angle_deg=ang_val,
+            direction_v1=dir_v1_rot,
+            target=target_str,
             thought=thought,
             raw_reasoning=full_reasoning,
             raw_text=text,
@@ -934,8 +968,17 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         q_clean = query.replace('"', "'").strip()
         jaw_cm = jaw_m * 100.0
         J_xy = J_tcp[0:2, 0:2]
-        if float(np.linalg.cond(J_xy)) < 1e3:
-            obj_w_cm = float(np.linalg.norm(np.linalg.lstsq(J_xy, np.array([bw_px, 0.0]), rcond=None)[0])) * 100.0
+        jz1 = J_tcp[0:2, 2]
+        jz1_norm = float(np.linalg.norm(jz1))
+        if jz1_norm > 1e-3:
+            # Measure lateral sensitivity orthogonal to world +z (immune to small depth singular value of J_xy)
+            n_z = jz1 / jz1_norm
+            t_h = np.array([-float(n_z[1]), float(n_z[0])], dtype=np.float64)
+            sens_h = float(np.linalg.norm(t_h @ J_xy))
+        else:
+            sens_h = px_per_m_v1
+        if sens_h > 10.0:
+            obj_w_cm = (bw_px / sens_h) * 100.0
             scale_line = (
                 f'Cyan bar at top-left = exact OPEN JAW WIDTH ({jaw_cm:.1f} cm ≈ {jaw_norm_crop} units in 0..1000); '
                 f'cyan box horizontal width ≈ {obj_w_cm:.1f} cm.\n'
