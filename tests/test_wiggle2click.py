@@ -1269,7 +1269,9 @@ def test_v982_perspective_magnification_immunity_and_pure_api_prompt():
         assert forbidden.lower() not in PURE_SYSTEM_PROMPT.lower(), f"Forbidden term in PURE_SYSTEM_PROMPT: {forbidden}"
     assert "do NOT use `drag` to grasp or carry" in PURE_SYSTEM_PROMPT
     assert "3-DoF free-space TCP translation ONLY" in PURE_SYSTEM_PROMPT
-    assert "1-DoF in-place wrist yaw rotation ONLY" in PURE_SYSTEM_PROMPT
+    assert "ALL 3-DoF in-place wrist rotation around pinned TCP" in PURE_SYSTEM_PROMPT
+    assert '"wrist_direction_v1"' in PURE_SYSTEM_PROMPT
+    assert '"start_target": "W"' not in PURE_SYSTEM_PROMPT
 
 
 def test_v983_placement_hang_compensation_radius_guard_and_click_grasp_metadata():
@@ -1560,10 +1562,12 @@ def test_orthogonal_rotate_yaw_only_and_four_step_grasp():
 
     c1 = parse_gui_command('```json\n{"thought": "Align fingers.", "action": "rotate", "angle_deg": 45}\n```')
     assert c1.action == "rotate" and c1.angle_deg == 45.0
-    c2 = parse_gui_command('```json\n{"thought": "Align vertical.", "action": "rotate", "direction_v1": [0, 1]}\n```')
+    c2 = parse_gui_command('```json\n{"thought": "Align vertical.", "action": "rotate", "finger_direction_v1": [0, 1]}\n```')
     assert c2.action == "rotate" and c2.direction_v1 == [0.0, 1.0]
     c3 = parse_gui_command('```json\n{"thought": "Match target.", "action": "rotate", "target": "narrow block"}\n```')
     assert c3.action == "rotate" and c3.target == "narrow block"
+    c4 = parse_gui_command('```json\n{"thought": "Tilt sideways.", "action": "rotate", "wrist_direction_v1": [1, 0]}\n```')
+    assert c4.action == "rotate" and c4.wrist_direction_v1 == [1.0, 0.0]
 
     env = SyntheticTabletopEnv(TabletopConfig(seed=61))
     env.reset(ee_pos=np.array([0.0, 0.0, 0.22]), obj_pos=np.array([0.06, -0.04, 0.04]), obj_yaw=np.deg2rad(50.0))
@@ -1623,6 +1627,32 @@ def test_orthogonal_rotate_yaw_only_and_four_step_grasp():
     # Step 4: gripper(close) -> grasps cleanly!
     agent.execute_command(env, GUICommand(action="gripper", gripper_state="close"), env.read_cameras())
     assert env.grasped is True
+
+    # 4. Unified 3-DoF rotate: wrist_direction_v1 computes exact 6-DoF SO(3) geodesic tilt with ZERO TCP translation!
+    env.reset(ee_pos=np.array([0.0, 0.0, 0.22]))
+    agent.initialize(env)
+    pos_pre_tilt = env.ee_pos.copy()
+    orig_md = env.move_delta
+    rot6_applied = []
+
+    def _pass_6dof(dx):
+        fb = orig_md(dx)
+        if len(dx) == 6:
+            rot6_applied.append(dx[3:6].copy())
+            fb.applied_delta = dx.copy()
+        return fb
+
+    env.move_delta = _pass_6dof  # type: ignore[method-assign]
+    cmd_tilt = GUICommand(action="rotate", wrist_direction_v1=[1.0, 0.0])
+    out_tilt, _, _ = agent.execute_command(env, cmd_tilt, env.read_cameras())
+    assert out_tilt.converged is True
+    assert float(np.linalg.norm(env.ee_pos - pos_pre_tilt)) < 1e-6
+    assert len(rot6_applied) >= 1
+    assert cmd_tilt.grounding_info is not None
+    assert cmd_tilt.grounding_info["mode"] == "in_place_wrist_tilt_6dof"
+    assert float(cmd_tilt.grounding_info["tilt_rot_deg"]) > 70.0
+    assert abs(float(cmd_tilt.grounding_info["w_target_3d"][2])) < 0.15
+    assert abs(float(agent._wrist_axis_3d[2])) < 0.15  # tilted nearly horizontal!
 
 
 

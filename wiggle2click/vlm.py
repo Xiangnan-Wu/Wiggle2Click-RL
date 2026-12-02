@@ -90,20 +90,21 @@ Respond with ONE concise JSON object (inside ```json ... ```) matching ONE of th
    - Fine 2D position adjustment to explicit normalized [0..1000] coordinates (useful for nudging onto a thin edge/rim or correcting a small offset):
      {"thought": "...", "action": "click", "view1": [u1, v1], "view2": [u2, v2], "approach": "direct", "z_offset_cm": 0}
    - "z_offset_cm": vertical offset in cm relative to the target (0 = at target; positive = above, useful for hovering to verify alignment in WRIST VIEW before lowering; negative = below).
-2. ROTATE (1-DoF in-place wrist yaw rotation ONLY around pinned TCP — ZERO translation, NEVER opens or closes the gripper):
-   - Rotate the parallel fingers in-place by a relative angle in degrees (positive = counter-clockwise, negative = clockwise looking down from wrist toward fingers in WRIST VIEW):
-     {"thought": "...", "action": "rotate", "angle_deg": 45}
-   - OR align the green L-R finger bar in-place along a 2D direction [dx, dy] in VIEW 1 (+x right, +y down):
-     {"thought": "...", "action": "rotate", "direction_v1": [0, 1]}
-   - OR auto-align wrist yaw in-place to match a graspable orientation of a named target (still ZERO translation — TCP stays fixed in place):
-     {"thought": "...", "action": "rotate", "target": "<clear target description>"}
-3. DRAG (ONLY for 2-DoF in-place wrist tilt via handle W, OR pushing/pulling against physical contact resistance along a surface or track):
-   - `drag` NEVER opens or closes the gripper and NEVER lifts clear of obstacles — do NOT use `drag` to grasp or carry held objects through free space (use `click` + `rotate` + `gripper` instead).
-   - (a) Tilt the gripper in-place around pinned TCP by dragging the yellow wrist handle W toward a 2D direction in VIEW 1:
-     {"thought": "...", "action": "drag", "start_target": "W", "direction_v1": [dx, dy]}
+2. ROTATE (ALL 3-DoF in-place wrist rotation around pinned TCP — Yaw + Roll/Pitch; ZERO translation, NEVER opens or closes the gripper):
+   - (a) Spin wrist YAW in-place around the wrist axis:
+     - Relative angle in degrees (positive = counter-clockwise, negative = clockwise looking down WRIST VIEW):
+       {"thought": "...", "action": "rotate", "angle_deg": 45}
+     - OR align the green L-R finger bar along a 2D direction [dx, dy] in VIEW 1 (+x right, +y down):
+       {"thought": "...", "action": "rotate", "finger_direction_v1": [0, 1]}
+     - OR auto-align finger yaw in-place to match a graspable orientation of a named target (TCP stays fixed):
+       {"thought": "...", "action": "rotate", "target": "<clear target description>"}
+   - (b) Tilt wrist ROLL/PITCH in-place (re-orient where the fingers point, by moving yellow wrist handle W toward a 2D direction in VIEW 1):
+     {"thought": "...", "action": "rotate", "wrist_direction_v1": [dx, dy]}
      (or explicit 2D destination: "end_view1": [uW1, vW1], "end_view2": [uW2, vW2]).
-     In VIEW 1 image coordinates, +x is right and +y is down; fingers point opposite to W (e.g., [0, -1] places W straight above TCP so fingers point straight down).
-   - (b) Linear contact-tolerant TCP sweep without stopping on friction/contact:
+     In VIEW 1 image coordinates, +x is right and +y is down; fingers point opposite to W (e.g., [0, -1] places W straight above TCP so fingers point straight down; [1, 0] places W right of TCP so fingers point horizontally left).
+3. DRAG (ONLY for linear contact-tolerant TCP push/pull sweeps along a surface or track — does NOT stop on friction/contact):
+   - `drag` NEVER opens or closes the gripper, NEVER rotates the wrist, and NEVER lifts clear of obstacles — do NOT use `drag` to grasp or carry held objects through free space (use `click` + `rotate` + `gripper` instead).
+   - Push or pull straight along a 2D direction in VIEW 1 (+x right, +y down) from current TCP:
      {"thought": "...", "action": "drag", "start_target": "current", "direction_v1": [dx, dy], "distance_cm": 20}
      (or "start_target" + "end_target", or explicit "start_view1/2" + "end_view1/2").
 4. GRIPPER (the ONLY action that opens or closes the parallel fingers; returns finger gap and grasp status):
@@ -114,7 +115,7 @@ Respond with ONE concise JSON object (inside ```json ... ```) matching ONE of th
 General principles:
 - Keep internal reasoning concise (under 150 words) before outputting the JSON.
 - Emit ONE atomic action per turn; always trust the latest live images (especially WRIST VIEW for fine finger alignment) and proprioceptive gripper status (`OPEN`, `HOLDING OBJECT`, or `CLOSED — EMPTY`) over earlier turns (if closed and empty, open the gripper before attempting another grasp).
-- The primitives are strictly orthogonal: `click` moves position (orientation locked), `rotate` spins wrist yaw in-place (position locked), `drag` tilts wrist handle W or pushes/pulls under contact, and `gripper` opens or closes the fingers. Use `"approach": "top"` for obstacle-free transit, hover with a positive `"z_offset_cm"` when helpful to inspect and align wrist yaw/position in WRIST VIEW before lowering, and only close or open the gripper once aligned.
+- The primitives are strictly orthogonal: `click` moves position (orientation locked), `rotate` controls ALL wrist rotations in-place (both yaw spin and W-axis tilt; position locked), `drag` pushes/pulls linearly under physical contact, and `gripper` opens or closes the fingers. Use `"approach": "top"` for obstacle-free transit, hover with a positive `"z_offset_cm"` when helpful to inspect and align position/orientation in WRIST VIEW before lowering, and only close or open the gripper once aligned.
 """
 
 
@@ -302,7 +303,7 @@ def parse_gui_command(text: str, raw_reasoning: str = "") -> GUICommand:
             raw_reasoning=full_reasoning,
             raw_text=text,
         )
-    if action in ("rotate", "rotate_yaw", "yaw", "twist"):
+    if action in ("rotate", "rotate_yaw", "yaw", "twist", "tilt"):
         raw_ang = data.get("angle_deg")
         if raw_ang is None:
             raw_ang = data.get("delta_deg")
@@ -314,21 +315,43 @@ def parse_gui_command(text: str, raw_reasoning: str = "") -> GUICommand:
                 ang_val = float(np.clip(float(raw_ang), -180.0, 180.0))
             except (TypeError, ValueError):
                 ang_val = None
-        raw_dir = data.get("direction_v1") if data.get("direction_v1") is not None else data.get("direction")
-        dir_v1_rot: Optional[list[float]] = None
-        if isinstance(raw_dir, (list, tuple)) and len(raw_dir) == 2:
-            try:
-                dx_r, dy_r = float(raw_dir[0]), float(raw_dir[1])
-                if (dx_r * dx_r + dy_r * dy_r) > 1e-6:
-                    dir_v1_rot = [dx_r, dy_r]
-            except (TypeError, ValueError):
-                dir_v1_rot = None
-        if ang_val is None and dir_v1_rot is None and target_str is None:
-            raise ValueError(f"rotate requires 'angle_deg', 'direction_v1', or 'target': {data}")
+
+        def _parse_dir2(raw_v: Any) -> Optional[list[float]]:
+            if isinstance(raw_v, (list, tuple)) and len(raw_v) == 2:
+                try:
+                    dx_r, dy_r = float(raw_v[0]), float(raw_v[1])
+                    if (dx_r * dx_r + dy_r * dy_r) > 1e-6:
+                        return [dx_r, dy_r]
+                except (TypeError, ValueError):
+                    return None
+            return None
+
+        raw_fdir = (
+            data.get("finger_direction_v1")
+            if data.get("finger_direction_v1") is not None
+            else (data.get("direction_v1") if data.get("direction_v1") is not None else data.get("direction"))
+        )
+        raw_wdir = (
+            data.get("wrist_direction_v1")
+            if data.get("wrist_direction_v1") is not None
+            else data.get("wrist_dir_v1")
+        )
+        dir_v1_rot = _parse_dir2(raw_fdir)
+        wdir_v1_rot = _parse_dir2(raw_wdir)
+        ev1_rot = _opt_pt(data.get("end_view1"))
+        ev2_rot = _opt_pt(data.get("end_view2"))
+        has_w_end = (ev1_rot is not None and ev2_rot is not None)
+        if ang_val is None and dir_v1_rot is None and wdir_v1_rot is None and not has_w_end and target_str is None:
+            raise ValueError(
+                f"rotate requires 'angle_deg', 'finger_direction_v1', 'wrist_direction_v1', 'end_view1'+'end_view2', or 'target': {data}"
+            )
         return GUICommand(
             action="rotate",
             angle_deg=ang_val,
             direction_v1=dir_v1_rot,
+            wrist_direction_v1=wdir_v1_rot,
+            end_view1=ev1_rot,
+            end_view2=ev2_rot,
             target=target_str,
             thought=thought,
             raw_reasoning=full_reasoning,
@@ -1071,10 +1094,15 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
             if state.pixels.shape[0] == 12:
                 w1 = pixels_to_norm1000(state.pixels[4:6], batch.shape1)
                 w2 = pixels_to_norm1000(state.pixels[10:12], batch.shape2)
+                w_hint = (
+                    "(use rotate with wrist_direction_v1 to tilt/re-orient the gripper in-place around TCP)."
+                    if self.prompt_mode == "pure"
+                    else "(drag start_target='W' to tilt/re-orient the gripper in 6-DoF around TCP)."
+                )
                 cursor_info += (
                     f"Current yellow wrist handle W: VIEW 1 = [{int(round(w1[0]))}, {int(round(w1[1]))}], "
                     f"VIEW 2 = [{int(round(w2[0]))}, {int(round(w2[1]))}] "
-                    "(drag start_target='W' to tilt/re-orient the gripper in 6-DoF around TCP).\n"
+                    f"{w_hint}\n"
                 )
         grip_line = f"Current gripper state: {gripper_status}\n" if gripper_status else ""
 

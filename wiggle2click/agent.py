@@ -548,6 +548,168 @@ class WiggleToClickAgent:
             self.tracker.sync_kinematics(self.J, gripper_width_m=gw0)
         return self.J, self.state
 
+    def _execute_wrist_tilt_inplace(
+        self,
+        env,
+        cmd: GUICommand,
+        batch: CameraBatch,
+        J_tcp: np.ndarray,
+        direction_v1: Optional[list[float]],
+        end_view1: Optional[list[float]],
+        end_view2: Optional[list[float]],
+        mode_name: str = "in_place_wrist_tilt_6dof",
+    ) -> ServoOutcome:
+        """Shared zero-calibration SO(3) geodesic in-place wrist tilt around pinned TCP (Roll/Pitch)."""
+        from scipy.spatial.transform import Rotation
+
+        assert self.state is not None and self.J is not None
+        w_curr = self._current_wrist_axis_3d(J_tcp)
+        u_tcp_now = self.state.tcp_pixels()
+        w_tgt: Optional[np.ndarray] = None
+
+        if end_view1 is not None and end_view2 is not None:
+            e1 = norm1000_to_pixels(end_view1, batch.shape1)
+            e2 = norm1000_to_pixels(end_view2, batch.shape2)
+            du_w_tgt = np.concatenate([e1 - u_tcp_now[0:2], e2 - u_tcp_now[2:4]])
+            w_raw = np.linalg.lstsq(J_tcp, du_w_tgt, rcond=None)[0]
+            wn = float(np.linalg.norm(w_raw))
+            if wn > 1e-5:
+                w_tgt = w_raw / wn
+        elif direction_v1 is not None:
+            d_v1 = np.asarray(direction_v1, dtype=np.float64).ravel()[:2]
+            dn = float(np.linalg.norm(d_v1))
+            if dn > 1e-6:
+                d_u = d_v1 / dn
+                j1_z = J_tcp[0:2, 2]
+                jzn = float(np.linalg.norm(j1_z))
+                e_up = (j1_z / jzn) if jzn > 1e-5 else np.array([0.0, -1.0], dtype=np.float64)
+                e_horiz = np.array([-e_up[1], e_up[0]], dtype=np.float64)
+                c_up = float(np.dot(d_u, e_up))
+                c_h = float(np.dot(d_u, e_horiz))
+                h_xy = np.linalg.lstsq(J_tcp[0:2, 0:2], e_horiz, rcond=1e-3)[0]
+                hn = float(np.linalg.norm(h_xy))
+                h_xy = (h_xy / hn) if hn > 1e-6 else np.array([0.0, 1.0], dtype=np.float64)
+                w_raw = np.array([c_h * h_xy[0], c_h * h_xy[1], c_up], dtype=np.float64)
+                w_tgt = w_raw / (float(np.linalg.norm(w_raw)) + 1e-9)
+
+        if w_tgt is None:
+            raise ValueError("Wrist tilt requires wrist_direction_v1/direction_v1 or both end_view1 and end_view2.")
+
+        # Robot wrist joint safety cap: keep within 85 deg of vertical +z
+        min_wz = float(np.cos(np.deg2rad(85.0)))
+        if float(w_tgt[2]) < min_wz:
+            xy_n = float(np.linalg.norm(w_tgt[:2]))
+            if xy_n > 1e-6:
+                scale_xy = float(np.sqrt(max(0.0, 1.0 - min_wz * min_wz))) / xy_n
+                w_tgt = np.array([w_tgt[0] * scale_xy, w_tgt[1] * scale_xy, min_wz], dtype=np.float64)
+            else:
+                w_tgt = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        w_tgt = w_tgt / (float(np.linalg.norm(w_tgt)) + 1e-9)
+
+        total_steps = 0
+
+        def _apply_rot(delta_vec: np.ndarray, n_sub: int) -> None:
+            nonlocal total_steps
+            inc = delta_vec / float(max(1, n_sub))
+            for _ in range(max(1, n_sub)):
+                fb_r = env.move_delta(inc)
+                total_steps += 1
+                dx_r = fb_r.applied_delta if fb_r.applied_delta is not None else inc
+                if len(dx_r) == 4:
+                    R_i = Rotation.from_rotvec(np.array([0.0, 0.0, dx_r[3]])).as_matrix()
+                elif len(dx_r) >= 6:
+                    R_i = Rotation.from_rotvec(dx_r[3:6]).as_matrix()
+                else:
+                    R_i = np.eye(3, dtype=np.float64)
+                self._wrist_axis_3d = R_i @ self._wrist_axis_3d
+                self._wrist_axis_3d = self._wrist_axis_3d / (float(np.linalg.norm(self._wrist_axis_3d)) + 1e-9)
+                if hasattr(self.tracker, "set_action_hint"):
+                    self.tracker.set_action_hint(J=self.J, delta_x=dx_r)
+                self.state = self.tracker.update(env.read_cameras())
+
+        # When tilting away from vertical top-down toward horizontal, align parallel jaw axis cleanly
+        # with the tilt plane first (zero URDF: read live L->R axis via J_tcp!) so wrist avoids twist limits.
+        yaw_align = 0.0
+        w_tgt_xy = w_tgt[:2]
+        if float(w_curr[2]) > 0.70 and float(w_tgt[2]) < 0.55 and float(np.linalg.norm(w_tgt_xy)) > 1e-3:
+            p_xy = w_tgt_xy / float(np.linalg.norm(w_tgt_xy))
+            if self.state.pixels.shape[0] >= 8:
+                v2_o = 4 if self.state.pixels.shape[0] == 8 else 6
+                du_lr = np.concatenate([
+                    self.state.pixels[2:4] - self.state.pixels[0:2],
+                    self.state.pixels[v2_o + 2:v2_o + 4] - self.state.pixels[v2_o:v2_o + 2],
+                ])
+                vis_lr = np.concatenate([
+                    np.minimum(self.state.visibility[0:2], self.state.visibility[2:4]),
+                    np.minimum(self.state.visibility[v2_o:v2_o + 2], self.state.visibility[v2_o + 2:v2_o + 4]),
+                ])
+                w_lr = np.sqrt(np.clip(vis_lr, 0.0, 1.0))
+                if float(np.sum(w_lr > 0.2)) >= 2:
+                    f_3d = np.linalg.lstsq(J_tcp * w_lr[:, None], du_lr * w_lr, rcond=None)[0]
+                    fn = float(np.linalg.norm(f_3d[:2]))
+                    if fn > 1e-4:
+                        f_xy = f_3d[:2] / fn
+                        if float(np.dot(f_xy, p_xy)) < 0.0:
+                            f_xy = -f_xy
+                        cross_z = float(f_xy[0] * p_xy[1] - f_xy[1] * p_xy[0])
+                        dot_xy = float(np.clip(np.dot(f_xy, p_xy), -1.0, 1.0))
+                        yaw_align = float(np.arctan2(cross_z, dot_xy))
+            if abs(yaw_align) > np.deg2rad(3.0):
+                n_y = max(1, int(np.ceil(abs(yaw_align) / max(self.config.servo.max_step_rot, 1e-3))))
+                _apply_rot(np.array([0.0, 0.0, 0.0, yaw_align], dtype=np.float64), n_y)
+
+        # Exact SO(3) geodesic rotation mapping w_curr -> w_tgt around pinned TCP
+        w_now = self._wrist_axis_3d / (float(np.linalg.norm(self._wrist_axis_3d)) + 1e-9)
+        dot_w = float(np.clip(np.dot(w_now, w_tgt), -1.0, 1.0))
+        rot_rad = float(np.arccos(dot_w))
+        k_vec = np.cross(w_now, w_tgt)
+        kn = float(np.linalg.norm(k_vec))
+        self._emit_target("ROTATE WRIST TILT W", None, cmd.grounding_info)
+        if rot_rad > np.deg2rad(2.0) and kn > 1e-5:
+            k_unit = k_vec / kn
+            n_r = max(1, int(np.ceil(rot_rad / max(self.config.servo.max_step_rot, 1e-3))))
+            rv = k_unit * rot_rad
+            _apply_rot(np.array([0.0, 0.0, 0.0, rv[0], rv[1], rv[2]], dtype=np.float64), n_r)
+
+        relocked = False
+        if (
+            self._gripper_cmd_state == "open"
+            and (not self._is_holding_object(env))
+            and self._fingertips_lost()
+        ):
+            try:
+                relocked = self._reanchor_open_fingertips(env)
+            except Exception:
+                relocked = False
+        if not relocked:
+            if float(np.sum(self.state.tcp_visibility())) < 0.25:
+                try:
+                    self._reanchor_while_holding(env)
+                except Exception:
+                    pass
+            self.J, self.state = self.prober.probe_translation(env, self.tracker, self.J)
+
+        cmd.grounding_info = {
+            "mode": mode_name,
+            "w_curr_before": [round(float(v), 3) for v in w_curr],
+            "w_target_3d": [round(float(v), 3) for v in w_tgt],
+            "yaw_align_deg": round(float(np.rad2deg(yaw_align)), 1),
+            "tilt_rot_deg": round(float(np.rad2deg(rot_rad)), 1),
+            "fingertips_relocked": bool(relocked),
+        }
+        return ServoOutcome(
+            converged=True,
+            contact_triggered=False,
+            steps_taken=total_steps,
+            final_pixel_error=0.0,
+            reprobe_count=1,
+            message=(
+                f"Tilted wrist handle W in-place by {np.rad2deg(rot_rad):.1f} deg "
+                f"(TCP position held fixed; wrist axis now {[round(float(v), 2) for v in self._wrist_axis_3d]}). "
+                "Check latest image — fingers now point along -W; use click/rotate/gripper/drag next."
+            ),
+        )
+
     def execute_command(
         self,
         env,
@@ -989,7 +1151,20 @@ class WiggleToClickAgent:
             return outcome, None, None
 
         if cmd.action == "rotate":
-            # === Strictly orthogonal 1-DoF in-place wrist yaw rotation around pinned TCP (ZERO translation!) ===
+            # === Unified 3-DoF in-place wrist rotation around pinned TCP (Yaw + Roll/Pitch; ZERO translation!) ===
+            if cmd.wrist_direction_v1 is not None or (cmd.end_view1 is not None and cmd.end_view2 is not None):
+                out_tilt = self._execute_wrist_tilt_inplace(
+                    env,
+                    cmd,
+                    batch,
+                    J_tcp,
+                    direction_v1=cmd.wrist_direction_v1,
+                    end_view1=cmd.end_view1,
+                    end_view2=cmd.end_view2,
+                    mode_name="in_place_wrist_tilt_6dof",
+                )
+                return out_tilt, None, None
+
             if self.config.dof < 4:
                 raise ValueError("rotate requires dof >= 4.")
             yaw_rad = 0.0
@@ -1377,161 +1552,20 @@ class WiggleToClickAgent:
             return final_out, None, None
 
         if cmd.action == "drag":
-            # === Scheme A Mode 1: Pure atomic 2D drag of the yellow wrist handle `W` (in-place 6-DoF tilt!) ===
+            # === Legacy compatibility: 2D drag of yellow wrist handle `W` routes to shared in-place wrist tilt ===
             s_clean = (cmd.start_target or "").strip().lower()
             if s_clean in ("w", "wrist", "wrist_handle", "yellow w", "wrist handle"):
-                from scipy.spatial.transform import Rotation
-
-                w_curr = self._current_wrist_axis_3d(J_tcp)
-                u_tcp_now = self.state.tcp_pixels()
-                w_tgt: Optional[np.ndarray] = None
-
-                if cmd.end_view1 is not None and cmd.end_view2 is not None:
-                    e1 = norm1000_to_pixels(cmd.end_view1, batch.shape1)
-                    e2 = norm1000_to_pixels(cmd.end_view2, batch.shape2)
-                    du_w_tgt = np.concatenate([e1 - u_tcp_now[0:2], e2 - u_tcp_now[2:4]])
-                    w_raw = np.linalg.lstsq(J_tcp, du_w_tgt, rcond=None)[0]
-                    wn = float(np.linalg.norm(w_raw))
-                    if wn > 1e-5:
-                        w_tgt = w_raw / wn
-                elif cmd.direction_v1 is not None:
-                    d_v1 = np.asarray(cmd.direction_v1, dtype=np.float64).ravel()[:2]
-                    dn = float(np.linalg.norm(d_v1))
-                    if dn > 1e-6:
-                        d_u = d_v1 / dn
-                        j1_z = J_tcp[0:2, 2]
-                        jzn = float(np.linalg.norm(j1_z))
-                        e_up = (j1_z / jzn) if jzn > 1e-5 else np.array([0.0, -1.0], dtype=np.float64)
-                        e_horiz = np.array([-e_up[1], e_up[0]], dtype=np.float64)
-                        c_up = float(np.dot(d_u, e_up))
-                        c_h = float(np.dot(d_u, e_horiz))
-                        h_xy = np.linalg.lstsq(J_tcp[0:2, 0:2], e_horiz, rcond=1e-3)[0]
-                        hn = float(np.linalg.norm(h_xy))
-                        h_xy = (h_xy / hn) if hn > 1e-6 else np.array([0.0, 1.0], dtype=np.float64)
-                        w_raw = np.array([c_h * h_xy[0], c_h * h_xy[1], c_up], dtype=np.float64)
-                        w_tgt = w_raw / (float(np.linalg.norm(w_raw)) + 1e-9)
-
-                if w_tgt is None:
-                    raise ValueError("Dragging wrist handle 'W' requires direction_v1 or both end_view1 and end_view2.")
-
-                # Robot wrist joint safety cap: keep within 85 deg of vertical +z
-                min_wz = float(np.cos(np.deg2rad(85.0)))
-                if float(w_tgt[2]) < min_wz:
-                    xy_n = float(np.linalg.norm(w_tgt[:2]))
-                    if xy_n > 1e-6:
-                        scale_xy = float(np.sqrt(max(0.0, 1.0 - min_wz * min_wz))) / xy_n
-                        w_tgt = np.array([w_tgt[0] * scale_xy, w_tgt[1] * scale_xy, min_wz], dtype=np.float64)
-                    else:
-                        w_tgt = np.array([0.0, 0.0, 1.0], dtype=np.float64)
-                w_tgt = w_tgt / (float(np.linalg.norm(w_tgt)) + 1e-9)
-
-                total_steps = 0
-
-                def _apply_rot(delta_vec: np.ndarray, n_sub: int) -> None:
-                    nonlocal total_steps
-                    inc = delta_vec / float(max(1, n_sub))
-                    for _ in range(max(1, n_sub)):
-                        fb_r = env.move_delta(inc)
-                        total_steps += 1
-                        dx_r = fb_r.applied_delta if fb_r.applied_delta is not None else inc
-                        if len(dx_r) == 4:
-                            R_i = Rotation.from_rotvec(np.array([0.0, 0.0, dx_r[3]])).as_matrix()
-                        elif len(dx_r) >= 6:
-                            R_i = Rotation.from_rotvec(dx_r[3:6]).as_matrix()
-                        else:
-                            R_i = np.eye(3, dtype=np.float64)
-                        self._wrist_axis_3d = R_i @ self._wrist_axis_3d
-                        self._wrist_axis_3d = self._wrist_axis_3d / (float(np.linalg.norm(self._wrist_axis_3d)) + 1e-9)
-                        if hasattr(self.tracker, "set_action_hint"):
-                            self.tracker.set_action_hint(J=self.J, delta_x=dx_r)
-                        self.state = self.tracker.update(env.read_cameras())
-
-                # When tilting away from vertical top-down toward horizontal, align parallel jaw axis cleanly
-                # with the tilt plane first (zero URDF: read live L->R axis via J_tcp!) so wrist avoids twist limits.
-                yaw_align = 0.0
-                w_tgt_xy = w_tgt[:2]
-                if float(w_curr[2]) > 0.70 and float(w_tgt[2]) < 0.55 and float(np.linalg.norm(w_tgt_xy)) > 1e-3:
-                    p_xy = w_tgt_xy / float(np.linalg.norm(w_tgt_xy))
-                    if self.state.pixels.shape[0] >= 8:
-                        v2_o = 4 if self.state.pixels.shape[0] == 8 else 6
-                        du_lr = np.concatenate([
-                            self.state.pixels[2:4] - self.state.pixels[0:2],
-                            self.state.pixels[v2_o + 2:v2_o + 4] - self.state.pixels[v2_o:v2_o + 2],
-                        ])
-                        vis_lr = np.concatenate([
-                            np.minimum(self.state.visibility[0:2], self.state.visibility[2:4]),
-                            np.minimum(self.state.visibility[v2_o:v2_o + 2], self.state.visibility[v2_o + 2:v2_o + 4]),
-                        ])
-                        w_lr = np.sqrt(np.clip(vis_lr, 0.0, 1.0))
-                        if float(np.sum(w_lr > 0.2)) >= 2:
-                            f_3d = np.linalg.lstsq(J_tcp * w_lr[:, None], du_lr * w_lr, rcond=None)[0]
-                            fn = float(np.linalg.norm(f_3d[:2]))
-                            if fn > 1e-4:
-                                f_xy = f_3d[:2] / fn
-                                if float(np.dot(f_xy, p_xy)) < 0.0:
-                                    f_xy = -f_xy
-                                cross_z = float(f_xy[0] * p_xy[1] - f_xy[1] * p_xy[0])
-                                dot_xy = float(np.clip(np.dot(f_xy, p_xy), -1.0, 1.0))
-                                yaw_align = float(np.arctan2(cross_z, dot_xy))
-                    if abs(yaw_align) > np.deg2rad(3.0):
-                        n_y = max(1, int(np.ceil(abs(yaw_align) / max(self.config.servo.max_step_rot, 1e-3))))
-                        _apply_rot(np.array([0.0, 0.0, 0.0, yaw_align], dtype=np.float64), n_y)
-
-                # Exact SO(3) geodesic rotation mapping w_curr -> w_tgt around pinned TCP
-                w_now = self._wrist_axis_3d / (float(np.linalg.norm(self._wrist_axis_3d)) + 1e-9)
-                dot_w = float(np.clip(np.dot(w_now, w_tgt), -1.0, 1.0))
-                rot_rad = float(np.arccos(dot_w))
-                k_vec = np.cross(w_now, w_tgt)
-                kn = float(np.linalg.norm(k_vec))
-                self._emit_target("DRAG WRIST HANDLE W", None, cmd.grounding_info)
-                if rot_rad > np.deg2rad(2.0) and kn > 1e-5:
-                    k_unit = k_vec / kn
-                    n_r = max(1, int(np.ceil(rot_rad / max(self.config.servo.max_step_rot, 1e-3))))
-                    rv = k_unit * rot_rad
-                    _apply_rot(np.array([0.0, 0.0, 0.0, rv[0], rv[1], rv[2]], dtype=np.float64), n_r)
-
-                relocked = False
-                if (
-                    self._gripper_cmd_state == "open"
-                    and (not self._is_holding_object(env))
-                    and self._fingertips_lost()
-                ):
-                    try:
-                        relocked = self._reanchor_open_fingertips(env)
-                    except Exception:
-                        relocked = False
-                if not relocked:
-                    if float(np.sum(self.state.tcp_visibility())) < 0.25:
-                        try:
-                            self._reanchor_while_holding(env)
-                        except Exception:
-                            pass
-                    self.J, self.state = self.prober.probe_translation(env, self.tracker, self.J)
-
-                cmd.grounding_info = {
-                    "mode": "wrist_handle_drag_6dof",
-                    "w_curr_before": [round(float(v), 3) for v in w_curr],
-                    "w_target_3d": [round(float(v), 3) for v in w_tgt],
-                    "yaw_align_deg": round(float(np.rad2deg(yaw_align)), 1),
-                    "tilt_rot_deg": round(float(np.rad2deg(rot_rad)), 1),
-                    "fingertips_relocked": bool(relocked),
-                }
-                return (
-                    ServoOutcome(
-                        converged=True,
-                        contact_triggered=False,
-                        steps_taken=total_steps,
-                        final_pixel_error=0.0,
-                        reprobe_count=1,
-                        message=(
-                            f"Dragged yellow wrist handle W in place (rotated {np.rad2deg(rot_rad):.1f} deg; "
-                            f"wrist axis now {[round(float(v), 2) for v in self._wrist_axis_3d]}). "
-                            "Check latest image — fingers now point along -W; use click/gripper/drag next."
-                        ),
-                    ),
-                    None,
-                    None,
+                out_w = self._execute_wrist_tilt_inplace(
+                    env,
+                    cmd,
+                    batch,
+                    J_tcp,
+                    direction_v1=cmd.direction_v1,
+                    end_view1=cmd.end_view1,
+                    end_view2=cmd.end_view2,
+                    mode_name="wrist_handle_drag_6dof",
                 )
+                return out_w, None, None
 
             # === Scheme A Mode 2: Strictly atomic contact-tolerant linear TCP drag (ZERO auto-tilt/close/open!) ===
             g_drag: dict = {}
@@ -1926,10 +1960,14 @@ class WiggleToClickAgent:
                 else:
                     act_summary += f"(v1={cmd.view1}, v2={cmd.view2}, z={cmd.z_offset_cm:+.0f}cm)"
             elif cmd.action == "rotate":
-                if cmd.angle_deg is not None:
+                if cmd.wrist_direction_v1 is not None:
+                    act_summary += f"(wrist_dir_v1={cmd.wrist_direction_v1})"
+                elif cmd.end_view1 is not None and cmd.end_view2 is not None:
+                    act_summary += f"(end_v1={cmd.end_view1}, end_v2={cmd.end_view2})"
+                elif cmd.angle_deg is not None:
                     act_summary += f"(angle={cmd.angle_deg:+.0f}deg)"
                 elif cmd.direction_v1 is not None:
-                    act_summary += f"(dir_v1={cmd.direction_v1})"
+                    act_summary += f"(finger_dir_v1={cmd.direction_v1})"
                 elif cmd.target:
                     act_summary += f"(target='{cmd.target}')"
             elif cmd.action == "pinch":

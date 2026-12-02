@@ -163,6 +163,7 @@ class GUICommand:
     end_view1: Optional[list[float]] = None
     end_view2: Optional[list[float]] = None
     direction_v1: Optional[list[float]] = None
+    wrist_direction_v1: Optional[list[float]] = None
     angle_deg: Optional[float] = None
     distance_cm: float = 22.0
     hold: bool = True
