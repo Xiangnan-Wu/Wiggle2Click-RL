@@ -907,6 +907,126 @@ class CoTracker3OnlineTracker(BaseMultiViewTracker):
         return TrackingState(pixels=pixels.astype(np.float64), visibility=vis.astype(np.float64))
 
 
+def _install_sam2_bf16_weight_cache(model) -> int:
+    """Cache read-only bf16 shadow copies of frozen fp32 Linear/Conv2d/ConvTranspose2d weights.
+
+    Leaves `model.parameters()` and `model.buffers()` completely untouched in fp32 (preserving
+    parameter count and dtype signature) while eliminating ~40k+ per-call fp32->bf16 weight/bias
+    cast kernels under `torch.autocast('cuda', dtype=torch.bfloat16)` in inference mode.
+    Bitwise identical (Tier N0) to autocast's per-call fp32->bf16 cast.
+    """
+    import torch  # type: ignore
+    import torch.nn as nn  # type: ignore
+    import torch.nn.functional as F  # type: ignore
+
+    if getattr(model, "_wiggle_bf16_cache_installed", False):
+        return 0
+
+    n_wrapped = 0
+    with torch.no_grad():
+        for mod in model.modules():
+            mtype = type(mod)
+            if mtype is nn.Linear:
+                w = mod.weight
+                if w is None or w.dtype != torch.float32 or not w.is_cuda:
+                    continue
+                w_bf16 = w.detach().to(torch.bfloat16)
+                b = mod.bias
+                b_bf16 = b.detach().to(torch.bfloat16) if (b is not None and b.dtype == torch.float32) else b
+                orig_fwd = mod.forward
+
+                def _linear_fwd(x, _orig=orig_fwd, _w=w_bf16, _b=b_bf16):
+                    if (
+                        torch.is_autocast_enabled("cuda")
+                        and torch.get_autocast_dtype("cuda") == torch.bfloat16
+                        and not torch.is_grad_enabled()
+                    ):
+                        if x.dtype != torch.bfloat16:
+                            x = x.to(torch.bfloat16)
+                        return F.linear(x, _w, _b)
+                    return _orig(x)
+
+                mod.forward = _linear_fwd
+                n_wrapped += 1
+            elif mtype is nn.Conv2d and mod.padding_mode == "zeros":
+                w = mod.weight
+                if w is None or w.dtype != torch.float32 or not w.is_cuda:
+                    continue
+                w_bf16 = w.detach().to(torch.bfloat16)
+                b = mod.bias
+                b_bf16 = b.detach().to(torch.bfloat16) if (b is not None and b.dtype == torch.float32) else b
+                orig_fwd = mod.forward
+                stride = mod.stride
+                padding = mod.padding
+                dilation = mod.dilation
+                groups = mod.groups
+
+                def _conv2d_fwd(
+                    x,
+                    _orig=orig_fwd,
+                    _w=w_bf16,
+                    _b=b_bf16,
+                    _s=stride,
+                    _p=padding,
+                    _d=dilation,
+                    _g=groups,
+                ):
+                    if (
+                        torch.is_autocast_enabled("cuda")
+                        and torch.get_autocast_dtype("cuda") == torch.bfloat16
+                        and not torch.is_grad_enabled()
+                    ):
+                        if x.dtype != torch.bfloat16:
+                            x = x.to(torch.bfloat16)
+                        return F.conv2d(x, _w, _b, _s, _p, _d, _g)
+                    return _orig(x)
+
+                mod.forward = _conv2d_fwd
+                n_wrapped += 1
+            elif mtype is nn.ConvTranspose2d and mod.padding_mode == "zeros":
+                w = mod.weight
+                if w is None or w.dtype != torch.float32 or not w.is_cuda:
+                    continue
+                w_bf16 = w.detach().to(torch.bfloat16)
+                b = mod.bias
+                b_bf16 = b.detach().to(torch.bfloat16) if (b is not None and b.dtype == torch.float32) else b
+                orig_fwd = mod.forward
+                stride = mod.stride
+                padding = mod.padding
+                output_padding = mod.output_padding
+                groups = mod.groups
+                dilation = mod.dilation
+
+                def _convt2d_fwd(
+                    x,
+                    output_size=None,
+                    _orig=orig_fwd,
+                    _w=w_bf16,
+                    _b=b_bf16,
+                    _s=stride,
+                    _p=padding,
+                    _op=output_padding,
+                    _g=groups,
+                    _d=dilation,
+                ):
+                    if (
+                        output_size is None
+                        and torch.is_autocast_enabled("cuda")
+                        and torch.get_autocast_dtype("cuda") == torch.bfloat16
+                        and not torch.is_grad_enabled()
+                    ):
+                        if x.dtype != torch.bfloat16:
+                            x = x.to(torch.bfloat16)
+                        return F.conv_transpose2d(x, _w, _b, _s, _p, _op, _g, _d)
+                    return _orig(x, output_size=output_size)
+
+                mod.forward = _convt2d_fwd
+                n_wrapped += 1
+
+    model._wiggle_bf16_cache_installed = True
+    return n_wrapped
+
+
 class _SingleViewSAM2Stream:
     """Online constant-memory SAM 2.1 multi-object streaming mask tracker for one uncalibrated camera."""
 
@@ -921,16 +1041,24 @@ class _SingleViewSAM2Stream:
         self.W: int = 512
         self._mean = None
         self._std = None
+        self._pin_buf = None
+        self._use_fast_prep = os.environ.get("WIGGLE_SAM2_BF16_CACHE", "0").strip() in ("1", "true", "True")
 
     def _prep_tensor(self, img_rgb: np.ndarray):
         import torch  # type: ignore
 
         sz = int(self.pred.image_size)
         rs = cv2.resize(img_rgb, (sz, sz), interpolation=cv2.INTER_LINEAR)
-        t = torch.from_numpy(rs).permute(2, 0, 1).float().to(self.device) / 255.0
         if self._mean is None:
             self._mean = torch.tensor([0.485, 0.456, 0.406], device=self.device).view(3, 1, 1)
             self._std = torch.tensor([0.229, 0.224, 0.225], device=self.device).view(3, 1, 1)
+        if self._use_fast_prep and str(self.device).startswith("cuda"):
+            if self._pin_buf is None or self._pin_buf.shape != rs.shape:
+                self._pin_buf = torch.empty(rs.shape, dtype=torch.uint8, pin_memory=True)
+            self._pin_buf.copy_(torch.from_numpy(rs))
+            t = self._pin_buf.to(self.device, non_blocking=True).permute(2, 0, 1).float() / 255.0
+        else:
+            t = torch.from_numpy(rs).permute(2, 0, 1).float().to(self.device) / 255.0
         return ((t - self._mean) / self._std).unsqueeze(0)
 
     def _encode_img(self, img_rgb: np.ndarray):
@@ -1343,6 +1471,8 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
         dev = device if torch.cuda.is_available() else "cpu"
         pred = build_sam2_video_predictor(model_cfg, ckpt, device=dev)
         pred.eval()
+        if os.environ.get("WIGGLE_SAM2_BF16_CACHE", "0").strip() in ("1", "true", "True") and str(dev).startswith("cuda"):
+            _install_sam2_bf16_weight_cache(pred)
         return pred
 
     def release_streams(self) -> None:
@@ -1356,6 +1486,8 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
 
     def _ensure_model(self) -> None:
         if self._pred is not None:
+            if os.environ.get("WIGGLE_SAM2_BF16_CACHE", "0").strip() in ("1", "true", "True") and str(self.device).startswith("cuda"):
+                _install_sam2_bf16_weight_cache(self._pred)
             return
         import torch  # type: ignore
         from sam2.build_sam import build_sam2_video_predictor  # type: ignore
@@ -1364,6 +1496,8 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
         self.device = dev
         self._pred = build_sam2_video_predictor(self.model_cfg, self.checkpoint, device=dev)
         self._pred.eval()
+        if os.environ.get("WIGGLE_SAM2_BF16_CACHE", "0").strip() in ("1", "true", "True") and str(dev).startswith("cuda"):
+            _install_sam2_bf16_weight_cache(self._pred)
 
     @staticmethod
     def _largest_mask_centroid(mask: np.ndarray) -> tuple[Optional[np.ndarray], int]:
