@@ -1276,6 +1276,67 @@ def _install_sam2_cudnn_sdpa(pred) -> int:
 
 _COMPILED_FWD_IMAGE: dict[int, object] = {}
 _COMPILED_MEM_ENCODER: dict[int, object] = {}
+_CUDAGRAPH_DUAL_ENC: dict[tuple, dict] = {}
+
+
+def _get_or_capture_dual_enc_cudagraph(pred, sz: int, k: int, device, init_u8, fwd_fn):
+    """Capture a manual torch.cuda.CUDAGraph for static B=2 encode + B=2*K feature prep (zero Inductor cudagraph warnings)."""
+    import torch  # type: ignore
+
+    key = (id(pred), int(sz), int(k), bool(torch.are_deterministic_algorithms_enabled()))
+    entry = _CUDAGRAPH_DUAL_ENC.get(key)
+    if entry is not None:
+        return entry
+
+    static_u8 = torch.empty((2, sz, sz, 3), dtype=torch.uint8, device=device)
+    static_u8.copy_(init_u8, non_blocking=True)
+    mean = torch.tensor([0.485, 0.456, 0.406], device=device).view(1, 3, 1, 1)
+    std = torch.tensor([0.229, 0.224, 0.225], device=device).view(1, 3, 1, 1)
+
+    def _body():
+        x = (static_u8.permute(0, 3, 1, 2).float() / 255.0 - mean) / std
+        bout = fwd_fn(x)
+        fpn = bout["backbone_fpn"]
+        pos = bout["vision_pos_enc"]
+        exp_dual = {
+            "backbone_fpn": [
+                f.unsqueeze(1).expand(2, k, -1, -1, -1).reshape(2 * k, f.shape[1], f.shape[2], f.shape[3])
+                for f in fpn
+            ],
+            "vision_pos_enc": [
+                (
+                    p[0:1].expand(2 * k, -1, -1, -1)
+                    if p.shape[0] == 1
+                    else p.unsqueeze(1).expand(2, k, -1, -1, -1).reshape(2 * k, p.shape[1], p.shape[2], p.shape[3])
+                )
+                for p in pos
+            ],
+        }
+        _, vf, vpe, fs = pred._prepare_backbone_features(exp_dual)
+        return vf, vpe, fs
+
+    s = torch.cuda.Stream(device=device)
+    s.wait_stream(torch.cuda.current_stream(device=device))
+    with torch.cuda.stream(s), torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+        _body()
+        _body()
+    torch.cuda.current_stream(device=device).wait_stream(s)
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g, stream=s), torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+        vf_out, vpe_out, fs_out = _body()
+
+    entry = {
+        "graph": g,
+        "static_u8": static_u8,
+        "mean": mean,
+        "std": std,
+        "vf": vf_out,
+        "vpe": vpe_out,
+        "fs": fs_out,
+    }
+    _CUDAGRAPH_DUAL_ENC[key] = entry
+    return entry
 
 
 def _make_static_mem_enc_fwd(orig_fwd, compiled_true, compiled_false, target_b: int = 6):
@@ -1739,6 +1800,7 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
         self._dual_std = None
         self._use_batch_compile_enc = os.environ.get("WIGGLE_SAM2_BATCH_COMPILE_ENC", "0").strip() in ("1", "true", "True")
         self._use_batch_track = os.environ.get("WIGGLE_SAM2_BATCH_TRACK", "0").strip() in ("1", "true", "True")
+        self._use_cudagraph_enc = os.environ.get("WIGGLE_SAM2_CUDAGRAPH_ENC", "0").strip() in ("1", "true", "True")
         self._dual_out_dict: Optional[dict[str, dict]] = None
         self._dual_frame_idx: int = 0
         self._dual_H1: int = 512
@@ -2523,6 +2585,18 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
                 self._dual_pin_buf = torch.empty((2, sz, sz, 3), dtype=torch.uint8, pin_memory=True)
             self._dual_pin_buf[0].copy_(torch.from_numpy(rs1))
             self._dual_pin_buf[1].copy_(torch.from_numpy(rs2))
+            if self._use_cudagraph_enc:
+                fwd_fn = (
+                    _get_compiled_forward_image(self._pred)
+                    if self._use_batch_compile_enc
+                    else self._pred.forward_image
+                )
+                entry = _get_or_capture_dual_enc_cudagraph(
+                    self._pred, sz, self._n_kpts, self.device, self._dual_pin_buf, fwd_fn
+                )
+                entry["static_u8"].copy_(self._dual_pin_buf, non_blocking=True)
+                entry["graph"].replay()
+                return entry["vf"], entry["vpe"], entry["fs"]
             x_u8 = self._dual_pin_buf.to(self.device, non_blocking=True)
         else:
             x_u8 = torch.from_numpy(np.stack([rs1, rs2], axis=0))
