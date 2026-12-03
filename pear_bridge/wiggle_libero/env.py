@@ -22,6 +22,7 @@ import os
 
 os.environ.setdefault("__GL_SHADER_DISK_CACHE_PATH", f"/tmp/nvidia-glcache-{os.getuid()}")
 
+from collections import OrderedDict
 from dataclasses import asdict
 import functools
 import gc
@@ -113,6 +114,8 @@ class WiggleLiberoEnv(StatefulEnv):
     _benchmark_by_suite: dict[str, Any] = {}
     _shared_sam2_predictor: Any = None
     _rendering_bound: bool = False
+    _env_pool: OrderedDict[tuple[str, int, bool], tuple[Any, Optional[tuple[np.ndarray, np.ndarray, np.ndarray]]]] = OrderedDict()
+    _ENV_POOL_MAX_SIZE: int = 1
 
     def __init__(self, suite: str, task_id: int, trial_id: int) -> None:
         if suite not in self.VALID_SUITES:
@@ -134,6 +137,8 @@ class WiggleLiberoEnv(StatefulEnv):
         self.enable_camera_kick = os.environ.get("WIGGLE_CAMERA_KICK", "0").strip() in ("1", "true", "True")
 
         self.raw_env: Any = None
+        self._raw_env_pool_key: Optional[tuple[str, int, bool]] = None
+        self._raw_env_orig_cams: Optional[tuple[np.ndarray, np.ndarray, np.ndarray]] = None
         self.env: Any = None  # LiberoEnvAdapter or WildCamWrapper
         self.adapter: Any = None
         self.tracker: Any = None
@@ -455,15 +460,55 @@ class WiggleLiberoEnv(StatefulEnv):
 
         bddl = Path(get_libero_path("bddl_files")) / task.problem_folder / task.bddl_file
         skip_cam_obs = os.environ.get("WIGGLE_SKIP_UNUSED_CAM_OBS", "0").strip() in ("1", "true", "True")
-        env_kwargs: dict[str, Any] = {
-            "bddl_file_name": str(bddl),
-            "camera_heights": self.render_size,
-            "camera_widths": self.render_size,
-            "hard_reset": False,
-        }
-        if skip_cam_obs:
-            env_kwargs["use_camera_obs"] = False
-        self.raw_env = OffScreenRenderEnv(**env_kwargs)
+        reuse_env = (
+            os.environ.get("WIGGLE_REUSE_MUJOCO_ENV", "0").strip() in ("1", "true", "True")
+            and not self.enable_wildcam
+        )
+        pool_key = (str(bddl), int(self.render_size), bool(skip_cam_obs))
+        pooled = self.__class__._env_pool.pop(pool_key, None) if reuse_env else None
+        if pooled is not None:
+            self.raw_env, orig_cams = pooled
+            self._raw_env_pool_key = pool_key
+            self._raw_env_orig_cams = orig_cams
+            if orig_cams is not None:
+                sim = getattr(getattr(self.raw_env, "env", None), "sim", None)
+                if sim is not None:
+                    sim.model.cam_pos[:] = orig_cams[0]
+                    sim.model.cam_quat[:] = orig_cams[1]
+                    sim.model.cam_fovy[:] = orig_cams[2]
+        else:
+            # Close any previously pooled OffScreenRenderEnv BEFORE constructing a new one so a single
+            # process never holds two active MuJoCo EGL contexts simultaneously (prevents EGL context clobber).
+            if reuse_env and self.__class__._env_pool:
+                while self.__class__._env_pool:
+                    _, (evicted_env, _) = self.__class__._env_pool.popitem(last=False)
+                    try:
+                        evicted_env.close()
+                    except Exception:
+                        pass
+            env_kwargs: dict[str, Any] = {
+                "bddl_file_name": str(bddl),
+                "camera_heights": self.render_size,
+                "camera_widths": self.render_size,
+                "hard_reset": False,
+            }
+            if skip_cam_obs:
+                env_kwargs["use_camera_obs"] = False
+            self.raw_env = OffScreenRenderEnv(**env_kwargs)
+            if reuse_env:
+                self._raw_env_pool_key = pool_key
+                sim = getattr(getattr(self.raw_env, "env", None), "sim", None)
+                if sim is not None:
+                    self._raw_env_orig_cams = (
+                        sim.model.cam_pos.copy(),
+                        sim.model.cam_quat.copy(),
+                        sim.model.cam_fovy.copy(),
+                    )
+                else:
+                    self._raw_env_orig_cams = None
+            else:
+                self._raw_env_pool_key = None
+                self._raw_env_orig_cams = None
         self.raw_env.seed(42 + self.trial_id)
 
         self.adapter = LiberoEnvAdapter(
@@ -641,37 +686,63 @@ class WiggleLiberoEnv(StatefulEnv):
 
     def close(self) -> None:
         """Release MuJoCo scene & per-episode SAM 2.1 buffers while keeping shared SAM 2.1 weights hot."""
+        had_state = (self.tracker is not None) or (self.adapter is not None) or (self.raw_env is not None)
         if self.tracker is not None and hasattr(self.tracker, "release_streams"):
             try:
                 self.tracker.release_streams()
             except Exception:
                 pass
-        if self.adapter is not None:
-            try:
-                self.adapter.close()
-            except Exception:
-                pass
-        elif self.raw_env is not None:
-            try:
-                self.raw_env.close()
-            except Exception:
-                pass
+        reuse_env = (
+            os.environ.get("WIGGLE_REUSE_MUJOCO_ENV", "0").strip() in ("1", "true", "True")
+            and not self.enable_wildcam
+        )
+        if reuse_env and self.raw_env is not None and self._raw_env_pool_key is not None:
+            pool = self.__class__._env_pool
+            old = pool.pop(self._raw_env_pool_key, None)
+            if old is not None and old[0] is not self.raw_env:
+                try:
+                    old[0].close()
+                except Exception:
+                    pass
+            pool[self._raw_env_pool_key] = (self.raw_env, self._raw_env_orig_cams)
+            while len(pool) > self.__class__._ENV_POOL_MAX_SIZE:
+                _, (evicted_env, _) = pool.popitem(last=False)
+                try:
+                    evicted_env.close()
+                except Exception:
+                    pass
+        else:
+            if self.adapter is not None:
+                try:
+                    self.adapter.close()
+                except Exception:
+                    pass
+            elif self.raw_env is not None:
+                try:
+                    self.raw_env.close()
+                except Exception:
+                    pass
         self.raw_env = None
+        self._raw_env_pool_key = None
+        self._raw_env_orig_cams = None
         self.env = None
         self.adapter = None
         self.tracker = None
         self.agent = None
         self._last_batch = None
         self.history = []
-        gc.collect()
-        if self.tracker_type == "sam2":
-            try:
-                import torch  # type: ignore
+        if not reuse_env:
+            gc.collect()
+            if self.tracker_type == "sam2":
+                try:
+                    import torch  # type: ignore
 
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-            except Exception:
-                pass
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
+        elif had_state:
+            pass
 
 
 class WiggleLiberoDirectEnv(WiggleLiberoEnv):
