@@ -1274,6 +1274,29 @@ def _install_sam2_cudnn_sdpa(pred) -> int:
     return n_wrapped
 
 
+def _make_linear_bf16_matmul_add_fwd(orig_fwd, w_bf16, b_bf16):
+    """BF16 linear using matmul + in-place contiguous add_ (matches 3D non-contiguous F.linear bf16 rounding at 10x bias speed)."""
+    import torch  # type: ignore
+
+    w_t = w_bf16.t()
+
+    def _linear_fwd(x):
+        if (
+            torch.is_autocast_enabled("cuda")
+            and torch.get_autocast_dtype("cuda") == torch.bfloat16
+            and not torch.is_grad_enabled()
+        ):
+            if x.dtype != torch.bfloat16:
+                x = x.to(torch.bfloat16)
+            out = torch.matmul(x, w_t)
+            if b_bf16 is not None:
+                out.add_(b_bf16)
+            return out
+        return orig_fwd(x)
+
+    return _linear_fwd
+
+
 def _install_sam2_fast_mem_attn(pred) -> bool:
     """Optimize pred.memory_attention layout & hoisting (bitwise identical to eager MemoryAttention):
     1. Make batch_first tensors contiguous ONCE at entry (eliminates 13x hidden contiguous copies & strided adds).
@@ -1286,6 +1309,25 @@ def _install_sam2_fast_mem_attn(pred) -> bool:
     if mem_attn is None or not hasattr(mem_attn, "layers") or not hasattr(mem_attn, "norm"):
         return False
     import torch  # type: ignore
+    import torch.nn as nn  # type: ignore
+
+    use_fast_kv = os.environ.get("WIGGLE_SAM2_FAST_MEM_KV", "0").strip() in ("1", "true", "True")
+    if use_fast_kv:
+        with torch.no_grad():
+            for layer in mem_attn.layers:
+                ca = getattr(layer, "cross_attn_image", None)
+                if ca is None:
+                    continue
+                for proj_name in ("k_proj", "v_proj"):
+                    mod = getattr(ca, proj_name, None)
+                    if type(mod) is nn.Linear:
+                        w = mod.weight
+                        if w is None or w.dtype != torch.float32 or not w.is_cuda:
+                            continue
+                        w_bf16 = w.detach().to(torch.bfloat16)
+                        b = mod.bias
+                        b_bf16 = b.detach().to(torch.bfloat16) if (b is not None and b.dtype == torch.float32) else b
+                        mod.forward = _make_linear_bf16_matmul_add_fwd(mod.forward, w_bf16, b_bf16)
 
     orig_fwd = mem_attn.forward
 
@@ -1315,9 +1357,14 @@ def _install_sam2_fast_mem_attn(pred) -> bool:
             output = output.transpose(0, 1).contiguous()
             if curr_pos is not None:
                 curr_pos = curr_pos.transpose(0, 1).contiguous()
-            memory = memory.transpose(0, 1)
-            if memory_pos is not None:
-                memory_pos = memory_pos.transpose(0, 1)
+            if use_fast_kv:
+                memory = memory.transpose(0, 1).contiguous()
+                if memory_pos is not None:
+                    memory_pos = memory_pos.transpose(0, 1).contiguous()
+            else:
+                memory = memory.transpose(0, 1)
+                if memory_pos is not None:
+                    memory_pos = memory_pos.transpose(0, 1)
         else:
             if not output.is_contiguous():
                 output = output.contiguous()
