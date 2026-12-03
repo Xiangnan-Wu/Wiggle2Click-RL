@@ -1064,75 +1064,56 @@ def _get_triton_rope_kernel():
         import triton.language as tl  # type: ignore
 
         @triton.jit
-        def _rope_2d_qk_inplace_kernel(
-            Q_ptr,
-            K_ptr,
+        def _rope_2d_inplace_kernel(
+            X_ptr,
             COS_ptr,
             SIN_ptr,
-            q_sB,
-            q_sH,
-            q_sN,
-            k_sB,
-            k_sH,
-            k_sN,
+            sB,
+            sH,
+            sN,
             H,
+            N,
             Nq,
-            Nk_rope,
-            q_blocks,
             HALF_D: tl.constexpr,
             HALF_D_POW2: tl.constexpr,
             BLOCK_N: tl.constexpr,
+            REPEAT_FREQ: tl.constexpr,
         ):
             pid_n = tl.program_id(0)
             pid_bh = tl.program_id(1)
-            b = (pid_bh // H).to(tl.int64)
-            h = (pid_bh - (pid_bh // H) * H).to(tl.int64)
+            b = pid_bh // H
+            h = pid_bh - b * H
 
+            offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
             offs_d = tl.arange(0, HALF_D_POW2)
-            mask_d = offs_d < HALF_D
+            mask = (offs_n[:, None] < N) & (offs_d[None, :] < HALF_D)
 
-            if pid_n < q_blocks:
-                offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-                mask_n = offs_n < Nq
-                mask = mask_n[:, None] & mask_d[None, :]
-                base = b * q_sB + h * q_sH + offs_n[:, None].to(tl.int64) * q_sN
-                ptr_r = Q_ptr + base + offs_d[None, :].to(tl.int64) * 2
-                ptr_i = ptr_r + 1
-                x_r = tl.load(ptr_r, mask=mask, other=0.0).to(tl.float32)
-                x_i = tl.load(ptr_i, mask=mask, other=0.0).to(tl.float32)
-                f_off = offs_n[:, None].to(tl.int64) * HALF_D + offs_d[None, :].to(tl.int64)
-                c = tl.load(COS_ptr + f_off, mask=mask, other=1.0)
-                s = tl.load(SIN_ptr + f_off, mask=mask, other=0.0)
-                out_r = x_r * c - x_i * s
-                out_i = x_r * s + x_i * c
-                tl.store(ptr_r, out_r.to(Q_ptr.dtype.element_ty), mask=mask)
-                tl.store(ptr_i, out_i.to(Q_ptr.dtype.element_ty), mask=mask)
-            else:
-                offs_n = (pid_n - q_blocks) * BLOCK_N + tl.arange(0, BLOCK_N)
-                mask_n = offs_n < Nk_rope
-                mask = mask_n[:, None] & mask_d[None, :]
-                freq_n = offs_n % Nq
-                base = b * k_sB + h * k_sH + offs_n[:, None].to(tl.int64) * k_sN
-                ptr_r = K_ptr + base + offs_d[None, :].to(tl.int64) * 2
-                ptr_i = ptr_r + 1
-                x_r = tl.load(ptr_r, mask=mask, other=0.0).to(tl.float32)
-                x_i = tl.load(ptr_i, mask=mask, other=0.0).to(tl.float32)
-                f_off = freq_n[:, None].to(tl.int64) * HALF_D + offs_d[None, :].to(tl.int64)
-                c = tl.load(COS_ptr + f_off, mask=mask, other=1.0)
-                s = tl.load(SIN_ptr + f_off, mask=mask, other=0.0)
-                out_r = x_r * c - x_i * s
-                out_i = x_r * s + x_i * c
-                tl.store(ptr_r, out_r.to(K_ptr.dtype.element_ty), mask=mask)
-                tl.store(ptr_i, out_i.to(K_ptr.dtype.element_ty), mask=mask)
+            base_bh = b.to(tl.int64) * sB + h.to(tl.int64) * sH
+            row_off = offs_n[:, None] * sN + offs_d[None, :] * 2
+            ptr_r = X_ptr + base_bh + row_off
+            ptr_i = ptr_r + 1
 
-        _TRITON_ROPE_KERNEL = _rope_2d_qk_inplace_kernel
+            x_r = tl.load(ptr_r, mask=mask, other=0.0).to(tl.float32)
+            x_i = tl.load(ptr_i, mask=mask, other=0.0).to(tl.float32)
+
+            freq_n = (offs_n % Nq) if REPEAT_FREQ else offs_n
+            f_off = freq_n[:, None] * HALF_D + offs_d[None, :]
+            c = tl.load(COS_ptr + f_off, mask=mask, other=1.0)
+            s = tl.load(SIN_ptr + f_off, mask=mask, other=0.0)
+
+            out_r = x_r * c - x_i * s
+            out_i = x_r * s + x_i * c
+            tl.store(ptr_r, out_r.to(X_ptr.dtype.element_ty), mask=mask)
+            tl.store(ptr_i, out_i.to(X_ptr.dtype.element_ty), mask=mask)
+
+        _TRITON_ROPE_KERNEL = _rope_2d_inplace_kernel
     except Exception:
         _TRITON_ROPE_KERNEL = None
     return _TRITON_ROPE_KERNEL
 
 
 def _triton_rope_2d_qk_inplace(q, k, cos, sin, num_k_rope: int) -> bool:
-    """Apply exact fp32 2D RoPE in-place to q (B,H,Nq,D) and k[:,:,:num_k_rope] in 1 Triton launch."""
+    """Apply exact fp32 2D RoPE in-place to q (B,H,Nq,D) and k[:,:,:num_k_rope] with low register pressure."""
     import torch  # type: ignore
 
     kernel = _get_triton_rope_kernel()
@@ -1158,31 +1139,44 @@ def _triton_rope_2d_qk_inplace(q, k, cos, sin, num_k_rope: int) -> bool:
     half_d_pow2 = 1 << (half_d - 1).bit_length()
     if half_d_pow2 < 16:
         half_d_pow2 = 16
-    block_n = 64
+    # Keep BLOCK_N * half_d_pow2 <= 512 (~4 pairs/thread at 4 warps) -> ~32 regs, zero register spills!
+    block_n = max(1, 512 // half_d_pow2)
     q_blocks = (Nq + block_n - 1) // block_n
-    k_blocks = (num_k_rope + block_n - 1) // block_n if num_k_rope > 0 else 0
-    total_blocks = q_blocks + k_blocks
-    if total_blocks <= 0:
-        return True
-    kernel[(total_blocks, B * H)](
-        q,
-        k,
-        cos,
-        sin,
-        q.stride(0),
-        q.stride(1),
-        q.stride(2),
-        k.stride(0),
-        k.stride(1),
-        k.stride(2),
-        H,
-        Nq,
-        num_k_rope,
-        q_blocks,
-        HALF_D=half_d,
-        HALF_D_POW2=half_d_pow2,
-        BLOCK_N=block_n,
-    )
+    if q_blocks > 0:
+        kernel[(q_blocks, B * H)](
+            q,
+            cos,
+            sin,
+            q.stride(0),
+            q.stride(1),
+            q.stride(2),
+            H,
+            Nq,
+            Nq,
+            HALF_D=half_d,
+            HALF_D_POW2=half_d_pow2,
+            BLOCK_N=block_n,
+            REPEAT_FREQ=False,
+            num_warps=4,
+        )
+    if num_k_rope > 0:
+        k_blocks = (num_k_rope + block_n - 1) // block_n
+        kernel[(k_blocks, B * H)](
+            k,
+            cos,
+            sin,
+            k.stride(0),
+            k.stride(1),
+            k.stride(2),
+            H,
+            num_k_rope,
+            Nq,
+            HALF_D=half_d,
+            HALF_D_POW2=half_d_pow2,
+            BLOCK_N=block_n,
+            REPEAT_FREQ=(num_k_rope != Nq),
+            num_warps=4,
+        )
     return True
 
 
@@ -1284,17 +1278,16 @@ _COMPILED_FWD_IMAGE: dict[int, object] = {}
 _COMPILED_MEM_ENCODER: dict[int, object] = {}
 
 
-def _make_static_mem_enc_fwd(orig_fwd, compiled_fwd, target_b: int = 6):
+def _make_static_mem_enc_fwd(orig_fwd, compiled_true, compiled_false, target_b: int = 6):
     def _mem_enc_fwd(pix_feat, masks, skip_mask_sigmoid=False):
         if (
-            not skip_mask_sigmoid
-            and pix_feat.is_cuda
+            pix_feat.is_cuda
             and pix_feat.shape[0] == target_b
             and masks.shape[0] == target_b
-            and pix_feat.shape[2:] == (64, 64)
-            and masks.shape[2:] == (1024, 1024)
+            and pix_feat.ndim == 4
+            and masks.ndim == 4
         ):
-            return compiled_fwd(pix_feat, masks)
+            return compiled_true(pix_feat, masks) if skip_mask_sigmoid else compiled_false(pix_feat, masks)
         return orig_fwd(pix_feat, masks, skip_mask_sigmoid=skip_mask_sigmoid)
 
     return _mem_enc_fwd
@@ -1311,12 +1304,16 @@ def _install_sam2_compiled_mem_encoder(pred, target_b: int = 6) -> bool:
 
     orig_fwd = mem_enc.forward
 
-    def _static_call(pix_feat, masks):
+    def _static_call_true(pix_feat, masks):
+        return orig_fwd(pix_feat, masks, skip_mask_sigmoid=True)
+
+    def _static_call_false(pix_feat, masks):
         return orig_fwd(pix_feat, masks, skip_mask_sigmoid=False)
 
-    compiled = torch.compile(_static_call, mode="default")
-    _COMPILED_MEM_ENCODER[id(pred)] = compiled
-    mem_enc.forward = _make_static_mem_enc_fwd(orig_fwd, compiled, target_b=target_b)
+    c_true = torch.compile(_static_call_true, mode="default")
+    c_false = torch.compile(_static_call_false, mode="default")
+    _COMPILED_MEM_ENCODER[id(pred)] = (c_true, c_false)
+    mem_enc.forward = _make_static_mem_enc_fwd(orig_fwd, c_true, c_false, target_b=target_b)
     pred._wiggle_compiled_mem_enc_installed = True
     return True
 
@@ -1805,7 +1802,7 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
             _install_sam2_bf16_weight_cache(pred)
         if os.environ.get("WIGGLE_SAM2_CUDNN_SDPA", "0").strip() in ("1", "true", "True") and str(dev).startswith("cuda"):
             _install_sam2_cudnn_sdpa(pred)
-        if os.environ.get("WIGGLE_SAM2_BATCH_TRACK", "0").strip() in ("1", "true", "True") and str(dev).startswith("cuda"):
+        if os.environ.get("WIGGLE_SAM2_COMPILE_MEM_ENC", "0").strip() in ("1", "true", "True") and str(dev).startswith("cuda"):
             _install_sam2_compiled_mem_encoder(pred, target_b=6)
         return pred
 
@@ -1826,7 +1823,7 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
                 _install_sam2_bf16_weight_cache(self._pred)
             if os.environ.get("WIGGLE_SAM2_CUDNN_SDPA", "0").strip() in ("1", "true", "True") and str(self.device).startswith("cuda"):
                 _install_sam2_cudnn_sdpa(self._pred)
-            if os.environ.get("WIGGLE_SAM2_BATCH_TRACK", "0").strip() in ("1", "true", "True") and str(self.device).startswith("cuda"):
+            if os.environ.get("WIGGLE_SAM2_COMPILE_MEM_ENC", "0").strip() in ("1", "true", "True") and str(self.device).startswith("cuda"):
                 _install_sam2_compiled_mem_encoder(self._pred, target_b=6)
             return
         import torch  # type: ignore
@@ -1840,7 +1837,7 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
             _install_sam2_bf16_weight_cache(self._pred)
         if os.environ.get("WIGGLE_SAM2_CUDNN_SDPA", "0").strip() in ("1", "true", "True") and str(dev).startswith("cuda"):
             _install_sam2_cudnn_sdpa(self._pred)
-        if os.environ.get("WIGGLE_SAM2_BATCH_TRACK", "0").strip() in ("1", "true", "True") and str(dev).startswith("cuda"):
+        if os.environ.get("WIGGLE_SAM2_COMPILE_MEM_ENC", "0").strip() in ("1", "true", "True") and str(dev).startswith("cuda"):
             _install_sam2_compiled_mem_encoder(self._pred, target_b=6)
 
     @staticmethod
