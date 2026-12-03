@@ -907,6 +907,61 @@ class CoTracker3OnlineTracker(BaseMultiViewTracker):
         return TrackingState(pixels=pixels.astype(np.float64), visibility=vis.astype(np.float64))
 
 
+def _make_linear_bf16_fwd(orig_fwd, w_bf16, b_bf16):
+    import torch  # type: ignore
+    import torch.nn.functional as F  # type: ignore
+
+    def _linear_fwd(x):
+        if (
+            torch.is_autocast_enabled("cuda")
+            and torch.get_autocast_dtype("cuda") == torch.bfloat16
+            and not torch.is_grad_enabled()
+        ):
+            if x.dtype != torch.bfloat16:
+                x = x.to(torch.bfloat16)
+            return F.linear(x, w_bf16, b_bf16)
+        return orig_fwd(x)
+
+    return _linear_fwd
+
+
+def _make_conv2d_bf16_fwd(orig_fwd, w_bf16, b_bf16, stride, padding, dilation, groups):
+    import torch  # type: ignore
+    import torch.nn.functional as F  # type: ignore
+
+    def _conv2d_fwd(x):
+        if (
+            torch.is_autocast_enabled("cuda")
+            and torch.get_autocast_dtype("cuda") == torch.bfloat16
+            and not torch.is_grad_enabled()
+        ):
+            if x.dtype != torch.bfloat16:
+                x = x.to(torch.bfloat16)
+            return F.conv2d(x, w_bf16, b_bf16, stride, padding, dilation, groups)
+        return orig_fwd(x)
+
+    return _conv2d_fwd
+
+
+def _make_convt2d_bf16_fwd(orig_fwd, w_bf16, b_bf16, stride, padding, output_padding, groups, dilation):
+    import torch  # type: ignore
+    import torch.nn.functional as F  # type: ignore
+
+    def _convt2d_fwd(x, output_size=None):
+        if (
+            output_size is None
+            and torch.is_autocast_enabled("cuda")
+            and torch.get_autocast_dtype("cuda") == torch.bfloat16
+            and not torch.is_grad_enabled()
+        ):
+            if x.dtype != torch.bfloat16:
+                x = x.to(torch.bfloat16)
+            return F.conv_transpose2d(x, w_bf16, b_bf16, stride, padding, output_padding, groups, dilation)
+        return orig_fwd(x, output_size=output_size)
+
+    return _convt2d_fwd
+
+
 def _install_sam2_bf16_weight_cache(model) -> int:
     """Cache read-only bf16 shadow copies of frozen fp32 Linear/Conv2d/ConvTranspose2d weights.
 
@@ -917,7 +972,6 @@ def _install_sam2_bf16_weight_cache(model) -> int:
     """
     import torch  # type: ignore
     import torch.nn as nn  # type: ignore
-    import torch.nn.functional as F  # type: ignore
 
     if getattr(model, "_wiggle_bf16_cache_installed", False):
         return 0
@@ -933,20 +987,7 @@ def _install_sam2_bf16_weight_cache(model) -> int:
                 w_bf16 = w.detach().to(torch.bfloat16)
                 b = mod.bias
                 b_bf16 = b.detach().to(torch.bfloat16) if (b is not None and b.dtype == torch.float32) else b
-                orig_fwd = mod.forward
-
-                def _linear_fwd(x, _orig=orig_fwd, _w=w_bf16, _b=b_bf16):
-                    if (
-                        torch.is_autocast_enabled("cuda")
-                        and torch.get_autocast_dtype("cuda") == torch.bfloat16
-                        and not torch.is_grad_enabled()
-                    ):
-                        if x.dtype != torch.bfloat16:
-                            x = x.to(torch.bfloat16)
-                        return F.linear(x, _w, _b)
-                    return _orig(x)
-
-                mod.forward = _linear_fwd
+                mod.forward = _make_linear_bf16_fwd(mod.forward, w_bf16, b_bf16)
                 n_wrapped += 1
             elif mtype is nn.Conv2d and mod.padding_mode == "zeros":
                 w = mod.weight
@@ -955,33 +996,9 @@ def _install_sam2_bf16_weight_cache(model) -> int:
                 w_bf16 = w.detach().to(torch.bfloat16)
                 b = mod.bias
                 b_bf16 = b.detach().to(torch.bfloat16) if (b is not None and b.dtype == torch.float32) else b
-                orig_fwd = mod.forward
-                stride = mod.stride
-                padding = mod.padding
-                dilation = mod.dilation
-                groups = mod.groups
-
-                def _conv2d_fwd(
-                    x,
-                    _orig=orig_fwd,
-                    _w=w_bf16,
-                    _b=b_bf16,
-                    _s=stride,
-                    _p=padding,
-                    _d=dilation,
-                    _g=groups,
-                ):
-                    if (
-                        torch.is_autocast_enabled("cuda")
-                        and torch.get_autocast_dtype("cuda") == torch.bfloat16
-                        and not torch.is_grad_enabled()
-                    ):
-                        if x.dtype != torch.bfloat16:
-                            x = x.to(torch.bfloat16)
-                        return F.conv2d(x, _w, _b, _s, _p, _d, _g)
-                    return _orig(x)
-
-                mod.forward = _conv2d_fwd
+                mod.forward = _make_conv2d_bf16_fwd(
+                    mod.forward, w_bf16, b_bf16, mod.stride, mod.padding, mod.dilation, mod.groups
+                )
                 n_wrapped += 1
             elif mtype is nn.ConvTranspose2d and mod.padding_mode == "zeros":
                 w = mod.weight
@@ -990,44 +1007,318 @@ def _install_sam2_bf16_weight_cache(model) -> int:
                 w_bf16 = w.detach().to(torch.bfloat16)
                 b = mod.bias
                 b_bf16 = b.detach().to(torch.bfloat16) if (b is not None and b.dtype == torch.float32) else b
-                orig_fwd = mod.forward
-                stride = mod.stride
-                padding = mod.padding
-                output_padding = mod.output_padding
-                groups = mod.groups
-                dilation = mod.dilation
-
-                def _convt2d_fwd(
-                    x,
-                    output_size=None,
-                    _orig=orig_fwd,
-                    _w=w_bf16,
-                    _b=b_bf16,
-                    _s=stride,
-                    _p=padding,
-                    _op=output_padding,
-                    _g=groups,
-                    _d=dilation,
-                ):
-                    if (
-                        output_size is None
-                        and torch.is_autocast_enabled("cuda")
-                        and torch.get_autocast_dtype("cuda") == torch.bfloat16
-                        and not torch.is_grad_enabled()
-                    ):
-                        if x.dtype != torch.bfloat16:
-                            x = x.to(torch.bfloat16)
-                        return F.conv_transpose2d(x, _w, _b, _s, _p, _op, _g, _d)
-                    return _orig(x, output_size=output_size)
-
-                mod.forward = _convt2d_fwd
+                mod.forward = _make_convt2d_bf16_fwd(
+                    mod.forward,
+                    w_bf16,
+                    b_bf16,
+                    mod.stride,
+                    mod.padding,
+                    mod.output_padding,
+                    mod.groups,
+                    mod.dilation,
+                )
                 n_wrapped += 1
 
     model._wiggle_bf16_cache_installed = True
     return n_wrapped
 
 
+def _make_hopper_sdpa_ctx():
+    """Return a context manager factory prioritizing Hopper cuDNN SDPA (`set_priority=True`)."""
+    import contextlib
+    import inspect
+    from torch.nn.attention import SDPBackend, sdpa_kernel  # type: ignore
+
+    backends = [
+        SDPBackend.CUDNN_ATTENTION,
+        SDPBackend.FLASH_ATTENTION,
+        SDPBackend.EFFICIENT_ATTENTION,
+        SDPBackend.MATH,
+    ]
+    has_prio = "set_priority" in inspect.signature(sdpa_kernel).parameters
+
+    @contextlib.contextmanager
+    def _ctx():
+        if has_prio:
+            with sdpa_kernel(backends, set_priority=True):
+                yield
+        else:
+            with sdpa_kernel(backends):
+                yield
+
+    return _ctx
+
+
+_TRITON_ROPE_KERNEL = None
+_TRITON_ROPE_CHECKED = False
+
+
+def _get_triton_rope_kernel():
+    """Lazily compile and cache fused real-valued 2D RoPE in-place Triton kernel for (Q, K)."""
+    global _TRITON_ROPE_KERNEL, _TRITON_ROPE_CHECKED
+    if _TRITON_ROPE_CHECKED:
+        return _TRITON_ROPE_KERNEL
+    _TRITON_ROPE_CHECKED = True
+    try:
+        import triton  # type: ignore
+        import triton.language as tl  # type: ignore
+
+        @triton.jit
+        def _rope_2d_qk_inplace_kernel(
+            Q_ptr,
+            K_ptr,
+            COS_ptr,
+            SIN_ptr,
+            q_sB,
+            q_sH,
+            q_sN,
+            k_sB,
+            k_sH,
+            k_sN,
+            H,
+            Nq,
+            Nk_rope,
+            q_blocks,
+            HALF_D: tl.constexpr,
+            HALF_D_POW2: tl.constexpr,
+            BLOCK_N: tl.constexpr,
+        ):
+            pid_n = tl.program_id(0)
+            pid_bh = tl.program_id(1)
+            b = (pid_bh // H).to(tl.int64)
+            h = (pid_bh - (pid_bh // H) * H).to(tl.int64)
+
+            offs_d = tl.arange(0, HALF_D_POW2)
+            mask_d = offs_d < HALF_D
+
+            if pid_n < q_blocks:
+                offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+                mask_n = offs_n < Nq
+                mask = mask_n[:, None] & mask_d[None, :]
+                base = b * q_sB + h * q_sH + offs_n[:, None].to(tl.int64) * q_sN
+                ptr_r = Q_ptr + base + offs_d[None, :].to(tl.int64) * 2
+                ptr_i = ptr_r + 1
+                x_r = tl.load(ptr_r, mask=mask, other=0.0).to(tl.float32)
+                x_i = tl.load(ptr_i, mask=mask, other=0.0).to(tl.float32)
+                f_off = offs_n[:, None].to(tl.int64) * HALF_D + offs_d[None, :].to(tl.int64)
+                c = tl.load(COS_ptr + f_off, mask=mask, other=1.0)
+                s = tl.load(SIN_ptr + f_off, mask=mask, other=0.0)
+                out_r = x_r * c - x_i * s
+                out_i = x_r * s + x_i * c
+                tl.store(ptr_r, out_r.to(Q_ptr.dtype.element_ty), mask=mask)
+                tl.store(ptr_i, out_i.to(Q_ptr.dtype.element_ty), mask=mask)
+            else:
+                offs_n = (pid_n - q_blocks) * BLOCK_N + tl.arange(0, BLOCK_N)
+                mask_n = offs_n < Nk_rope
+                mask = mask_n[:, None] & mask_d[None, :]
+                freq_n = offs_n % Nq
+                base = b * k_sB + h * k_sH + offs_n[:, None].to(tl.int64) * k_sN
+                ptr_r = K_ptr + base + offs_d[None, :].to(tl.int64) * 2
+                ptr_i = ptr_r + 1
+                x_r = tl.load(ptr_r, mask=mask, other=0.0).to(tl.float32)
+                x_i = tl.load(ptr_i, mask=mask, other=0.0).to(tl.float32)
+                f_off = freq_n[:, None].to(tl.int64) * HALF_D + offs_d[None, :].to(tl.int64)
+                c = tl.load(COS_ptr + f_off, mask=mask, other=1.0)
+                s = tl.load(SIN_ptr + f_off, mask=mask, other=0.0)
+                out_r = x_r * c - x_i * s
+                out_i = x_r * s + x_i * c
+                tl.store(ptr_r, out_r.to(K_ptr.dtype.element_ty), mask=mask)
+                tl.store(ptr_i, out_i.to(K_ptr.dtype.element_ty), mask=mask)
+
+        _TRITON_ROPE_KERNEL = _rope_2d_qk_inplace_kernel
+    except Exception:
+        _TRITON_ROPE_KERNEL = None
+    return _TRITON_ROPE_KERNEL
+
+
+def _triton_rope_2d_qk_inplace(q, k, cos, sin, num_k_rope: int) -> bool:
+    """Apply exact fp32 2D RoPE in-place to q (B,H,Nq,D) and k[:,:,:num_k_rope] in 1 Triton launch."""
+    import torch  # type: ignore
+
+    kernel = _get_triton_rope_kernel()
+    if kernel is None:
+        return False
+    if (
+        not q.is_cuda
+        or not k.is_cuda
+        or q.ndim != 4
+        or k.ndim != 4
+        or q.dtype != k.dtype
+        or q.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+        or q.stride(-1) != 1
+        or k.stride(-1) != 1
+    ):
+        return False
+    B, H, Nq, D = q.shape
+    if D <= 0 or (D % 2) != 0 or num_k_rope < 0 or num_k_rope > k.shape[2]:
+        return False
+    if cos.shape != (Nq, D // 2) or sin.shape != (Nq, D // 2):
+        return False
+    half_d = D // 2
+    half_d_pow2 = 1 << (half_d - 1).bit_length()
+    if half_d_pow2 < 16:
+        half_d_pow2 = 16
+    block_n = 64
+    q_blocks = (Nq + block_n - 1) // block_n
+    k_blocks = (num_k_rope + block_n - 1) // block_n if num_k_rope > 0 else 0
+    total_blocks = q_blocks + k_blocks
+    if total_blocks <= 0:
+        return True
+    kernel[(total_blocks, B * H)](
+        q,
+        k,
+        cos,
+        sin,
+        q.stride(0),
+        q.stride(1),
+        q.stride(2),
+        k.stride(0),
+        k.stride(1),
+        k.stride(2),
+        H,
+        Nq,
+        num_k_rope,
+        q_blocks,
+        HALF_D=half_d,
+        HALF_D_POW2=half_d_pow2,
+        BLOCK_N=block_n,
+    )
+    return True
+
+
+def _make_rope_attn_cudnn_fwd(mod, apply_rotary_enc, sdpa_ctx_factory, use_triton_rope: bool = False):
+    import math
+    import torch.nn.functional as F  # type: ignore
+
+    def _fwd(q, k, v, num_k_exclude_rope=0):
+        q = mod.q_proj(q)
+        k = mod.k_proj(k)
+        v = mod.v_proj(v)
+        q = mod._separate_heads(q, mod.num_heads)
+        k = mod._separate_heads(k, mod.num_heads)
+        v = mod._separate_heads(v, mod.num_heads)
+
+        w = h = math.sqrt(q.shape[-2])
+        if mod.freqs_cis.device != q.device:
+            mod.freqs_cis = mod.freqs_cis.to(q.device)
+        if mod.freqs_cis.shape[0] != q.shape[-2]:
+            mod.freqs_cis = mod.compute_cis(end_x=w, end_y=h).to(q.device)
+        if q.shape[-2] != k.shape[-2]:
+            assert mod.rope_k_repeat
+        num_k_rope = k.size(-2) - num_k_exclude_rope
+        done_triton = False
+        if use_triton_rope and (num_k_rope == 0 or num_k_rope == q.shape[-2] or (mod.rope_k_repeat and (num_k_rope % q.shape[-2] == 0))):
+            if getattr(mod, "_wiggle_rope_src", None) is not mod.freqs_cis:
+                mod._wiggle_rope_cos = mod.freqs_cis.real.contiguous()
+                mod._wiggle_rope_sin = mod.freqs_cis.imag.contiguous()
+                mod._wiggle_rope_src = mod.freqs_cis
+            done_triton = _triton_rope_2d_qk_inplace(
+                q, k, mod._wiggle_rope_cos, mod._wiggle_rope_sin, num_k_rope
+            )
+        if not done_triton:
+            q, k[:, :, :num_k_rope] = apply_rotary_enc(
+                q,
+                k[:, :, :num_k_rope],
+                freqs_cis=mod.freqs_cis,
+                repeat_freqs_k=mod.rope_k_repeat,
+            )
+        dropout_p = mod.dropout_p if mod.training else 0.0
+        with sdpa_ctx_factory():
+            out = F.scaled_dot_product_attention(q, k, v, dropout_p=dropout_p)
+        out = mod._recombine_heads(out)
+        out = mod.out_proj(out)
+        return out
+
+    return _fwd
+
+
+def _make_attn_cudnn_fwd(mod, sdpa_ctx_factory):
+    import torch.nn.functional as F  # type: ignore
+
+    def _fwd(q, k, v):
+        q = mod.q_proj(q)
+        k = mod.k_proj(k)
+        v = mod.v_proj(v)
+        q = mod._separate_heads(q, mod.num_heads)
+        k = mod._separate_heads(k, mod.num_heads)
+        v = mod._separate_heads(v, mod.num_heads)
+        dropout_p = mod.dropout_p if mod.training else 0.0
+        with sdpa_ctx_factory():
+            out = F.scaled_dot_product_attention(q, k, v, dropout_p=dropout_p)
+        out = mod._recombine_heads(out)
+        out = mod.out_proj(out)
+        return out
+
+    return _fwd
+
+
+def _install_sam2_cudnn_sdpa(pred) -> int:
+    """Enable Hopper cuDNN SDPA priority (`set_priority=True`) and optional fused Triton 2D RoPE."""
+    use_triton_rope = os.environ.get("WIGGLE_SAM2_BATCH_TRACK", "0").strip() in ("1", "true", "True")
+    if getattr(pred, "_wiggle_cudnn_sdpa_installed", False) and (
+        not use_triton_rope or getattr(pred, "_wiggle_triton_rope_installed", False)
+    ):
+        return 0
+    import sam2.modeling.sam.transformer as sam_tr  # type: ignore
+
+    sdpa_ctx_factory = _make_hopper_sdpa_ctx()
+    apply_rotary_enc = sam_tr.apply_rotary_enc
+    n_wrapped = 0
+    for mod in pred.modules():
+        cname = type(mod).__name__
+        if cname == "RoPEAttention" and hasattr(mod, "freqs_cis") and hasattr(mod, "compute_cis"):
+            mod.forward = _make_rope_attn_cudnn_fwd(
+                mod, apply_rotary_enc, sdpa_ctx_factory, use_triton_rope=use_triton_rope
+            )
+            n_wrapped += 1
+        elif cname == "Attention" and hasattr(mod, "_separate_heads") and hasattr(mod, "q_proj"):
+            mod.forward = _make_attn_cudnn_fwd(mod, sdpa_ctx_factory)
+            n_wrapped += 1
+    pred._wiggle_cudnn_sdpa_installed = True
+    if use_triton_rope:
+        pred._wiggle_triton_rope_installed = True
+    return n_wrapped
+
+
 _COMPILED_FWD_IMAGE: dict[int, object] = {}
+_COMPILED_MEM_ENCODER: dict[int, object] = {}
+
+
+def _make_static_mem_enc_fwd(orig_fwd, compiled_fwd, target_b: int = 6):
+    def _mem_enc_fwd(pix_feat, masks, skip_mask_sigmoid=False):
+        if (
+            not skip_mask_sigmoid
+            and pix_feat.is_cuda
+            and pix_feat.shape[0] == target_b
+            and masks.shape[0] == target_b
+            and pix_feat.shape[2:] == (64, 64)
+            and masks.shape[2:] == (1024, 1024)
+        ):
+            return compiled_fwd(pix_feat, masks)
+        return orig_fwd(pix_feat, masks, skip_mask_sigmoid=skip_mask_sigmoid)
+
+    return _mem_enc_fwd
+
+
+def _install_sam2_compiled_mem_encoder(pred, target_b: int = 6) -> bool:
+    """Compile `pred.memory_encoder` for static batch `target_b` (eager fallback for B=3 init)."""
+    if getattr(pred, "_wiggle_compiled_mem_enc_installed", False):
+        return False
+    mem_enc = getattr(pred, "memory_encoder", None)
+    if mem_enc is None:
+        return False
+    import torch  # type: ignore
+
+    orig_fwd = mem_enc.forward
+
+    def _static_call(pix_feat, masks):
+        return orig_fwd(pix_feat, masks, skip_mask_sigmoid=False)
+
+    compiled = torch.compile(_static_call, mode="default")
+    _COMPILED_MEM_ENCODER[id(pred)] = compiled
+    mem_enc.forward = _make_static_mem_enc_fwd(orig_fwd, compiled, target_b=target_b)
+    pred._wiggle_compiled_mem_enc_installed = True
+    return True
 
 
 def _get_compiled_forward_image(pred):
@@ -1038,8 +1329,16 @@ def _get_compiled_forward_image(pred):
         return fn
     import torch  # type: ignore
 
-    def _fwd_img(x):
-        return pred.forward_image(x)
+    use_cudnn = os.environ.get("WIGGLE_SAM2_CUDNN_SDPA", "0").strip() in ("1", "true", "True")
+    sdpa_ctx_factory = _make_hopper_sdpa_ctx() if use_cudnn else None
+
+    if sdpa_ctx_factory is not None:
+        def _fwd_img(x):
+            with sdpa_ctx_factory():
+                return pred.forward_image(x)
+    else:
+        def _fwd_img(x):
+            return pred.forward_image(x)
 
     compiled = torch.compile(_fwd_img, mode="default")
     _COMPILED_FWD_IMAGE[key] = compiled
@@ -1442,6 +1741,13 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
         self._dual_mean = None
         self._dual_std = None
         self._use_batch_compile_enc = os.environ.get("WIGGLE_SAM2_BATCH_COMPILE_ENC", "0").strip() in ("1", "true", "True")
+        self._use_batch_track = os.environ.get("WIGGLE_SAM2_BATCH_TRACK", "0").strip() in ("1", "true", "True")
+        self._dual_out_dict: Optional[dict[str, dict]] = None
+        self._dual_frame_idx: int = 0
+        self._dual_H1: int = 512
+        self._dual_W1: int = 512
+        self._dual_H2: int = 512
+        self._dual_W2: int = 512
         self._n_kpts: int = 2
         self._init_pts1: Optional[np.ndarray] = None
         self._init_pts2: Optional[np.ndarray] = None
@@ -1497,12 +1803,18 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
         pred.eval()
         if os.environ.get("WIGGLE_SAM2_BF16_CACHE", "0").strip() in ("1", "true", "True") and str(dev).startswith("cuda"):
             _install_sam2_bf16_weight_cache(pred)
+        if os.environ.get("WIGGLE_SAM2_CUDNN_SDPA", "0").strip() in ("1", "true", "True") and str(dev).startswith("cuda"):
+            _install_sam2_cudnn_sdpa(pred)
+        if os.environ.get("WIGGLE_SAM2_BATCH_TRACK", "0").strip() in ("1", "true", "True") and str(dev).startswith("cuda"):
+            _install_sam2_compiled_mem_encoder(pred, target_b=6)
         return pred
 
     def release_streams(self) -> None:
         """Free per-episode GPU memory buffers while keeping shared predictor weights intact."""
         self._stream1 = None
         self._stream2 = None
+        self._dual_out_dict = None
+        self._dual_frame_idx = 0
         self.last_masks1 = None
         self.last_masks2 = None
         self._last_img1 = None
@@ -1512,6 +1824,10 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
         if self._pred is not None:
             if os.environ.get("WIGGLE_SAM2_BF16_CACHE", "0").strip() in ("1", "true", "True") and str(self.device).startswith("cuda"):
                 _install_sam2_bf16_weight_cache(self._pred)
+            if os.environ.get("WIGGLE_SAM2_CUDNN_SDPA", "0").strip() in ("1", "true", "True") and str(self.device).startswith("cuda"):
+                _install_sam2_cudnn_sdpa(self._pred)
+            if os.environ.get("WIGGLE_SAM2_BATCH_TRACK", "0").strip() in ("1", "true", "True") and str(self.device).startswith("cuda"):
+                _install_sam2_compiled_mem_encoder(self._pred, target_b=6)
             return
         import torch  # type: ignore
         from sam2.build_sam import build_sam2_video_predictor  # type: ignore
@@ -1522,6 +1838,10 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
         self._pred.eval()
         if os.environ.get("WIGGLE_SAM2_BF16_CACHE", "0").strip() in ("1", "true", "True") and str(dev).startswith("cuda"):
             _install_sam2_bf16_weight_cache(self._pred)
+        if os.environ.get("WIGGLE_SAM2_CUDNN_SDPA", "0").strip() in ("1", "true", "True") and str(dev).startswith("cuda"):
+            _install_sam2_cudnn_sdpa(self._pred)
+        if os.environ.get("WIGGLE_SAM2_BATCH_TRACK", "0").strip() in ("1", "true", "True") and str(dev).startswith("cuda"):
+            _install_sam2_compiled_mem_encoder(self._pred, target_b=6)
 
     @staticmethod
     def _largest_mask_centroid(mask: np.ndarray) -> tuple[Optional[np.ndarray], int]:
@@ -2162,6 +2482,545 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
             _, vf2, vpe2, fs2 = self._pred._prepare_backbone_features(exp2)
         return (vf1, vpe1, fs1), (vf2, vpe2, fs2)
 
+    @staticmethod
+    def _concat_compact_outputs(c1: dict, c2: dict) -> dict:
+        import torch  # type: ignore
+
+        def _cat_tensor(a, b):
+            if a is None or b is None:
+                return None
+            return torch.cat([a, b], dim=0)
+
+        p1 = c1.get("maskmem_pos_enc")
+        p2 = c2.get("maskmem_pos_enc")
+        if p1 is None or p2 is None:
+            pos_out = None
+        else:
+            pos_out = [
+                (a if (a.shape[0] == 1 and b.shape[0] == 1) else torch.cat([a, b], dim=0))
+                for a, b in zip(p1, p2)
+            ]
+        return {
+            "maskmem_features": _cat_tensor(c1.get("maskmem_features"), c2.get("maskmem_features")),
+            "maskmem_pos_enc": pos_out,
+            "pred_masks": _cat_tensor(c1.get("pred_masks"), c2.get("pred_masks")),
+            "obj_ptr": _cat_tensor(c1.get("obj_ptr"), c2.get("obj_ptr")),
+            "object_score_logits": _cat_tensor(c1.get("object_score_logits"), c2.get("object_score_logits")),
+        }
+
+    def _encode_dual_views_batched(self, img1_rgb: np.ndarray, img2_rgb: np.ndarray):
+        """Encode View 1 + View 2 in one B=2 compiled forward_image pass and pack directly into B=2*K."""
+        import torch  # type: ignore
+
+        assert self._pred is not None
+        sz = int(self._pred.image_size)
+        rs1 = cv2.resize(img1_rgb, (sz, sz), interpolation=cv2.INTER_LINEAR)
+        rs2 = cv2.resize(img2_rgb, (sz, sz), interpolation=cv2.INTER_LINEAR)
+        dev_is_cuda = str(self.device).startswith("cuda")
+        if self._dual_mean is None:
+            self._dual_mean = torch.tensor([0.485, 0.456, 0.406], device=self.device).view(1, 3, 1, 1)
+            self._dual_std = torch.tensor([0.229, 0.224, 0.225], device=self.device).view(1, 3, 1, 1)
+
+        if dev_is_cuda:
+            if self._dual_pin_buf is None or self._dual_pin_buf.shape != (2, sz, sz, 3):
+                self._dual_pin_buf = torch.empty((2, sz, sz, 3), dtype=torch.uint8, pin_memory=True)
+            self._dual_pin_buf[0].copy_(torch.from_numpy(rs1))
+            self._dual_pin_buf[1].copy_(torch.from_numpy(rs2))
+            x_u8 = self._dual_pin_buf.to(self.device, non_blocking=True)
+        else:
+            x_u8 = torch.from_numpy(np.stack([rs1, rs2], axis=0))
+
+        fwd_fn = (
+            _get_compiled_forward_image(self._pred)
+            if (dev_is_cuda and self._use_batch_compile_enc)
+            else self._pred.forward_image
+        )
+        k = self._n_kpts
+        with torch.inference_mode(), torch.autocast("cuda" if dev_is_cuda else "cpu", dtype=torch.bfloat16):
+            x = (x_u8.permute(0, 3, 1, 2).float() / 255.0 - self._dual_mean) / self._dual_std
+            bout = fwd_fn(x)
+            fpn = bout["backbone_fpn"]
+            pos = bout["vision_pos_enc"]
+            exp_dual = {
+                "backbone_fpn": [
+                    f.unsqueeze(1).expand(2, k, -1, -1, -1).reshape(2 * k, f.shape[1], f.shape[2], f.shape[3])
+                    for f in fpn
+                ],
+                "vision_pos_enc": [
+                    (
+                        p[0:1].expand(2 * k, -1, -1, -1)
+                        if p.shape[0] == 1
+                        else p.unsqueeze(1).expand(2, k, -1, -1, -1).reshape(2 * k, p.shape[1], p.shape[2], p.shape[3])
+                    )
+                    for p in pos
+                ],
+            }
+            _, vf, vpe, fs = self._pred._prepare_backbone_features(exp_dual)
+        return vf, vpe, fs
+
+    def _run_dual_track_step(
+        self,
+        vf,
+        vpe,
+        fs,
+        point_inputs: Optional[dict] = None,
+        run_mem_encoder: bool = False,
+    ) -> dict:
+        import torch  # type: ignore
+
+        assert self._pred is not None and self._dual_out_dict is not None
+        with torch.inference_mode(), torch.autocast(
+            self.device if str(self.device).startswith("cuda") else "cpu", dtype=torch.bfloat16
+        ):
+            return self._pred.track_step(
+                frame_idx=self._dual_frame_idx,
+                is_init_cond_frame=False,
+                current_vision_feats=vf,
+                current_vision_pos_embeds=vpe,
+                feat_sizes=fs,
+                point_inputs=point_inputs,
+                mask_inputs=None,
+                output_dict=self._dual_out_dict,
+                num_frames=self._dual_frame_idx + 1,
+                track_in_reverse=False,
+                run_mem_encoder=run_mem_encoder,
+            )
+
+    def _decode_dual_outputs(self, cur_out: dict) -> tuple[tuple[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]]:
+        import torch  # type: ignore
+        import torch.nn.functional as F  # type: ignore
+
+        k = self._n_kpts
+        logits = cur_out["pred_masks_high_res"].float()
+        scores_all = torch.sigmoid(cur_out["object_score_logits"].float()).squeeze(-1).detach().cpu().numpy().astype(np.float64)
+        if (self._dual_H1, self._dual_W1) == (self._dual_H2, self._dual_W2):
+            logits_rs = F.interpolate(
+                logits, size=(self._dual_H1, self._dual_W1), mode="bilinear", align_corners=False
+            )[:, 0]
+            masks_all = (logits_rs > 0.0).detach().cpu().numpy()
+            return (masks_all[:k], scores_all[:k]), (masks_all[k:], scores_all[k:])
+        logits_rs1 = F.interpolate(logits[:k], size=(self._dual_H1, self._dual_W1), mode="bilinear", align_corners=False)[:, 0]
+        logits_rs2 = F.interpolate(logits[k:], size=(self._dual_H2, self._dual_W2), mode="bilinear", align_corners=False)[:, 0]
+        m1 = (logits_rs1 > 0.0).detach().cpu().numpy()
+        m2 = (logits_rs2 > 0.0).detach().cpu().numpy()
+        return (m1, scores_all[:k]), (m2, scores_all[k:])
+
+    def _build_dual_point_inputs(
+        self,
+        pos1: dict[int, np.ndarray],
+        neg1: dict[int, list[np.ndarray]],
+        pos2: dict[int, np.ndarray],
+        neg2: dict[int, list[np.ndarray]],
+    ) -> dict:
+        import torch  # type: ignore
+
+        assert self._pred is not None
+        k = self._n_kpts
+        sz = float(self._pred.image_size)
+        sx1, sy1 = sz / float(self._dual_W1), sz / float(self._dual_H1)
+        sx2, sy2 = sz / float(self._dual_W2), sz / float(self._dual_H2)
+        max_pts = 1
+        for i in range(k):
+            if i in pos1:
+                max_pts = max(max_pts, 1 + len(neg1.get(i, [])))
+            if i in pos2:
+                max_pts = max(max_pts, 1 + len(neg2.get(i, [])))
+
+        coords_list, labels_list = [], []
+        for pos_d, neg_d, sx, sy in ((pos1, neg1, sx1, sy1), (pos2, neg2, sx2, sy2)):
+            for i in range(k):
+                pts: list[list[float]] = []
+                lbs: list[int] = []
+                if i in pos_d:
+                    p = pos_d[i]
+                    pts.append([float(p[0]) * sx, float(p[1]) * sy])
+                    lbs.append(1)
+                    for np_pt in neg_d.get(i, []):
+                        pts.append([float(np_pt[0]) * sx, float(np_pt[1]) * sy])
+                        lbs.append(0)
+                while len(pts) < max_pts:
+                    pts.append([0.0, 0.0])
+                    lbs.append(-1)
+                coords_list.append(pts)
+                labels_list.append(lbs)
+        return {
+            "point_coords": torch.tensor(coords_list, dtype=torch.float32, device=self.device),
+            "point_labels": torch.tensor(labels_list, dtype=torch.int32, device=self.device),
+        }
+
+    def _commit_dual_guided_output(
+        self,
+        vf,
+        fs,
+        cur_base: dict,
+        cur_guided: Optional[dict],
+        recovered_ids: list[int],
+        suppressed_ids: list[int],
+    ) -> int:
+        import torch  # type: ignore
+
+        assert self._pred is not None and self._dual_out_dict is not None
+        cur_idx = self._dual_frame_idx
+        self._dual_frame_idx += 1
+        total_objs = 2 * self._n_kpts
+        if len(suppressed_ids) >= total_objs:
+            return cur_idx
+
+        if not recovered_ids and not suppressed_ids:
+            pred_masks = cur_base["pred_masks"]
+            high_res = cur_base["pred_masks_high_res"]
+            obj_ptr = cur_base["obj_ptr"]
+            obj_score = cur_base["object_score_logits"]
+        else:
+            pred_masks = cur_base["pred_masks"].clone()
+            high_res = cur_base["pred_masks_high_res"].clone()
+            obj_ptr = cur_base["obj_ptr"].clone()
+            obj_score = cur_base["object_score_logits"].clone()
+            if cur_guided is not None:
+                for i in recovered_ids:
+                    pred_masks[i] = cur_guided["pred_masks"][i]
+                    high_res[i] = cur_guided["pred_masks_high_res"][i]
+                    obj_ptr[i] = cur_guided["obj_ptr"][i]
+                    obj_score[i] = cur_guided["object_score_logits"][i]
+            no_ptr = getattr(self._pred, "no_obj_ptr", None)
+            for i in suppressed_ids:
+                pred_masks[i].fill_(-10.0)
+                high_res[i].fill_(-10.0)
+                obj_score[i].fill_(-10.0)
+                if no_ptr is not None:
+                    obj_ptr[i:i + 1] = no_ptr.to(device=obj_ptr.device, dtype=obj_ptr.dtype)
+
+        cur_final = {
+            "pred_masks": pred_masks,
+            "pred_masks_high_res": high_res,
+            "obj_ptr": obj_ptr,
+            "object_score_logits": obj_score,
+        }
+        with torch.inference_mode(), torch.autocast(
+            self.device if str(self.device).startswith("cuda") else "cpu", dtype=torch.bfloat16
+        ):
+            self._pred._encode_memory_in_output(
+                current_vision_feats=vf,
+                feat_sizes=fs,
+                point_inputs=None,
+                run_mem_encoder=True,
+                high_res_masks=high_res,
+                object_score_logits=obj_score,
+                current_out=cur_final,
+            )
+
+        non_cond = self._dual_out_dict["non_cond_frame_outputs"]
+        non_cond[cur_idx] = _SingleViewSAM2Stream._compact(cur_final)
+        if len(non_cond) > self.max_mem_frames:
+            oldest = min(non_cond.keys())
+            del non_cond[oldest]
+        return cur_idx
+
+    def _prep_view_reprompt_plan(
+        self,
+        bad_ids: list[int],
+        m1: np.ndarray,
+        pts: np.ndarray,
+        vis: np.ndarray,
+        raw_c1: list[Optional[np.ndarray]],
+        img_rgb: np.ndarray,
+        prev_img: Optional[np.ndarray],
+        init_areas: np.ndarray,
+        pred_pts: np.ndarray,
+        du_pred: Optional[np.ndarray],
+        area_scale: float,
+    ) -> tuple[list[int], list[int], dict[int, np.ndarray], dict[int, list[np.ndarray]]]:
+        k = self._n_kpts
+        h_img, w_img = img_rgb.shape[:2]
+        pred_tcp = 0.5 * (pred_pts[0] + pred_pts[1]) if k >= 2 else pred_pts[0]
+        jaw_px = float(np.linalg.norm(pred_pts[0] - pred_pts[1])) if k >= 2 else 0.0
+
+        pre_suppressed_ids: list[int] = []
+        prompt_ids: list[int] = []
+        for i in bad_ids:
+            if self.rigid_3pt_guard and k >= 3 and i < 2 and vis[2] > 0.25:
+                px_p = int(np.clip(round(float(pred_pts[i, 0])), 0, w_img - 1))
+                py_p = int(np.clip(round(float(pred_pts[i, 1])), 0, h_img - 1))
+                dist_pred_w = float(np.linalg.norm(pred_pts[i] - pts[2]))
+                w_compact = int(np.count_nonzero(m1[2])) <= int(
+                    round(1.45 * float(np.clip(area_scale, 1.0, 3.5)) * float(init_areas[2]))
+                )
+                in_w_mask = bool(m1[2][py_p, px_p]) and w_compact and (dist_pred_w < 20.0)
+                too_close_w = dist_pred_w < 10.0
+                if in_w_mask or too_close_w:
+                    pre_suppressed_ids.append(i)
+                    self.guided_rejected_count += 1
+                    continue
+            prompt_ids.append(i)
+
+        pos_pts: dict[int, np.ndarray] = {}
+        neg_lists: dict[int, list[np.ndarray]] = {}
+        for i in prompt_ids:
+            du_i = du_pred[i] if du_pred is not None else None
+            p_pos = self._motion_snap_point(pred_pts[i], prev_img, img_rgb, du_i)
+            pos_pts[i] = p_pos
+            negs: list[np.ndarray] = []
+            for j in range(k):
+                if j == i:
+                    continue
+                sib = pts[j] if vis[j] > 0.20 else pred_pts[j]
+                if float(np.linalg.norm(sib - p_pos)) >= 8.0:
+                    negs.append(np.clip(sib, [2.0, 2.0], [w_img - 3.0, h_img - 3.0]))
+            if raw_c1[i] is not None and float(np.linalg.norm(raw_c1[i] - p_pos)) >= 18.0:
+                negs.append(np.clip(raw_c1[i], [2.0, 2.0], [w_img - 3.0, h_img - 3.0]))
+            if i >= 2 and k >= 3:
+                w_vec = p_pos - pred_tcp
+                if float(np.linalg.norm(w_vec)) >= 6.0:
+                    negs.append(np.clip(p_pos + 1.35 * w_vec, [2.0, 2.0], [w_img - 3.0, h_img - 3.0]))
+                    if self.rigid_3pt_guard:
+                        negs.append(np.clip(pred_tcp - 0.55 * w_vec, [2.0, 2.0], [w_img - 3.0, h_img - 3.0]))
+            elif i < 2:
+                if jaw_px >= 14.0:
+                    f_vec = p_pos - pred_tcp
+                    if float(np.linalg.norm(f_vec)) >= 5.0:
+                        negs.append(np.clip(p_pos + 1.15 * f_vec, [2.0, 2.0], [w_img - 3.0, h_img - 3.0]))
+                if self.rigid_3pt_guard and k >= 3 and vis[2] > 0.20:
+                    w_up = pts[2] - 0.35 * (p_pos - pts[2])
+                    if float(np.linalg.norm(w_up - p_pos)) >= 10.0:
+                        negs.append(np.clip(w_up, [2.0, 2.0], [w_img - 3.0, h_img - 3.0]))
+            neg_lists[i] = negs
+        return pre_suppressed_ids, prompt_ids, pos_pts, neg_lists
+
+    def _verify_view_reprompt(
+        self,
+        prompt_ids: list[int],
+        pre_suppressed_ids: list[int],
+        m1: np.ndarray,
+        m2: np.ndarray,
+        sc2: np.ndarray,
+        pts: np.ndarray,
+        vis: np.ndarray,
+        prev_pts: np.ndarray,
+        init_areas: np.ndarray,
+        max_pair: np.ndarray,
+        init_pts: np.ndarray,
+        pred_pts: np.ndarray,
+        du_pred: Optional[np.ndarray],
+        prev_img: Optional[np.ndarray],
+        img_rgb: np.ndarray,
+        area_scale: float,
+    ) -> tuple[np.ndarray, list[int], list[int]]:
+        k = self._n_kpts
+        h_img, w_img = img_rgb.shape[:2]
+        self.guided_reprompt_count += len(prompt_ids)
+        pts2, vis2, _, _ = self._extract_view_state(
+            m2,
+            sc2,
+            prev_pts,
+            np.zeros(k, dtype=np.float64),
+            init_areas,
+            max_pair,
+            init_pts,
+            pred_pts=pred_pts,
+            du_pred=du_pred,
+            prev_img=prev_img,
+            curr_img=img_rgb,
+            score_thresh_override=min(0.45, self.score_thresh),
+            area_scale=area_scale,
+        )
+        masks_final = m1.copy()
+        recovered_ids: list[int] = []
+        suppressed_ids: list[int] = list(pre_suppressed_ids)
+        for i in prompt_ids:
+            if vis2[i] > 0.05:
+                pair_ok = True
+                for j in range(k):
+                    if j != i and vis[j] > 0.05 and float(np.linalg.norm(pts2[i] - pts[j])) > max_pair[i, j]:
+                        pair_ok = False
+                        break
+                if pair_ok and self.rigid_3pt_guard and k >= 3 and i < 2 and vis[2] > 0.05:
+                    dw_pred = pred_pts[i] - pred_pts[2]
+                    n_pred = float(np.linalg.norm(dw_pred))
+                    dw_obs = pts2[i] - pts[2]
+                    n_obs = float(np.linalg.norm(dw_obs))
+                    ix = int(np.clip(round(float(pts2[i, 0])), 0, w_img - 1))
+                    iy = int(np.clip(round(float(pts2[i, 1])), 0, h_img - 1))
+                    shifted_w2 = (n_obs < 0.72 * n_pred) or (float(np.linalg.norm(pts2[i] - pred_pts[i])) > 12.0)
+                    if n_pred >= 14.0 and (
+                        n_obs < 0.42 * n_pred
+                        or (n_obs >= 3.0 and float(np.dot(dw_obs, dw_pred)) / (n_obs * n_pred) < 0.15)
+                        or (shifted_w2 and bool(m1[2][iy, ix]))
+                    ):
+                        pair_ok = False
+                        self.rigid_collapse_blocked_count += 1
+                if pair_ok:
+                    pts[i] = pts2[i]
+                    vis[i] = float(np.clip(sc2[i], 0.30, 1.0))
+                    masks_final[i] = m2[i]
+                    recovered_ids.append(i)
+                    self.guided_recovered_count += 1
+                    continue
+            suppressed_ids.append(i)
+            self.guided_rejected_count += 1
+        return masks_final, recovered_ids, suppressed_ids
+
+    def _update_dual_views_batched(
+        self,
+        batch: CameraBatch,
+        pred1: Optional[np.ndarray],
+        pred2: Optional[np.ndarray],
+        du1: Optional[np.ndarray],
+        du2: Optional[np.ndarray],
+    ) -> tuple[
+        tuple[np.ndarray, np.ndarray, np.ndarray, bool],
+        tuple[np.ndarray, np.ndarray, np.ndarray, bool],
+    ]:
+        """Run View 1 + View 2 together as one B=2*K batch across encoder, memory_attention, decoder, and mem_encoder."""
+        assert self._last_pts1 is not None and self._last_pts2 is not None
+        assert self._last_vis1 is not None and self._last_vis2 is not None
+        assert self._init_areas1 is not None and self._init_areas2 is not None
+        assert self._max_pair1 is not None and self._max_pair2 is not None
+        assert self._init_pts1 is not None and self._init_pts2 is not None
+        assert self._dual_out_dict is not None
+
+        k = self._n_kpts
+        area_s1 = self._current_area_scale(0)
+        area_s2 = self._current_area_scale(1)
+        vf, vpe, fs = self._encode_dual_views_batched(batch.view1, batch.view2)
+
+        # Case A: unguided / initial probe steps (no kinematic predictions yet)
+        if (not self.action_guided) or (pred1 is None) or (pred2 is None):
+            cur = self._run_dual_track_step(vf, vpe, fs, point_inputs=None, run_mem_encoder=True)
+            (m1, sc1), (m2, sc2) = self._decode_dual_outputs(cur)
+            pts1, vis1, bleed1, _ = self._extract_view_state(
+                m1, sc1, self._last_pts1, self._last_vis1, self._init_areas1, self._max_pair1, self._init_pts1, area_scale=area_s1
+            )
+            pts2, vis2, bleed2, _ = self._extract_view_state(
+                m2, sc2, self._last_pts2, self._last_vis2, self._init_areas2, self._max_pair2, self._init_pts2, area_scale=area_s2
+            )
+            if not bleed1 and not bleed2:
+                cur_idx = self._dual_frame_idx
+                self._dual_frame_idx += 1
+                non_cond = self._dual_out_dict["non_cond_frame_outputs"]
+                non_cond[cur_idx] = _SingleViewSAM2Stream._compact(cur)
+                if len(non_cond) > self.max_mem_frames:
+                    del non_cond[min(non_cond.keys())]
+            elif bleed1 and bleed2:
+                self._dual_frame_idx += 1
+            else:
+                sup_ids = list(range(0, k)) if bleed1 else list(range(k, 2 * k))
+                self._commit_dual_guided_output(vf, fs, cur, None, recovered_ids=[], suppressed_ids=sup_ids)
+            return (pts1, vis1, m1, False), (pts2, vis2, m2, False)
+
+        # Case B: action-guided servo steps — single B=2*K Pass-1 + optional single B=2*K Pass-2 + single B=2*K mem_encoder
+        cur1 = self._run_dual_track_step(vf, vpe, fs, point_inputs=None, run_mem_encoder=False)
+        (m1_1, sc1_1), (m1_2, sc1_2) = self._decode_dual_outputs(cur1)
+
+        pts1, vis1, _, raw_c1_1 = self._extract_view_state(
+            m1_1,
+            sc1_1,
+            self._last_pts1,
+            self._last_vis1,
+            self._init_areas1,
+            self._max_pair1,
+            self._init_pts1,
+            pred_pts=pred1,
+            du_pred=du1,
+            prev_img=self._last_img1,
+            curr_img=batch.view1,
+            area_scale=area_s1,
+        )
+        pts2, vis2, _, raw_c1_2 = self._extract_view_state(
+            m1_2,
+            sc1_2,
+            self._last_pts2,
+            self._last_vis2,
+            self._init_areas2,
+            self._max_pair2,
+            self._init_pts2,
+            pred_pts=pred2,
+            du_pred=du2,
+            prev_img=self._last_img2,
+            curr_img=batch.view2,
+            area_scale=area_s2,
+        )
+
+        bad1 = [i for i in range(k) if vis1[i] <= 0.05]
+        bad2 = [i for i in range(k) if vis2[i] <= 0.05]
+        clean1 = not bad1
+        clean2 = not bad2
+
+        if clean1 and clean2:
+            self._commit_dual_guided_output(vf, fs, cur1, None, recovered_ids=[], suppressed_ids=[])
+            return (pts1, vis1, m1_1, True), (pts2, vis2, m1_2, True)
+
+        if bad1:
+            pre_sup1, prompt_ids1, pos1, neg1 = self._prep_view_reprompt_plan(
+                bad1, m1_1, pts1, vis1, raw_c1_1, batch.view1, self._last_img1, self._init_areas1, pred1, du1, area_s1
+            )
+        else:
+            pre_sup1, prompt_ids1, pos1, neg1 = [], [], {}, {}
+
+        if bad2:
+            pre_sup2, prompt_ids2, pos2, neg2 = self._prep_view_reprompt_plan(
+                bad2, m1_2, pts2, vis2, raw_c1_2, batch.view2, self._last_img2, self._init_areas2, pred2, du2, area_s2
+            )
+        else:
+            pre_sup2, prompt_ids2, pos2, neg2 = [], [], {}, {}
+
+        if not prompt_ids1 and not prompt_ids2:
+            sup_all = list(pre_sup1) + [k + i for i in pre_sup2]
+            self._commit_dual_guided_output(vf, fs, cur1, None, recovered_ids=[], suppressed_ids=sup_all)
+            return (pts1, vis1, m1_1, clean1), (pts2, vis2, m1_2, clean2)
+
+        pt_in_dual = self._build_dual_point_inputs(pos1, neg1, pos2, neg2)
+        cur2 = self._run_dual_track_step(vf, vpe, fs, point_inputs=pt_in_dual, run_mem_encoder=False)
+        (m2_1, sc2_1), (m2_2, sc2_2) = self._decode_dual_outputs(cur2)
+
+        if prompt_ids1:
+            masks_final1, rec1, sup1 = self._verify_view_reprompt(
+                prompt_ids1,
+                pre_sup1,
+                m1_1,
+                m2_1,
+                sc2_1,
+                pts1,
+                vis1,
+                self._last_pts1,
+                self._init_areas1,
+                self._max_pair1,
+                self._init_pts1,
+                pred1,
+                du1,
+                self._last_img1,
+                batch.view1,
+                area_s1,
+            )
+        else:
+            masks_final1, rec1, sup1 = m1_1, [], list(pre_sup1)
+
+        if prompt_ids2:
+            masks_final2, rec2, sup2 = self._verify_view_reprompt(
+                prompt_ids2,
+                pre_sup2,
+                m1_2,
+                m2_2,
+                sc2_2,
+                pts2,
+                vis2,
+                self._last_pts2,
+                self._init_areas2,
+                self._max_pair2,
+                self._init_pts2,
+                pred2,
+                du2,
+                self._last_img2,
+                batch.view2,
+                area_s2,
+            )
+        else:
+            masks_final2, rec2, sup2 = m1_2, [], list(pre_sup2)
+
+        rec_all = list(rec1) + [k + i for i in rec2]
+        sup_all = list(sup1) + [k + i for i in sup2]
+        self._commit_dual_guided_output(vf, fs, cur1, cur2, recovered_ids=rec_all, suppressed_ids=sup_all)
+        return (pts1, vis1, masks_final1, clean1), (pts2, vis2, masks_final2, clean2)
+
     def _update_single_view(
         self,
         stream: _SingleViewSAM2Stream,
@@ -2379,6 +3238,28 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
             m1, sc1 = self._stream1.initialize(batch.view1, p1, fg_mask=fg1)
             m2, sc2 = self._stream2.initialize(batch.view2, p2, fg_mask=fg2)
         self.last_masks1, self.last_masks2 = m1, m2
+
+        self._dual_H1, self._dual_W1 = batch.view1.shape[:2]
+        self._dual_H2, self._dual_W2 = batch.view2.shape[:2]
+        if (
+            self._use_batch_track
+            and str(self.device).startswith("cuda")
+            and not getattr(self._pred, "non_overlap_masks", False)
+            and 0 in self._stream1.out_dict["cond_frame_outputs"]
+            and 0 in self._stream2.out_dict["cond_frame_outputs"]
+        ):
+            c0_1 = self._stream1.out_dict["cond_frame_outputs"][0]
+            c0_2 = self._stream2.out_dict["cond_frame_outputs"][0]
+            self._dual_out_dict = {
+                "cond_frame_outputs": {0: self._concat_compact_outputs(c0_1, c0_2)},
+                "non_cond_frame_outputs": {},
+            }
+            self._dual_frame_idx = 1
+            self._stream1.out_dict = {"cond_frame_outputs": {}, "non_cond_frame_outputs": {}}
+            self._stream2.out_dict = {"cond_frame_outputs": {}, "non_cond_frame_outputs": {}}
+        else:
+            self._dual_out_dict = None
+            self._dual_frame_idx = 0
 
         # Initialize each landmark at its clean segmented mask centroid (falls back to discovered point if tiny)
         c1, a1 = p1.copy(), np.zeros(self._n_kpts, dtype=np.float64)
@@ -2649,39 +3530,44 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
             if d1 < 2.0 and d2 < 2.0:
                 return self._pack()
 
-        if self._use_batch_compile_enc:
-            enc1, enc2 = self._encode_dual_views(batch.view1, batch.view2)
+        if self._dual_out_dict is not None:
+            (pts1, vis1, m1, clean1), (pts2, vis2, m2, clean2) = self._update_dual_views_batched(
+                batch, pred1, pred2, du1, du2
+            )
         else:
-            enc1 = enc2 = None
+            if self._use_batch_compile_enc:
+                enc1, enc2 = self._encode_dual_views(batch.view1, batch.view2)
+            else:
+                enc1 = enc2 = None
 
-        pts1, vis1, m1, clean1 = self._update_single_view(
-            self._stream1,
-            batch.view1,
-            self._last_img1,
-            self._last_pts1,
-            self._last_vis1,
-            self._init_areas1,
-            self._max_pair1,
-            self._init_pts1,
-            pred1,
-            du1,
-            area_scale=self._current_area_scale(0),
-            pre_encoded=enc1,
-        )
-        pts2, vis2, m2, clean2 = self._update_single_view(
-            self._stream2,
-            batch.view2,
-            self._last_img2,
-            self._last_pts2,
-            self._last_vis2,
-            self._init_areas2,
-            self._max_pair2,
-            self._init_pts2,
-            pred2,
-            du2,
-            area_scale=self._current_area_scale(1),
-            pre_encoded=enc2,
-        )
+            pts1, vis1, m1, clean1 = self._update_single_view(
+                self._stream1,
+                batch.view1,
+                self._last_img1,
+                self._last_pts1,
+                self._last_vis1,
+                self._init_areas1,
+                self._max_pair1,
+                self._init_pts1,
+                pred1,
+                du1,
+                area_scale=self._current_area_scale(0),
+                pre_encoded=enc1,
+            )
+            pts2, vis2, m2, clean2 = self._update_single_view(
+                self._stream2,
+                batch.view2,
+                self._last_img2,
+                self._last_pts2,
+                self._last_vis2,
+                self._init_areas2,
+                self._max_pair2,
+                self._init_pts2,
+                pred2,
+                du2,
+                area_scale=self._current_area_scale(1),
+                pre_encoded=enc2,
+            )
 
         # Cross-view SVD epipolar audit + rigid-hand consensus TCP (v9.8.2)
         self._rigid_tcp_px, self._rigid_tcp_vis = self._cross_view_audit_and_consensus(
