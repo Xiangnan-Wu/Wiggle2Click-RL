@@ -1027,6 +1027,25 @@ def _install_sam2_bf16_weight_cache(model) -> int:
     return n_wrapped
 
 
+_COMPILED_FWD_IMAGE: dict[int, object] = {}
+
+
+def _get_compiled_forward_image(pred):
+    """Return a compiled `pred.forward_image` wrapper stored off-module so `pred` params/names stay untouched."""
+    key = id(pred)
+    fn = _COMPILED_FWD_IMAGE.get(key)
+    if fn is not None:
+        return fn
+    import torch  # type: ignore
+
+    def _fwd_img(x):
+        return pred.forward_image(x)
+
+    compiled = torch.compile(_fwd_img, mode="default")
+    _COMPILED_FWD_IMAGE[key] = compiled
+    return compiled
+
+
 class _SingleViewSAM2Stream:
     """Online constant-memory SAM 2.1 multi-object streaming mask tracker for one uncalibrated camera."""
 
@@ -1102,6 +1121,7 @@ class _SingleViewSAM2Stream:
         img_rgb: np.ndarray,
         kpts: np.ndarray,
         fg_mask: Optional[np.ndarray] = None,
+        pre_encoded: Optional[tuple] = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         import torch  # type: ignore
 
@@ -1176,7 +1196,7 @@ class _SingleViewSAM2Stream:
                     run_mem_encoder=True,
                 )
 
-        vf, vpe, fs = self._encode_img(img_rgb)
+        vf, vpe, fs = pre_encoded if pre_encoded is not None else self._encode_img(img_rgb)
         cur = _run_init(extra_neg, vf, vpe, fs)
         masks, scores = self._decode(cur)
 
@@ -1223,10 +1243,10 @@ class _SingleViewSAM2Stream:
         self.frame_idx = 1
         return masks, scores
 
-    def step(self, img_rgb: np.ndarray) -> tuple[tuple[np.ndarray, np.ndarray], int]:
+    def step(self, img_rgb: np.ndarray, pre_encoded: Optional[tuple] = None) -> tuple[tuple[np.ndarray, np.ndarray], int]:
         import torch  # type: ignore
 
-        vf, vpe, fs = self._encode_img(img_rgb)
+        vf, vpe, fs = pre_encoded if pre_encoded is not None else self._encode_img(img_rgb)
         with torch.inference_mode(), torch.autocast(self.device if self.device.startswith("cuda") else "cpu", dtype=torch.bfloat16):
             cur = self.pred.track_step(
                 frame_idx=self.frame_idx,
@@ -1418,6 +1438,10 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
         self._pred = predictor
         self._stream1: Optional[_SingleViewSAM2Stream] = None
         self._stream2: Optional[_SingleViewSAM2Stream] = None
+        self._dual_pin_buf = None
+        self._dual_mean = None
+        self._dual_std = None
+        self._use_batch_compile_enc = os.environ.get("WIGGLE_SAM2_BATCH_COMPILE_ENC", "0").strip() in ("1", "true", "True")
         self._n_kpts: int = 2
         self._init_pts1: Optional[np.ndarray] = None
         self._init_pts2: Optional[np.ndarray] = None
@@ -2098,6 +2122,46 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
                         vis[bad] = 0.0
         return pts, vis, had_bleed, raw_centroids
 
+    def _encode_dual_views(self, img1_rgb: np.ndarray, img2_rgb: np.ndarray):
+        """Batch View 1 + View 2 into a single static B=2 compiled Hiera-Large forward_image pass."""
+        import torch  # type: ignore
+
+        assert self._pred is not None
+        sz = int(self._pred.image_size)
+        rs1 = cv2.resize(img1_rgb, (sz, sz), interpolation=cv2.INTER_LINEAR)
+        rs2 = cv2.resize(img2_rgb, (sz, sz), interpolation=cv2.INTER_LINEAR)
+        dev_is_cuda = str(self.device).startswith("cuda")
+        if self._dual_mean is None:
+            self._dual_mean = torch.tensor([0.485, 0.456, 0.406], device=self.device).view(1, 3, 1, 1)
+            self._dual_std = torch.tensor([0.229, 0.224, 0.225], device=self.device).view(1, 3, 1, 1)
+
+        if dev_is_cuda:
+            if self._dual_pin_buf is None or self._dual_pin_buf.shape != (2, sz, sz, 3):
+                self._dual_pin_buf = torch.empty((2, sz, sz, 3), dtype=torch.uint8, pin_memory=True)
+            self._dual_pin_buf[0].copy_(torch.from_numpy(rs1))
+            self._dual_pin_buf[1].copy_(torch.from_numpy(rs2))
+            x_u8 = self._dual_pin_buf.to(self.device, non_blocking=True)
+        else:
+            x_u8 = torch.from_numpy(np.stack([rs1, rs2], axis=0))
+
+        fwd_fn = _get_compiled_forward_image(self._pred) if dev_is_cuda else self._pred.forward_image
+        with torch.inference_mode(), torch.autocast("cuda" if dev_is_cuda else "cpu", dtype=torch.bfloat16):
+            x = (x_u8.permute(0, 3, 1, 2).float() / 255.0 - self._dual_mean) / self._dual_std
+            bout = fwd_fn(x)
+            fpn = bout["backbone_fpn"]
+            pos = bout["vision_pos_enc"]
+            exp1 = {
+                "backbone_fpn": [f[0:1].expand(self._n_kpts, -1, -1, -1) for f in fpn],
+                "vision_pos_enc": [(p[0:1] if p.shape[0] > 1 else p).expand(self._n_kpts, -1, -1, -1) for p in pos],
+            }
+            exp2 = {
+                "backbone_fpn": [f[1:2].expand(self._n_kpts, -1, -1, -1) for f in fpn],
+                "vision_pos_enc": [(p[1:2] if p.shape[0] > 1 else p).expand(self._n_kpts, -1, -1, -1) for p in pos],
+            }
+            _, vf1, vpe1, fs1 = self._pred._prepare_backbone_features(exp1)
+            _, vf2, vpe2, fs2 = self._pred._prepare_backbone_features(exp2)
+        return (vf1, vpe1, fs1), (vf2, vpe2, fs2)
+
     def _update_single_view(
         self,
         stream: _SingleViewSAM2Stream,
@@ -2111,10 +2175,11 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
         pred_pts: Optional[np.ndarray],
         du_pred: Optional[np.ndarray],
         area_scale: float = 1.0,
+        pre_encoded: Optional[tuple] = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
         """Run single-encode Pass-1 tracking + selective Pass-2 action-guided SAM 2.1 re-prompting."""
         if (not self.action_guided) or (pred_pts is None):
-            (m1, sc1), fidx = stream.step(img_rgb)
+            (m1, sc1), fidx = stream.step(img_rgb, pre_encoded=pre_encoded)
             pts, vis, bleed, _ = self._extract_view_state(
                 m1, sc1, prev_pts, prev_vis, init_areas, max_pair, init_pts, area_scale=area_scale
             )
@@ -2123,7 +2188,7 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
             return pts, vis, m1, False
 
         # Single Hiera-Large vision encode reused by Pass 1 and optional Pass 2!
-        vf, vpe, fs = stream.encode_frame(img_rgb)
+        vf, vpe, fs = pre_encoded if pre_encoded is not None else stream.encode_frame(img_rgb)
         cur1 = stream.run_track_step(vf, vpe, fs, point_inputs=None, run_mem_encoder=False)
         m1, sc1 = stream._decode(cur1)
 
@@ -2306,8 +2371,13 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
         self._stream1 = _SingleViewSAM2Stream(self._pred, self._n_kpts, device=self.device, max_mem_frames=self.max_mem_frames)
         self._stream2 = _SingleViewSAM2Stream(self._pred, self._n_kpts, device=self.device, max_mem_frames=self.max_mem_frames)
 
-        m1, sc1 = self._stream1.initialize(batch.view1, p1, fg_mask=fg1)
-        m2, sc2 = self._stream2.initialize(batch.view2, p2, fg_mask=fg2)
+        if self._use_batch_compile_enc:
+            enc1, enc2 = self._encode_dual_views(batch.view1, batch.view2)
+            m1, sc1 = self._stream1.initialize(batch.view1, p1, fg_mask=fg1, pre_encoded=enc1)
+            m2, sc2 = self._stream2.initialize(batch.view2, p2, fg_mask=fg2, pre_encoded=enc2)
+        else:
+            m1, sc1 = self._stream1.initialize(batch.view1, p1, fg_mask=fg1)
+            m2, sc2 = self._stream2.initialize(batch.view2, p2, fg_mask=fg2)
         self.last_masks1, self.last_masks2 = m1, m2
 
         # Initialize each landmark at its clean segmented mask centroid (falls back to discovered point if tiny)
@@ -2579,6 +2649,11 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
             if d1 < 2.0 and d2 < 2.0:
                 return self._pack()
 
+        if self._use_batch_compile_enc:
+            enc1, enc2 = self._encode_dual_views(batch.view1, batch.view2)
+        else:
+            enc1 = enc2 = None
+
         pts1, vis1, m1, clean1 = self._update_single_view(
             self._stream1,
             batch.view1,
@@ -2591,6 +2666,7 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
             pred1,
             du1,
             area_scale=self._current_area_scale(0),
+            pre_encoded=enc1,
         )
         pts2, vis2, m2, clean2 = self._update_single_view(
             self._stream2,
@@ -2604,6 +2680,7 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
             pred2,
             du2,
             area_scale=self._current_area_scale(1),
+            pre_encoded=enc2,
         )
 
         # Cross-view SVD epipolar audit + rigid-hand consensus TCP (v9.8.2)
