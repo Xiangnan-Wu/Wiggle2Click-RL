@@ -13,6 +13,7 @@ Supports:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from typing import Callable, Optional
 import numpy as np
 
@@ -92,6 +93,20 @@ class LiberoEnvAdapter(RobotEnv):
         self._rot_ref: Optional[np.ndarray] = None
         self.step_count = 0
         self.sim_steps = 0
+
+        if os.environ.get("WIGGLE_SKIP_UNUSED_CAM_OBS", "0").strip() in ("1", "true", "True"):
+            self._disable_unused_camera_obs()
+
+    def _disable_unused_camera_obs(self) -> None:
+        inner_env = getattr(self.env, "env", None)
+        obs_map = getattr(inner_env, "_observables", None)
+        if isinstance(obs_map, dict):
+            for obs_name, obs_obj in obs_map.items():
+                if obs_name.endswith("_image") or getattr(obs_obj, "modality", None) == "image":
+                    if hasattr(obs_obj, "set_enabled"):
+                        obs_obj.set_enabled(False)
+                    if hasattr(obs_obj, "set_active"):
+                        obs_obj.set_active(False)
 
     @property
     def sim(self):

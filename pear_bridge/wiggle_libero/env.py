@@ -454,12 +454,16 @@ class WiggleLiberoEnv(StatefulEnv):
         init_state = inits[self.trial_id % len(inits)]
 
         bddl = Path(get_libero_path("bddl_files")) / task.problem_folder / task.bddl_file
-        self.raw_env = OffScreenRenderEnv(
-            bddl_file_name=str(bddl),
-            camera_heights=self.render_size,
-            camera_widths=self.render_size,
-            hard_reset=False,
-        )
+        skip_cam_obs = os.environ.get("WIGGLE_SKIP_UNUSED_CAM_OBS", "0").strip() in ("1", "true", "True")
+        env_kwargs: dict[str, Any] = {
+            "bddl_file_name": str(bddl),
+            "camera_heights": self.render_size,
+            "camera_widths": self.render_size,
+            "hard_reset": False,
+        }
+        if skip_cam_obs:
+            env_kwargs["use_camera_obs"] = False
+        self.raw_env = OffScreenRenderEnv(**env_kwargs)
         self.raw_env.seed(42 + self.trial_id)
 
         self.adapter = LiberoEnvAdapter(
