@@ -170,7 +170,7 @@ class WiggleLiberoEnv(StatefulEnv):
 
     @staticmethod
     def _pick_sam2_gpu(sam2_gpus_csv: str, context: ServerContext) -> str:
-        """Deterministically pick one GPU from `WIGGLE_SAM2_GPUS` (e.g. '3' on 4xH100, '0,1,2,3' on multi-GPU)."""
+        """Deterministically pick one GPU from `WIGGLE_SAM2_GPUS` (e.g. '3' on 4xH100, '4,4,4,5' for weighted split)."""
         if context.gpu_ids:
             return str(context.gpu_ids[0])
         gpus = [g.strip() for g in sam2_gpus_csv.split(",") if g.strip()]
@@ -178,9 +178,27 @@ class WiggleLiberoEnv(StatefulEnv):
             return "0"
         if len(gpus) == 1:
             return gpus[0]
-        digest = hashlib.sha1(str(context.log_dir.name).encode("utf-8")).digest()
-        idx = int.from_bytes(digest[:4], "little") % len(gpus)
-        return gpus[idx]
+        # Exact round-robin across worker processes via an atomic counter file next to worker log dirs
+        try:
+            import fcntl
+
+            counter_path = context.log_dir.parent / ".sam2_gpu_rr"
+            counter_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(counter_path, "a+", encoding="utf-8") as f:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+                f.seek(0)
+                raw = f.read().strip()
+                idx = int(raw) if raw.isdigit() else 0
+                f.seek(0)
+                f.truncate()
+                f.write(str(idx + 1))
+                f.flush()
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+            return gpus[idx % len(gpus)]
+        except Exception:
+            digest = hashlib.sha1(str(context.log_dir.name).encode("utf-8")).digest()
+            idx = int.from_bytes(digest[:4], "little") % len(gpus)
+            return gpus[idx]
 
     @classmethod
     def setup_env(cls, context: ServerContext) -> tuple[list[SimulatorProcess], int]:
