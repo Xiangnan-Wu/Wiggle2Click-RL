@@ -21,6 +21,13 @@ from wiggle2click.envs.base import RobotEnv
 from wiggle2click.types import CameraBatch, CameraLayout, GripperState, StepFeedback
 
 
+def _zero_reward_fn(*args, **kwargs) -> float:
+    return 0.0
+
+
+_ZERO_REWARD_FN = _zero_reward_fn
+
+
 def _quat_xyzw_to_mat(q: np.ndarray) -> np.ndarray:
     x, y, z, w = [float(v) for v in q]
     return np.array([
@@ -83,6 +90,8 @@ class LiberoEnvAdapter(RobotEnv):
         self.max_inner_steps = int(max_inner_steps)
         self.pos_tol_m = float(pos_tol_m)
         self.on_substep_callback = on_substep_callback
+        self._fast_mujoco_step = os.environ.get("WIGGLE_FAST_MUJOCO_STEP", "0").strip() in ("1", "true", "True")
+        self._defer_wrist = bool(self._fast_mujoco_step and self.include_wrist)
 
         ctrl = self.env.env.robots[0].controller
         self.delta_bound_m = float(ctrl.output_max[0])
@@ -96,6 +105,8 @@ class LiberoEnvAdapter(RobotEnv):
 
         if os.environ.get("WIGGLE_SKIP_UNUSED_CAM_OBS", "0").strip() in ("1", "true", "True"):
             self._disable_unused_camera_obs()
+        if self._fast_mujoco_step:
+            self._disable_unused_non_proprio_obs()
 
     def _disable_unused_camera_obs(self) -> None:
         inner_env = getattr(self.env, "env", None)
@@ -103,6 +114,18 @@ class LiberoEnvAdapter(RobotEnv):
         if isinstance(obs_map, dict):
             for obs_name, obs_obj in obs_map.items():
                 if obs_name.endswith("_image") or getattr(obs_obj, "modality", None) == "image":
+                    if hasattr(obs_obj, "set_enabled"):
+                        obs_obj.set_enabled(False)
+                    if hasattr(obs_obj, "set_active"):
+                        obs_obj.set_active(False)
+
+    def _disable_unused_non_proprio_obs(self) -> None:
+        keep = {"robot0_eef_pos", "robot0_eef_quat", "robot0_gripper_qpos"}
+        inner_env = getattr(self.env, "env", None)
+        obs_map = getattr(inner_env, "_observables", None)
+        if isinstance(obs_map, dict):
+            for obs_name, obs_obj in obs_map.items():
+                if obs_name not in keep:
                     if hasattr(obs_obj, "set_enabled"):
                         obs_obj.set_enabled(False)
                     if hasattr(obs_obj, "set_active"):
@@ -134,10 +157,13 @@ class LiberoEnvAdapter(RobotEnv):
         img = self.sim.render(camera_name=cam_name, width=sz, height=sz)
         return img[::-1].copy()
 
+    def render_wrist(self) -> np.ndarray:
+        return self._render_cam(self.wrist_cam_name, size=self.wrist_render_size)
+
     def read_cameras(self) -> CameraBatch:
         wrist_img = (
             self._render_cam(self.wrist_cam_name, size=self.wrist_render_size)
-            if self.include_wrist
+            if (self.include_wrist and not self._defer_wrist)
             else None
         )
         return CameraBatch(
@@ -169,7 +195,20 @@ class LiberoEnvAdapter(RobotEnv):
             dr / self.delta_bound_rad,
             [grip],
         ])
-        self._last_obs, _, _, _ = self.env.step(np.clip(act, -1.0, 1.0))
+        act_clipped = np.clip(act, -1.0, 1.0)
+        if self._fast_mujoco_step:
+            inner = getattr(self.env, "env", None)
+            orig_reward = getattr(inner, "reward", None) if inner is not None else None
+            if orig_reward is not None:
+                inner.reward = _ZERO_REWARD_FN
+                try:
+                    self._last_obs, _, _, _ = self.env.step(act_clipped)
+                finally:
+                    inner.reward = orig_reward
+            else:
+                self._last_obs, _, _, _ = self.env.step(act_clipped)
+        else:
+            self._last_obs, _, _, _ = self.env.step(act_clipped)
         self.sim_steps += 1
 
     def gripper_opening_m(self) -> Optional[float]:

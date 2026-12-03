@@ -411,6 +411,8 @@ class WiggleLiberoEnv(StatefulEnv):
             draw_grid=False,
         )
         wrist = batch.wrist
+        if wrist is None and self.adapter is not None and getattr(self.adapter, "_defer_wrist", False):
+            wrist = self.adapter.render_wrist()
         if wrist is None:
             wrist = np.zeros((self.wrist_render_size, self.wrist_render_size, 3), dtype=np.uint8)
         return [
