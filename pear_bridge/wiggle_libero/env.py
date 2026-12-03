@@ -470,9 +470,11 @@ class WiggleLiberoEnv(StatefulEnv):
             self.raw_env, orig_cams = pooled
             self._raw_env_pool_key = pool_key
             self._raw_env_orig_cams = orig_cams
-            if orig_cams is not None:
-                sim = getattr(getattr(self.raw_env, "env", None), "sim", None)
-                if sim is not None:
+            sim = getattr(getattr(self.raw_env, "env", None), "sim", None)
+            if sim is not None:
+                # Zero MuJoCo MjData (qacc_warmstart, ctrl, contacts, time) so reused env matches fresh env bitwise.
+                sim.reset()
+                if orig_cams is not None:
                     sim.model.cam_pos[:] = orig_cams[0]
                     sim.model.cam_quat[:] = orig_cams[1]
                     sim.model.cam_fovy[:] = orig_cams[2]

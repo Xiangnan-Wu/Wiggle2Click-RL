@@ -1274,6 +1274,110 @@ def _install_sam2_cudnn_sdpa(pred) -> int:
     return n_wrapped
 
 
+def _install_sam2_fast_mem_attn(pred) -> bool:
+    """Optimize pred.memory_attention layout & hoisting (bitwise identical to eager MemoryAttention):
+    1. Make batch_first tensors contiguous ONCE at entry (eliminates 13x hidden contiguous copies & strided adds).
+    2. Hoist (memory + memory_pos).to(bf16) and memory.to(bf16) ONCE before the 4-layer loop.
+    3. Cast norm1/2/3 outputs to bf16 ONCE before Q/K/V projections (eliminates 2x redundant casts/layer).
+    """
+    if getattr(pred, "_wiggle_fast_mem_attn_installed", False):
+        return False
+    mem_attn = getattr(pred, "memory_attention", None)
+    if mem_attn is None or not hasattr(mem_attn, "layers") or not hasattr(mem_attn, "norm"):
+        return False
+    import torch  # type: ignore
+
+    orig_fwd = mem_attn.forward
+
+    def _fast_mem_attn_fwd(curr, memory, curr_pos=None, memory_pos=None, num_obj_ptr_tokens=0):
+        if (
+            mem_attn.training
+            or torch.is_grad_enabled()
+            or not torch.is_autocast_enabled("cuda")
+            or torch.get_autocast_dtype("cuda") != torch.bfloat16
+        ):
+            return orig_fwd(
+                curr=curr,
+                memory=memory,
+                curr_pos=curr_pos,
+                memory_pos=memory_pos,
+                num_obj_ptr_tokens=num_obj_ptr_tokens,
+            )
+
+        if isinstance(curr, list):
+            curr, curr_pos = curr[0], curr_pos[0]
+
+        output = curr
+        if mem_attn.pos_enc_at_input and curr_pos is not None:
+            output = output + 0.1 * curr_pos
+
+        if mem_attn.batch_first:
+            output = output.transpose(0, 1).contiguous()
+            if curr_pos is not None:
+                curr_pos = curr_pos.transpose(0, 1).contiguous()
+            memory = memory.transpose(0, 1)
+            if memory_pos is not None:
+                memory_pos = memory_pos.transpose(0, 1)
+        else:
+            if not output.is_contiguous():
+                output = output.contiguous()
+
+        v_mem_bf16 = memory if memory.dtype == torch.bfloat16 else memory.to(torch.bfloat16)
+        k_mem_with_pos_bf16 = None
+        if memory_pos is not None:
+            k_mem_with_pos_bf16 = (memory + memory_pos).to(torch.bfloat16)
+
+        for layer in mem_attn.layers:
+            # Self-attention
+            tgt2 = layer.norm1(output)
+            if layer.pos_enc_at_attn and curr_pos is not None:
+                q_sa = k_sa = (tgt2 + curr_pos).to(torch.bfloat16)
+                v_sa = tgt2.to(torch.bfloat16)
+            else:
+                q_sa = k_sa = v_sa = tgt2.to(torch.bfloat16)
+            sa_out = layer.self_attn(q_sa, k_sa, v=v_sa)
+            if output.dtype == torch.float32 or output.dtype == sa_out.dtype:
+                output.add_(sa_out)
+            else:
+                output = output + sa_out
+
+            # Cross-attention
+            tgt2 = layer.norm2(output)
+            if layer.pos_enc_at_cross_attn_queries and curr_pos is not None:
+                q_ca = (tgt2 + curr_pos).to(torch.bfloat16)
+            else:
+                q_ca = tgt2.to(torch.bfloat16)
+            if layer.pos_enc_at_cross_attn_keys and k_mem_with_pos_bf16 is not None:
+                k_ca = k_mem_with_pos_bf16
+            else:
+                k_ca = v_mem_bf16
+            if num_obj_ptr_tokens > 0:
+                ca_out = layer.cross_attn_image(q=q_ca, k=k_ca, v=v_mem_bf16, num_k_exclude_rope=num_obj_ptr_tokens)
+            else:
+                ca_out = layer.cross_attn_image(q=q_ca, k=k_ca, v=v_mem_bf16)
+            if output.dtype == torch.float32 or output.dtype == ca_out.dtype:
+                output.add_(ca_out)
+            else:
+                output = output + ca_out
+
+            # FFN
+            tgt2 = layer.norm3(output).to(torch.bfloat16)
+            ff_out = layer.linear2(layer.activation(layer.linear1(tgt2)))
+            if output.dtype == torch.float32 or output.dtype == ff_out.dtype:
+                output.add_(ff_out)
+            else:
+                output = output + ff_out
+
+        normed_output = mem_attn.norm(output)
+        if mem_attn.batch_first:
+            normed_output = normed_output.transpose(0, 1)
+        return normed_output
+
+    mem_attn.forward = _fast_mem_attn_fwd
+    pred._wiggle_fast_mem_attn_installed = True
+    return True
+
+
 _COMPILED_FWD_IMAGE: dict[int, object] = {}
 _COMPILED_MEM_ENCODER: dict[int, object] = {}
 _CUDAGRAPH_DUAL_ENC: dict[tuple, dict] = {}
@@ -1866,6 +1970,8 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
             _install_sam2_cudnn_sdpa(pred)
         if os.environ.get("WIGGLE_SAM2_COMPILE_MEM_ENC", "0").strip() in ("1", "true", "True") and str(dev).startswith("cuda"):
             _install_sam2_compiled_mem_encoder(pred, target_b=6)
+        if os.environ.get("WIGGLE_SAM2_FAST_MEM_ATTN", "0").strip() in ("1", "true", "True") and str(dev).startswith("cuda"):
+            _install_sam2_fast_mem_attn(pred)
         return pred
 
     def release_streams(self) -> None:
@@ -1887,6 +1993,8 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
                 _install_sam2_cudnn_sdpa(self._pred)
             if os.environ.get("WIGGLE_SAM2_COMPILE_MEM_ENC", "0").strip() in ("1", "true", "True") and str(self.device).startswith("cuda"):
                 _install_sam2_compiled_mem_encoder(self._pred, target_b=6)
+            if os.environ.get("WIGGLE_SAM2_FAST_MEM_ATTN", "0").strip() in ("1", "true", "True") and str(self.device).startswith("cuda"):
+                _install_sam2_fast_mem_attn(self._pred)
             return
         import torch  # type: ignore
         from sam2.build_sam import build_sam2_video_predictor  # type: ignore
@@ -1901,6 +2009,8 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
             _install_sam2_cudnn_sdpa(self._pred)
         if os.environ.get("WIGGLE_SAM2_COMPILE_MEM_ENC", "0").strip() in ("1", "true", "True") and str(dev).startswith("cuda"):
             _install_sam2_compiled_mem_encoder(self._pred, target_b=6)
+        if os.environ.get("WIGGLE_SAM2_FAST_MEM_ATTN", "0").strip() in ("1", "true", "True") and str(dev).startswith("cuda"):
+            _install_sam2_fast_mem_attn(self._pred)
 
     @staticmethod
     def _largest_mask_centroid(mask: np.ndarray) -> tuple[Optional[np.ndarray], int]:
