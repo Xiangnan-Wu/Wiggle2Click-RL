@@ -1,0 +1,19 @@
+# Phase B2 Direct-Coords tool config (zero external Grounder calls, 100% real SAM 2.1).
+tools:
+  - class_name: pear.envs.tool.EnvironmentTool
+    config:
+      type: native
+      env_class: pear.envs.wiggle_libero.env.WiggleLiberoDirectEnv
+      log_dir: ${oc.env:PEAR_LOG_DIR}
+      response_budget: ${oc.env:WIGGLE_RESPONSE_BUDGET,40960}
+      max_turn_tokens: ${oc.env:WIGGLE_MAX_TURN_TOKENS,8192}
+      session_cap: ${oc.env:WIGGLE_SESSION_CAP,12}
+      tracker_type: ${oc.env:WIGGLE_TRACKER_TYPE,sam2}
+      sam2_ckpt: ${oc.env:SAM2_CHECKPOINT,weights/sam2.1_hiera_large.pt}
+      sam2_gpus: ${oc.env:WIGGLE_SAM2_GPUS,3}
+      grounding_mode: direct_coords
+      max_turns: ${oc.env:WIGGLE_MAX_TURNS,16}
+      render_size: ${oc.env:WIGGLE_RENDER_SIZE,512}
+      wrist_render_size: ${oc.env:WIGGLE_WRIST_RENDER_SIZE,256}
+      wildcam: ${oc.env:WIGGLE_WILDCAM,0}
+      camera_kick: ${oc.env:WIGGLE_CAMERA_KICK,0}

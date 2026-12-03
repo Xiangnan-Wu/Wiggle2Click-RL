@@ -1,0 +1,677 @@
+"""Wiggle-to-Click (v9.8.5b) StatefulEnv family for mit-han-lab/pear asynchronous GRPO.
+
+Key design choices:
+- 100% Train-Eval Identical & Zero-Privileged-Info: runs the EXACT same pure-RGB self-discovery,
+  active Jacobian micro-probing, and Action-Guided `SAM2HandMaskTracker(rigid_3pt_guard=True)`
+  during RL rollouts as in zero-shot LIBERO evaluation and real Franka deployment.
+- Inherits PEAR's `StatefulEnv` with `REUSE_PROCESS = True` so each warm worker process loads
+  SAM 2.1 Hiera-Large ONCE (~2.2 GB VRAM), keeps it hot across episodes, and only resets the
+  MuJoCo scene between episodes (hardware GPU EGL rendering on the same GPU).
+- Pixel-identical to `scripts/eval_libero_true_cua.py`: 512x512 right-side-up `agentview` +
+  `sideview` (with floor-arena sideview height fix), 256x256 `robot0_eye_in_hand` wrist view,
+  unmodified LIBERO task language, and 16-turn default horizon.
+- Phase A default: Multi-View Thinking Planner (trained via PEAR GRPO) + Frozen Single-View
+  Non-Thinking Grounder (`GrounderOnlyBackend`).
+- Phase B ready: logs Grounder-resolved `view1`/`view2` coords on every step for free B2 SFT
+  distillation, exposes `WiggleLiberoDirectEnv` for pure-coordinate RL, and supports `WildCamWrapper`.
+"""
+
+from __future__ import annotations
+
+import os
+
+os.environ.setdefault("__GL_SHADER_DISK_CACHE_PATH", f"/tmp/nvidia-glcache-{os.getuid()}")
+
+from dataclasses import asdict
+import functools
+import gc
+import hashlib
+import json
+import logging
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Optional
+
+import numpy as np
+from PIL import Image
+
+from pear.agent_loop.protocol import InvalidAction
+from pear.sim.env import EpisodeLost, StatefulEnv
+from pear.sim.process import SimulatorProcess
+from pear.sim.schemas import EnvResult, ServerContext
+
+from wiggle2click.agent import WiggleToClickAgent, WiggleToClickConfig
+from wiggle2click.geometry import ProbeConfig
+from wiggle2click.servo import BroydenServoConfig
+from wiggle2click.types import CameraBatch, GUICommand
+from wiggle2click.vlm import (
+    BaseGUIAgent,
+    GrounderOnlyBackend,
+    PURE_RL_DIRECT_COORDS_SYSTEM_PROMPT,
+    PURE_SYSTEM_PROMPT,
+    parse_gui_command,
+    render_cursor_overlay_views,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class _NoOpVLM(BaseGUIAgent):
+    """Placeholder backend when `grounding_mode == 'direct_coords'` (zero external VLM calls)."""
+
+    def predict(self, prompt_image, instruction, history, batch=None, state=None, gripper_status=None):
+        raise RuntimeError("_NoOpVLM does not run Planner predict(); external RL policy supplies actions.")
+
+
+class WiggleLiberoEnv(StatefulEnv):
+    """PEAR StatefulEnv wrapping `LiberoEnvAdapter` + `WiggleToClickAgent` (v9.8.5b) + real SAM 2.1."""
+
+    RENDER_SIZE = 512
+    WRIST_RENDER_SIZE = 256
+    DEFAULT_MAX_TURNS = 16
+    TRIALS_PER_TASK = 50
+    VALID_SUITES = ("libero_spatial", "libero_object", "libero_goal", "libero_10")
+
+    SINGLE_THREAD_VARIABLES = {
+        "OMP_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
+        "OPENBLAS_NUM_THREADS": "1",
+        "NUMEXPR_NUM_THREADS": "1",
+    }
+
+    # Ray resource slot offered on rollout/single-node machines (GPUs for SAM 2.1 are assigned via WIGGLE_SAM2_GPUS
+    # so 12 warm SAM 2.1 workers cleanly share GPU 3 alongside the 0.40-util Frozen Grounder on 4xH100!)
+    SLOT_RESOURCE = "wiggle_libero"
+    SERVER_RESOURCES = {"num_cpus": 1, "resources": {SLOT_RESOURCE: 1}}
+    START_TIMEOUT_S = 300.0
+    OPEN_TIMEOUT_S = 180.0
+    STEP_TIMEOUT_S = 180.0
+    CLOSE_TIMEOUT_S = 30.0
+    REUSE_PROCESS = True
+
+    # Protocol & conversation hooks consumed by patched `pear/envs/tool.py`
+    # Exact v9.8.5b Pure System Prompt (verbatim, zero extra boilerplate)
+    SCHEMA: dict[str, tuple[str, ...]] = {}
+    CAMERAS = (
+        "Image 1 — VIEW 1:",
+        "Image 2 — VIEW 2:",
+        "Image 3 — WRIST VIEW (close-up eye-in-hand camera looking directly between the fingers):",
+    )
+    ENVIRONMENT_PROMPT = ""
+    SYSTEM_PROMPT_TEMPLATE = PURE_SYSTEM_PROMPT
+    GROUNDING_MODE = "frozen_grounder"
+    LOG_KEYS = (
+        "turn",
+        "resolved_command",
+        "epipolar_rejected",
+        "reprobes",
+        "grounding_time_s",
+        "servo_steps",
+    )
+
+    # Process-wide caches (stay warm across episodes when REUSE_PROCESS=True)
+    _benchmark_by_suite: dict[str, Any] = {}
+    _shared_sam2_predictor: Any = None
+    _rendering_bound: bool = False
+
+    def __init__(self, suite: str, task_id: int, trial_id: int) -> None:
+        if suite not in self.VALID_SUITES:
+            raise ValueError(f"unknown suite {suite!r}; known: {self.VALID_SUITES}")
+        trial_i = int(trial_id)
+        if not (0 <= trial_i < self.TRIALS_PER_TASK):
+            raise ValueError(f"trial {trial_i} out of range (0..{self.TRIALS_PER_TASK - 1})")
+
+        self.suite = suite
+        self.task_id = int(task_id)
+        self.trial_id = trial_i
+
+        self.max_turns = int(os.environ.get("WIGGLE_MAX_TURNS", str(self.DEFAULT_MAX_TURNS)))
+        self.render_size = int(os.environ.get("WIGGLE_RENDER_SIZE", str(self.RENDER_SIZE)))
+        self.wrist_render_size = int(os.environ.get("WIGGLE_WRIST_RENDER_SIZE", str(self.WRIST_RENDER_SIZE)))
+        self.tracker_type = os.environ.get("WIGGLE_TRACKER_TYPE", "sam2").strip().lower()
+        self.grounding_mode = os.environ.get("WIGGLE_GROUNDING_MODE", self.GROUNDING_MODE).strip().lower()
+        self.enable_wildcam = os.environ.get("WIGGLE_WILDCAM", "0").strip() in ("1", "true", "True")
+        self.enable_camera_kick = os.environ.get("WIGGLE_CAMERA_KICK", "0").strip() in ("1", "true", "True")
+
+        self.raw_env: Any = None
+        self.env: Any = None  # LiberoEnvAdapter or WildCamWrapper
+        self.adapter: Any = None
+        self.tracker: Any = None
+        self.agent: Optional[WiggleToClickAgent] = None
+        self.instruction: str = ""
+        self.turn_idx: int = 0
+        self.history: list[str] = []
+        self._last_batch: Optional[CameraBatch] = None
+        self._epipolar_line_v2: Optional[tuple[tuple[int, int], tuple[int, int]]] = None
+        self._last_click_v1: Optional[np.ndarray] = None
+
+    @classmethod
+    def server_n(cls, config: dict[str, Any], cluster_resources: dict[str, float]) -> int:
+        if config.get("server_n") is not None:
+            return int(config["server_n"])
+        slot_n = int(cluster_resources.get(cls.SLOT_RESOURCE, 0))
+        if slot_n == 0:
+            raise RuntimeError(
+                f"no machine of the Ray cluster offers the resource {cls.SLOT_RESOURCE!r}: "
+                "start Ray with custom resource 'wiggle_libero' (see start_ray_4xh100.sh)"
+            )
+        return slot_n
+
+    @classmethod
+    def session_cap(cls, config: dict[str, Any]) -> int | None:
+        if config.get("session_cap") is not None:
+            return int(config["session_cap"])
+        return None
+
+    @staticmethod
+    def _pick_sam2_gpu(sam2_gpus_csv: str, context: ServerContext) -> str:
+        """Deterministically pick one GPU from `WIGGLE_SAM2_GPUS` (e.g. '3' on 4xH100, '0,1,2,3' on multi-GPU)."""
+        if context.gpu_ids:
+            return str(context.gpu_ids[0])
+        gpus = [g.strip() for g in sam2_gpus_csv.split(",") if g.strip()]
+        if not gpus:
+            return "0"
+        if len(gpus) == 1:
+            return gpus[0]
+        digest = hashlib.sha1(str(context.log_dir.name).encode("utf-8")).digest()
+        idx = int.from_bytes(digest[:4], "little") % len(gpus)
+        return gpus[idx]
+
+    @classmethod
+    def setup_env(cls, context: ServerContext) -> tuple[list[SimulatorProcess], int]:
+        """Configure one warm SAM 2.1 + hardware EGL LIBERO subprocess per server slot."""
+        variables = {
+            **os.environ,
+            **cls.SINGLE_THREAD_VARIABLES,
+        }
+        cfg_env_map = {
+            "grounder_url": "WIGGLE_GROUNDER_URL",
+            "grounder_model": "WIGGLE_GROUNDER_MODEL",
+            "tracker_type": "WIGGLE_TRACKER_TYPE",
+            "grounding_mode": "WIGGLE_GROUNDING_MODE",
+            "max_turns": "WIGGLE_MAX_TURNS",
+            "render_size": "WIGGLE_RENDER_SIZE",
+            "wrist_render_size": "WIGGLE_WRIST_RENDER_SIZE",
+            "wildcam": "WIGGLE_WILDCAM",
+            "camera_kick": "WIGGLE_CAMERA_KICK",
+            "sam2_ckpt": "SAM2_CHECKPOINT",
+            "sam2_gpus": "WIGGLE_SAM2_GPUS",
+        }
+        for cfg_k, env_k in cfg_env_map.items():
+            val = context.config.get(cfg_k)
+            if val is not None and str(val) != "":
+                variables[env_k] = str(val)
+
+        tracker_type = variables.get("WIGGLE_TRACKER_TYPE", "sam2").strip().lower()
+        if tracker_type == "sam2":
+            gpu_id = cls._pick_sam2_gpu(variables.get("WIGGLE_SAM2_GPUS", "3"), context)
+            variables["CUDA_VISIBLE_DEVICES"] = gpu_id
+            variables["MUJOCO_GL"] = "egl"
+            variables["PYOPENGL_PLATFORM"] = "egl"
+            # NVIDIA EGL enumerates physical GPUs regardless of CUDA_VISIBLE_DEVICES; match physical gpu_id
+            # so EGL rendering stays on GPU 3 and never steals VRAM from Trainer GPUs 0-1.
+            variables["MUJOCO_EGL_DEVICE_ID"] = variables.get("WIGGLE_EGL_DEVICE_ID") or gpu_id
+            variables.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+        else:
+            variables["CUDA_VISIBLE_DEVICES"] = ""
+            variables.setdefault("MUJOCO_GL", variables.get("WIGGLE_MUJOCO_GL", "osmesa"))
+
+        wiggle_root = variables.get("WIGGLE2CLICK_ROOT", "")
+        extra_pp = variables.get("WIGGLE_EXTRA_PYTHONPATH", "")
+        existing_pp = variables.get("PYTHONPATH", "")
+        variables["PYTHONPATH"] = os.pathsep.join(filter(None, [wiggle_root, extra_pp, existing_pp]))
+        # Ensure local Frozen Grounder HTTP calls (127.0.0.1 / localhost) never traverse system HTTP proxies
+        no_proxy_parts = [p.strip() for p in variables.get("NO_PROXY", "").split(",") if p.strip()]
+        for host in ("127.0.0.1", "localhost"):
+            if host not in no_proxy_parts:
+                no_proxy_parts.append(host)
+        variables["NO_PROXY"] = ",".join(no_proxy_parts)
+        variables["no_proxy"] = variables["NO_PROXY"]
+        variables.setdefault("PYTHONNOUSERSITE", "1")
+        # Strip CUDA 13 forward-compat libs (used by PEAR's cu130 verl venv) so the LIBERO/SAM2 worker
+        # cleanly uses the host CUDA 12.x / EGL driver stack without libcuda/libEGL version mismatch.
+        if "LD_LIBRARY_PATH" in variables:
+            kept_ld = [p for p in variables["LD_LIBRARY_PATH"].split(os.pathsep) if p and "cuda-compat" not in p]
+            if kept_ld:
+                variables["LD_LIBRARY_PATH"] = os.pathsep.join(kept_ld)
+            else:
+                variables.pop("LD_LIBRARY_PATH", None)
+
+        python_bin = variables.get("LIBERO_PYTHON") or os.environ.get("PYTHON_EXECUTABLE") or "python3"
+        process = SimulatorProcess(
+            "wiggle_sim", cls, python_bin, [], variables, SimulatorProcess.PEAR_ROOT, context.log_dir
+        )
+        return [process], 1
+
+    @classmethod
+    def task_name(cls, env_args: dict[str, Any]) -> str:
+        return f"{env_args['suite']}/task_{env_args['task_id']}"
+
+    @classmethod
+    def validate_action(cls, action: Any) -> None:
+        """Validate polymorphic 5-primitive GUI JSON via `parse_gui_command`; raise `InvalidAction` on error."""
+        if not isinstance(action, dict):
+            raise InvalidAction("action must be a JSON object with an 'action' key")
+        try:
+            cmd = parse_gui_command(json.dumps(action))
+        except Exception as exc:
+            raise InvalidAction(str(exc)) from None
+
+        if cmd.action == "pinch":
+            raise InvalidAction("v9.8.5b pure action space uses orthogonal 5 primitives (click/rotate/drag/gripper/done), not 'pinch'")
+
+        mode = os.environ.get("WIGGLE_GROUNDING_MODE", cls.GROUNDING_MODE).strip().lower()
+        if mode == "direct_coords":
+            if cmd.action == "click" and cmd.target is not None:
+                if cmd.target.strip().lower() not in ("current", "current_tcp", "here", "self"):
+                    raise InvalidAction(
+                        "direct_coords mode requires explicit 'view1' and 'view2' [0..1000] coords (or target='current')"
+                    )
+            if cmd.action == "rotate" and cmd.target is not None:
+                raise InvalidAction(
+                    "direct_coords mode requires 'angle_deg', 'finger_direction_v1', 'wrist_direction_v1', or end_view1/2"
+                )
+            if cmd.action == "drag" and (
+                (cmd.start_target is not None and cmd.start_target.strip().lower() not in ("current", "current_tcp", "here", "self", "w"))
+                or cmd.end_target is not None
+            ):
+                raise InvalidAction(
+                    "direct_coords mode requires start_target='current' (or explicit start/end coords) and direction_v1"
+                )
+
+    @classmethod
+    def format_turn_text(cls, result: EnvResult, reminder: str) -> str:
+        """Render the EXACT v9.8.5b `OpenAICompatibleGUIAgent.predict()` user text block."""
+        st = result.get("state") or {}
+        instruction = result.get("instruction", "")
+        cursor_block = str(st.get("cursor_and_gripper") or "").rstrip()
+        hist_lines = st.get("history") or []
+        hist_str = "\n".join(f"- {h}" for h in hist_lines[-10:]) if hist_lines else "(none yet — initial observation)"
+        parts = [f"Task instruction: {instruction}"]
+        if cursor_block:
+            parts.append(cursor_block)
+        parts.append(f"Execution history:\n{hist_str}")
+        parts.append(
+            "Look carefully at the latest dual-view images and gripper state, then emit the single next 2D GUI JSON action."
+        )
+        return "\n".join(parts)
+
+    @classmethod
+    def format_observation(cls, result: EnvResult, reminder: str) -> list[dict[str, Any]] | None:
+        """Render the EXACT v9.8.5b user turn content: 3 labelled images FIRST, then v9.8.5b user_text."""
+        images = result.get("images")
+        if images is None:
+            return None
+        blocks: list[dict[str, Any]] = []
+        for label, image in zip(cls.CAMERAS, images):
+            blocks.append({"type": "text", "text": label})
+            blocks.append({"type": "image", "image": image})
+        blocks.append({"type": "text", "text": cls.format_turn_text(result, reminder)})
+        return blocks
+
+    @classmethod
+    def _bind_rendering_once(cls, tracker_type: str) -> None:
+        if cls._rendering_bound:
+            return
+        if tracker_type == "sam2":
+            os.environ.setdefault("MUJOCO_GL", "egl")
+            os.environ.setdefault("PYOPENGL_PLATFORM", "egl")
+            default_egl = (
+                os.environ.get("WIGGLE_EGL_DEVICE_ID")
+                or os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",")[0].strip()
+                or "0"
+            )
+            os.environ.setdefault("MUJOCO_EGL_DEVICE_ID", default_egl)
+        else:
+            os.environ.setdefault("MUJOCO_GL", os.environ.get("WIGGLE_MUJOCO_GL", "osmesa"))
+        cls._rendering_bound = True
+
+    @staticmethod
+    @contextmanager
+    def _permissive_torch_load():
+        import torch  # type: ignore
+
+        torch_load = torch.load
+
+        @functools.wraps(torch_load)
+        def _load(*args, **kwargs):
+            kwargs.setdefault("weights_only", False)
+            return torch_load(*args, **kwargs)
+
+        torch.load = _load
+        try:
+            yield
+        finally:
+            torch.load = torch_load
+
+    def _benchmark(self):
+        bench = self._benchmark_by_suite.get(self.suite)
+        if bench is None:
+            from libero.libero.benchmark import get_benchmark_dict  # type: ignore
+
+            bench = self._benchmark_by_suite[self.suite] = get_benchmark_dict()[self.suite]()
+        return bench
+
+    def _build_tracker(self):
+        if self.tracker_type == "sam2":
+            from wiggle2click.tracker import SAM2HandMaskTracker
+
+            ckpt = os.environ.get("SAM2_CHECKPOINT", "weights/sam2.1_hiera_large.pt")
+            if not Path(ckpt).is_absolute() and not Path(ckpt).exists():
+                wiggle_root = os.environ.get("WIGGLE2CLICK_ROOT", "")
+                if wiggle_root and (Path(wiggle_root) / ckpt).exists():
+                    ckpt = str(Path(wiggle_root) / ckpt)
+            if self.__class__._shared_sam2_predictor is None:
+                self.__class__._shared_sam2_predictor = SAM2HandMaskTracker.load_shared_predictor(
+                    checkpoint=ckpt, device="cuda"
+                )
+            return SAM2HandMaskTracker(
+                checkpoint=ckpt,
+                device="cuda",
+                predictor=self.__class__._shared_sam2_predictor,
+                rigid_3pt_guard=True,
+            )
+        if self.tracker_type == "lk":
+            from wiggle2click.tracker import LucasKanadeTracker
+
+            return LucasKanadeTracker()
+        raise ValueError(
+            f"Unsupported WIGGLE_TRACKER_TYPE={self.tracker_type!r}; "
+            "only zero-calibration pure-RGB trackers ('sam2', 'lk') are permitted."
+        )
+
+    def _build_vlm_backend(self) -> BaseGUIAgent:
+        if self.grounding_mode == "direct_coords":
+            return _NoOpVLM()
+        base_url = os.environ.get("WIGGLE_GROUNDER_URL", "http://127.0.0.1:18100/v1")
+        model = os.environ.get("WIGGLE_GROUNDER_MODEL", "qwen35-9b")
+        api_key = os.environ.get("WIGGLE_GROUNDER_API_KEY", "EMPTY")
+        return GrounderOnlyBackend(
+            model=model,
+            base_url=base_url,
+            api_key=api_key,
+            grounding_max_tokens=512,
+            prompt_mode="pure",
+            timeout=60.0,
+            max_retries=2,
+        )
+
+    def _render_result_images(self, batch: CameraBatch) -> list[Image.Image]:
+        assert self.agent is not None and self.agent.state is not None
+        im1, im2 = render_cursor_overlay_views(
+            batch,
+            self.agent.state,
+            epipolar_line_v2=self._epipolar_line_v2,
+            last_click_v1=self._last_click_v1,
+            draw_grid=False,
+        )
+        wrist = batch.wrist
+        if wrist is None:
+            wrist = np.zeros((self.wrist_render_size, self.wrist_render_size, 3), dtype=np.uint8)
+        return [
+            Image.fromarray(im1),
+            Image.fromarray(im2),
+            Image.fromarray(np.ascontiguousarray(wrist)),
+        ]
+
+    @staticmethod
+    def _resolved_cmd_summary(cmd: Optional[GUICommand]) -> Optional[dict[str, Any]]:
+        """Serialize post-grounding command (including resolved view1/view2 coords for Phase B2 SFT)."""
+        if cmd is None:
+            return None
+        return {
+            k: v
+            for k, v in asdict(cmd).items()
+            if k not in ("raw_text", "raw_reasoning", "grounding_info") and v is not None
+        }
+
+    @staticmethod
+    def _grounding_time_s(cmd: Optional[GUICommand]) -> float:
+        if cmd is None or not isinstance(cmd.grounding_info, dict):
+            return 0.0
+        g = cmd.grounding_info
+        t = float(g.get("ground_time_s", 0.0) or 0.0) + float(g.get("closeup_time_s", 0.0) or 0.0)
+        for sub_k in ("start", "end", "held_object_align"):
+            sub = g.get(sub_k)
+            if isinstance(sub, dict):
+                t += float(sub.get("ground_time_s", 0.0) or 0.0)
+        return round(t, 3)
+
+    def open(self) -> EnvResult:
+        """Build LIBERO scene, run real pure-RGB self-discovery + active probing, and return initial 3-view obs."""
+        self.close()
+        self._bind_rendering_once(self.tracker_type)
+
+        from libero.libero import get_libero_path  # type: ignore
+        from libero.libero.envs import OffScreenRenderEnv  # type: ignore
+        from wiggle2click.envs.libero_env import LiberoEnvAdapter, WildCamConfig, WildCamWrapper
+
+        bench = self._benchmark()
+        task = bench.get_task(self.task_id)
+        self.instruction = str(task.language)
+        with self._permissive_torch_load():
+            inits = bench.get_task_init_states(self.task_id)
+        init_state = inits[self.trial_id % len(inits)]
+
+        bddl = Path(get_libero_path("bddl_files")) / task.problem_folder / task.bddl_file
+        self.raw_env = OffScreenRenderEnv(
+            bddl_file_name=str(bddl),
+            camera_heights=self.render_size,
+            camera_widths=self.render_size,
+            hard_reset=False,
+        )
+        self.raw_env.seed(42 + self.trial_id)
+
+        self.adapter = LiberoEnvAdapter(
+            self.raw_env,
+            layout="dual_fixed",
+            cam1_name="agentview",
+            cam2_name="sideview",
+            render_size=self.render_size,
+            include_wrist=True,
+            wrist_render_size=self.wrist_render_size,
+        )
+        if self.enable_wildcam:
+            self.env = WildCamWrapper(
+                self.adapter,
+                WildCamConfig(
+                    randomize_view_on_reset=True,
+                    enable_camera_kick=self.enable_camera_kick,
+                    seed=self.task_id * 1000 + self.trial_id,
+                ),
+            )
+        else:
+            self.env = self.adapter
+
+        self.env.reset(init_state=init_state)
+        for _ in range(10):
+            self.adapter._inner_step(self.adapter._ee_pos(), self.adapter._rot_ref, -1.0)
+        # Floor-level arena sideview height fix (pixel-identical to scripts/eval_libero_true_cua.py)
+        ws_z = float(self.adapter._ee_pos()[2])
+        if ws_z < 0.85:
+            cid = self.adapter.sim.model.camera_name2id("sideview")
+            self.adapter.sim.model.cam_pos[cid, 2] -= (1.15 - ws_z)
+            self.adapter.sim.forward()
+
+        self.tracker = self._build_tracker()
+        vlm_backend = self._build_vlm_backend()
+        cfg = WiggleToClickConfig(
+            dof=4,
+            mode="hand_keypoints",
+            max_vlm_turns=self.max_turns,
+            tau_epi=0.22,
+            hover_meters=0.11,
+            pinch_pad_depth_m=0.012,
+            unocclude_yaw_deg=35.0,
+            enable_epipolar_check=True,
+            enable_self_discovery=True,
+            track_wrist_handle=True,
+            draw_coord_grid=False,
+            early_stop_on_success=True,
+            probe=ProbeConfig(delta_trans=0.025, delta_rot=np.deg2rad(12.0), method="central"),
+            servo=BroydenServoConfig(
+                alpha=0.55,
+                max_step_trans=0.025,
+                max_step_rot=np.deg2rad(12.0),
+                pixel_tol=3.0,
+                max_servo_steps=60,
+                reprobe_residual_thresh=0.45,
+                reprobe_streak_thresh=2,
+                max_reprobes_per_cmd=2,
+            ),
+        )
+        self.agent = WiggleToClickAgent(vlm=vlm_backend, tracker=self.tracker, config=cfg)
+        self.agent.initialize(self.env)
+
+        self.turn_idx = 0
+        self.history = []
+        self._epipolar_line_v2 = None
+        self._last_click_v1 = None
+        batch = self.env.read_cameras()
+        self.agent.state = self.agent.tracker.update(batch)
+        self._last_batch = batch
+        cursor_text = self.agent.format_cursor_and_gripper_text(self.env, batch, self.agent.state, prompt_mode="pure")
+
+        return {
+            "images": self._render_result_images(batch),
+            "state": {
+                "turn": 1,
+                "max_turns": self.max_turns,
+                "cursor_and_gripper": cursor_text,
+                "history": list(self.history[-10:]),
+                "slip_alert": None,
+            },
+            "actions": [],
+            "rewards": [],
+            "done": False,
+            "executed": 0,
+            "outcome": None,
+            "instruction": self.instruction,
+            "turn": 0,
+            "resolved_command": None,
+            "epipolar_rejected": False,
+            "reprobes": 0,
+            "grounding_time_s": 0.0,
+            "servo_steps": 0,
+        }
+
+    def step(self, action: dict[str, Any]) -> EnvResult:
+        """Execute one parsed 2D GUI command and return updated cursor-overlaid 3-view observation."""
+        assert self.agent is not None and self.env is not None
+
+        cmd = parse_gui_command(json.dumps(action))
+        # Reuse cached stationary frame from open() / previous step() so SAM 2.1 sees the EXACT 1-to-1
+        # frame stream of v9.8.5b `run_episode()` with zero redundant stationary-frame updates!
+        if self._last_batch is not None:
+            batch_before = self._last_batch
+        else:
+            batch_before = self.env.read_cameras()
+            self.agent.state = self.agent.tracker.update(batch_before)
+
+        try:
+            outcome, self._epipolar_line_v2, self._last_click_v1, ep_done, slip_alert = self.agent.step_turn(
+                self.env,
+                cmd,
+                batch_before,
+                turn_idx=self.turn_idx,
+                max_turns=self.max_turns,
+            )
+        except ConnectionError as exc:
+            # Grounder HTTP server died/unreachable -> restart episode cleanly instead of poisoning RL reward
+            raise EpisodeLost(f"Grounder connection lost: {exc}") from exc
+
+        self.turn_idx += 1
+        if cmd.action == "done":
+            if ep_done:
+                self.history.append("Agent signaled DONE.")
+            else:
+                self.history.append(f"Turn {self.turn_idx} [DONE]: {outcome.message}")
+        else:
+            act_summary = WiggleToClickAgent.format_action_summary(cmd)
+            self.history.append(f"Turn {self.turn_idx} [{act_summary}]: {outcome.message}")
+        if slip_alert:
+            self.history.append(slip_alert)
+
+        success = bool(self.env.is_success())
+        done = bool(ep_done or success or (self.turn_idx >= self.max_turns))
+        reward = 1.0 if (done and success) else 0.0
+
+        resolved_cmd = self._resolved_cmd_summary(cmd)
+        g_time_s = self._grounding_time_s(cmd)
+
+        images = None
+        cursor_text = ""
+        if not done:
+            batch_after = self.env.read_cameras()
+            self.agent.state = self.agent.tracker.update(batch_after)
+            self._last_batch = batch_after
+            images = self._render_result_images(batch_after)
+            cursor_text = self.agent.format_cursor_and_gripper_text(
+                self.env, batch_after, self.agent.state, prompt_mode="pure"
+            )
+        else:
+            self._last_batch = None
+
+        return {
+            "images": images,
+            "state": {
+                "turn": min(self.turn_idx + 1, self.max_turns),
+                "max_turns": self.max_turns,
+                "cursor_and_gripper": cursor_text,
+                "history": list(self.history[-10:]),
+                "slip_alert": slip_alert,
+            },
+            "actions": [resolved_cmd],
+            "rewards": [reward],
+            "done": done,
+            "executed": 1,
+            "outcome": outcome.message,
+            "instruction": self.instruction,
+            "turn": self.turn_idx,
+            "resolved_command": resolved_cmd,
+            "epipolar_rejected": bool(outcome.epipolar_rejected),
+            "reprobes": int(outcome.reprobe_count),
+            "grounding_time_s": g_time_s,
+            "servo_steps": int(outcome.steps_taken),
+        }
+
+    def close(self) -> None:
+        """Release MuJoCo scene & per-episode SAM 2.1 buffers while keeping shared SAM 2.1 weights hot."""
+        if self.tracker is not None and hasattr(self.tracker, "release_streams"):
+            try:
+                self.tracker.release_streams()
+            except Exception:
+                pass
+        if self.adapter is not None:
+            try:
+                self.adapter.close()
+            except Exception:
+                pass
+        elif self.raw_env is not None:
+            try:
+                self.raw_env.close()
+            except Exception:
+                pass
+        self.raw_env = None
+        self.env = None
+        self.adapter = None
+        self.tracker = None
+        self.agent = None
+        self._last_batch = None
+        self.history = []
+        gc.collect()
+        if self.tracker_type == "sam2":
+            try:
+                import torch  # type: ignore
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+
+
+class WiggleLiberoDirectEnv(WiggleLiberoEnv):
+    """Phase B2 variant: pure explicit [0..1000] 2D coordinate RL with zero external Grounder calls."""
+
+    SYSTEM_PROMPT_TEMPLATE = PURE_RL_DIRECT_COORDS_SYSTEM_PROMPT
+    GROUNDING_MODE = "direct_coords"

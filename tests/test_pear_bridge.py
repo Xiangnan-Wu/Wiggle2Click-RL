@@ -1,0 +1,586 @@
+"""Automated unit & integration tests for the Wiggle-to-Click (v9.8.5b) x PEAR RL Bridge."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+from multiprocessing import Pipe
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import types
+from typing import Any
+import numpy as np
+import pytest
+
+from wiggle2click.agent import WiggleToClickAgent, WiggleToClickConfig
+from wiggle2click.envs.synthetic import SyntheticTabletopEnv, TabletopConfig
+from wiggle2click.geometry import ProbeConfig
+from wiggle2click.servo import BroydenServoConfig
+import wiggle2click.tracker as tracker_mod
+from wiggle2click.tracker import GroundTruthNoisyTracker
+from wiggle2click.types import CameraBatch, GUICommand
+from wiggle2click.vlm import (
+    BaseGUIAgent,
+    PURE_RL_DIRECT_COORDS_SYSTEM_PROMPT,
+    PURE_SYSTEM_PROMPT,
+    render_cursor_overlay_views,
+)
+
+
+def _install_pear_shim(monkeypatch: pytest.MonkeyPatch) -> tuple[type, type, type]:
+    """Install minimal in-memory PEAR protocol/sim base classes matching patched upstream pear."""
+    pear_pkg = types.ModuleType("pear")
+    pear_agent_loop = types.ModuleType("pear.agent_loop")
+    pear_protocol = types.ModuleType("pear.agent_loop.protocol")
+    pear_sim = types.ModuleType("pear.sim")
+    pear_sim_env = types.ModuleType("pear.sim.env")
+    pear_sim_process = types.ModuleType("pear.sim.process")
+    pear_sim_schemas = types.ModuleType("pear.sim.schemas")
+
+    class InvalidAction(ValueError):
+        pass
+
+    class EpisodeLost(RuntimeError):
+        pass
+
+    class JsonBlockProtocol:
+        @staticmethod
+        def system_prompt(template: str, environment: str, instruction: str) -> str:
+            section = f"## ENVIRONMENT\n\n{environment}\n\n" if environment else ""
+            return template.replace("{environment}", section).replace("{instruction}", instruction)
+
+        @staticmethod
+        def check_action(action: Any, schema: dict) -> None:
+            if not isinstance(action, dict):
+                raise InvalidAction("not a dict")
+
+        @staticmethod
+        def turn_text(state: Any, reminder: str) -> str:
+            return json.dumps(state) + "\n\n" + reminder
+
+    class BaseEnv:
+        SYSTEM_PROMPT_TEMPLATE = None
+        ENVIRONMENT_PROMPT = ""
+        SCHEMA: dict = {}
+        CAMERAS: tuple = ()
+        LOG_KEYS: tuple = ()
+
+        @classmethod
+        def environment_prompt(cls, result: dict) -> str:
+            return cls.ENVIRONMENT_PROMPT
+
+        @classmethod
+        def validate_action(cls, action: Any) -> None:
+            JsonBlockProtocol.check_action(action, cls.SCHEMA)
+
+        @classmethod
+        def format_turn_text(cls, result: dict, reminder: str) -> str:
+            return JsonBlockProtocol.turn_text(result["state"], reminder)
+
+    class StatefulEnv(BaseEnv):
+        OPEN_OP = "open"
+        STEP_OP = "step"
+        CLOSE_OP = "close"
+        WARM_UP_OP = "warm"
+        REUSE_PROCESS = False
+        CLOSE_TIMEOUT_S = 30.0
+
+        @classmethod
+        def run(cls, conn) -> None:
+            env = None
+            conn.send("ready")
+            try:
+                while True:
+                    try:
+                        request = conn.recv()
+                    except EOFError:
+                        break
+                    try:
+                        if request["op"] == cls.STEP_OP:
+                            reply = env.step(request["action"])
+                        elif request["op"] == cls.CLOSE_OP:
+                            if env is not None:
+                                env.close()
+                                env = None
+                            reply = {}
+                        else:
+                            if env is not None:
+                                env.close()
+                                env = None
+                            env = cls(**request["env_args"])
+                            res = env.open()
+                            reply = res if request["op"] == cls.OPEN_OP else {}
+                    except EpisodeLost:
+                        break
+                    except Exception as exc:
+                        reply = {"error": str(exc)}
+                    conn.send(reply)
+            finally:
+                if env is not None:
+                    env.close()
+
+    class SimulatorProcess:
+        PEAR_ROOT = Path(__file__).resolve().parents[1]
+
+        def __init__(self, *args, **kwargs):
+            self.args = args
+            self.kwargs = kwargs
+
+    class ServerContext:
+        def __init__(self, config, log_dir, gpu_ids, log):
+            self.config = config
+            self.log_dir = log_dir
+            self.gpu_ids = gpu_ids
+            self.log = log
+
+    pear_protocol.InvalidAction = InvalidAction
+    pear_protocol.JsonBlockProtocol = JsonBlockProtocol
+    pear_sim_env.BaseEnv = BaseEnv
+    pear_sim_env.StatefulEnv = StatefulEnv
+    pear_sim_env.EpisodeLost = EpisodeLost
+    pear_sim_process.SimulatorProcess = SimulatorProcess
+    pear_sim_schemas.EnvResult = dict
+    pear_sim_schemas.ServerContext = ServerContext
+
+    for name, mod in (
+        ("pear", pear_pkg),
+        ("pear.agent_loop", pear_agent_loop),
+        ("pear.agent_loop.protocol", pear_protocol),
+        ("pear.sim", pear_sim),
+        ("pear.sim.env", pear_sim_env),
+        ("pear.sim.process", pear_sim_process),
+        ("pear.sim.schemas", pear_sim_schemas),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    return InvalidAction, EpisodeLost, StatefulEnv
+
+
+def _load_wiggle_libero_module():
+    mod_path = Path(__file__).resolve().parents[1] / "pear_bridge/wiggle_libero/env.py"
+    spec = importlib.util.spec_from_file_location("pear_wiggle_libero_env_under_test", mod_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_wiggle_libero_env_sam2_gpu_colocation_and_zero_privileged_tracker(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """WiggleLiberoEnv enforces zero-calibration real SAM 2.1 + GPU 3 EGL colocation and rejects privileged trackers."""
+    _install_pear_shim(monkeypatch)
+    mod = _load_wiggle_libero_module()
+    WiggleLiberoEnv = mod.WiggleLiberoEnv
+    ServerContext = sys.modules["pear.sim.schemas"].ServerContext
+
+    # Zero privileged simulator tracker exists in wiggle2click.tracker
+    assert not hasattr(tracker_mod, "MuJoCoNoisyKeypointTracker")
+
+    # Defaults align 100% with zander + real SAM 2.1
+    monkeypatch.delenv("WIGGLE_TRACKER_TYPE", raising=False)
+    env = WiggleLiberoEnv(suite="libero_goal", task_id=0, trial_id=0)
+    assert env.tracker_type == "sam2"
+    assert env.render_size == 512
+    assert env.wrist_render_size == 256
+    assert env.max_turns == 16
+
+    # Reject any attempt to select a privileged simulator tracker
+    monkeypatch.setenv("WIGGLE_TRACKER_TYPE", "mujoco_noisy")
+    env_bad = WiggleLiberoEnv(suite="libero_goal", task_id=0, trial_id=0)
+    with pytest.raises(ValueError, match="zero-calibration pure-RGB trackers"):
+        env_bad._build_tracker()
+
+    # Single-GPU (4xH100 GPU 3) colocation: both CUDA_VISIBLE_DEVICES and MUJOCO_EGL_DEVICE_ID bind to GPU 3
+    monkeypatch.delenv("WIGGLE_TRACKER_TYPE", raising=False)
+    monkeypatch.delenv("WIGGLE_EGL_DEVICE_ID", raising=False)
+    ctx_single = ServerContext(
+        config={
+            "tracker_type": "sam2",
+            "sam2_gpus": "3",
+            "sam2_ckpt": "/weights/sam2.1_hiera_large.pt",
+            "grounder_url": "http://127.0.0.1:18100/v1",
+        },
+        log_dir=tmp_path / "server_00",
+        gpu_ids=[],
+        log=None,
+    )
+    procs, cap = WiggleLiberoEnv.setup_env(ctx_single)
+    assert cap == 1 and len(procs) == 1
+    env_vars = procs[0].args[4]
+    assert env_vars["WIGGLE_TRACKER_TYPE"] == "sam2"
+    assert env_vars["CUDA_VISIBLE_DEVICES"] == "3"
+    assert env_vars["MUJOCO_GL"] == "egl"
+    assert env_vars["PYOPENGL_PLATFORM"] == "egl"
+    assert env_vars["MUJOCO_EGL_DEVICE_ID"] == "3"
+    assert env_vars["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
+    assert env_vars["SAM2_CHECKPOINT"] == "/weights/sam2.1_hiera_large.pt"
+
+    # Multi-GPU scale-up (e.g. 8xB300 / 32xH200) deterministically spreads workers across WIGGLE_SAM2_GPUS
+    picked = {
+        WiggleLiberoEnv._pick_sam2_gpu(
+            "0,1,2,3",
+            ServerContext(config={}, log_dir=tmp_path / f"worker_{i:02d}", gpu_ids=[], log=None),
+        )
+        for i in range(24)
+    }
+    assert picked == {"0", "1", "2", "3"}
+
+    # Explicit WIGGLE_EGL_DEVICE_ID container override is honored
+    monkeypatch.setenv("WIGGLE_EGL_DEVICE_ID", "0")
+    procs_ov, _ = WiggleLiberoEnv.setup_env(ctx_single)
+    assert procs_ov[0].args[4]["CUDA_VISIBLE_DEVICES"] == "3"
+    assert procs_ov[0].args[4]["MUJOCO_EGL_DEVICE_ID"] == "0"
+
+
+def test_agent_step_turn_done_guard_and_connection_error_propagation():
+    """WiggleToClickAgent.step_turn() shares exact done-holding guard and propagates Grounder ConnectionError."""
+
+    class _MockGrounderVLM(BaseGUIAgent):
+        def __init__(self, fail_mode: str = "none"):
+            self.fail_mode = fail_mode
+
+        def predict(self, *args, **kwargs):
+            raise RuntimeError("unused")
+
+        def ground_target_dual_view(self, query, batch, state, J, tau_epi=0.22):
+            if self.fail_mode == "transport":
+                raise ConnectionError("Frozen Grounder HTTP 503")
+            if self.fail_mode == "parse":
+                raise ValueError("No valid bbox_2d returned")
+            p1, p2 = env.project_point_both_views(env.obj_pos)
+            return {
+                "query": query,
+                "bbox_v1": [400.0, 400.0, 600.0, 600.0],
+                "bbox_v2": [400.0, 400.0, 600.0, 600.0],
+                "center_v1_px": p1,
+                "center_v2_px": p2,
+                "center_v1_norm1000": [500.0, 500.0],
+                "center_v2_norm1000": [500.0, 500.0],
+                "epipolar_residual": 0.02,
+                "epipolar_consistent": True,
+                "epipolar_disambiguated": False,
+                "epipolar_line_v2": None,
+                "ground_time_s": 0.12,
+                "v1_reasoning": "",
+                "v2_reasoning": "",
+            }
+
+    env = SyntheticTabletopEnv(TabletopConfig(seed=11))
+    env.reset(ee_pos=np.array([0.0, 0.0, 0.22]), obj_pos=np.array([0.05, -0.03, 0.04]))
+    tracker = GroundTruthNoisyTracker(env, mode="fingertips", sigma_pix=0.0)
+    vlm = _MockGrounderVLM(fail_mode="none")
+    agent = WiggleToClickAgent(
+        vlm=vlm,
+        tracker=tracker,
+        config=WiggleToClickConfig(
+            dof=4,
+            mode="fingertips",
+            max_vlm_turns=16,
+            enable_self_discovery=False,
+            early_stop_on_success=False,
+            probe=ProbeConfig(delta_trans=0.015, delta_rot=np.deg2rad(10.0)),
+            servo=BroydenServoConfig(pixel_tol=2.0, max_servo_steps=35),
+        ),
+    )
+    agent.initialize(env)
+
+    # 1. Semantic click resolves & populates cmd.view1 / cmd.view2 (needed for Phase B2 logging!)
+    batch = env.read_cameras()
+    cmd_click = GUICommand(action="click", target="red block", approach="top", z_offset_cm=0.0)
+    out, _, _, done, _ = agent.step_turn(env, cmd_click, batch, turn_idx=0, max_turns=16)
+    assert not done
+    assert cmd_click.view1 is not None and cmd_click.view2 is not None
+    assert "Current gripper TCP cursor:" in agent.format_cursor_and_gripper_text(env, batch)
+
+    # 2. Render split cursor overlay views cleanly
+    im1, im2 = render_cursor_overlay_views(batch, agent.state)
+    assert im1.shape == batch.view1.shape and im2.shape == batch.view2.shape
+
+    # 3. Non-fatal grounding parse error returns feedback instead of crashing
+    vlm.fail_mode = "parse"
+    out_parse, _, _, done_parse, _ = agent.step_turn(
+        env, GUICommand(action="click", target="ambiguous"), env.read_cameras(), turn_idx=1, max_turns=16
+    )
+    assert not done_parse
+    assert "Execution/grounding error" in out_parse.message
+
+    # 4. Dead Grounder transport ConnectionError propagates so PEAR can cleanly restart episode
+    vlm.fail_mode = "transport"
+    with pytest.raises(ConnectionError, match="503"):
+        agent.step_turn(env, GUICommand(action="click", target="red block"), env.read_cameras(), turn_idx=2, max_turns=16)
+
+    # 5. Done holding guard bounces back once when holding, then terminates on 2nd done
+    vlm.fail_mode = "none"
+    agent.step_turn(env, GUICommand(action="gripper", gripper_state="close"), env.read_cameras(), turn_idx=3, max_turns=16)
+    out_d1, _, _, done_d1, _ = agent.step_turn(env, GUICommand(action="done"), env.read_cameras(), turn_idx=4, max_turns=16)
+    assert not done_d1 and "DONE rejected" in out_d1.message
+    out_d2, _, _, done_d2, _ = agent.step_turn(env, GUICommand(action="done"), env.read_cameras(), turn_idx=5, max_turns=16)
+    assert done_d2 and "DONE" in out_d2.message
+
+
+def test_wiggle_libero_env_protocol_validation_and_warm_reuse(monkeypatch: pytest.MonkeyPatch):
+    """Test exact v9.8.5b prompt/observation alignment, validation, zero duplicate SAM2 updates, and REUSE_PROCESS."""
+    InvalidAction, _, StatefulEnv = _install_pear_shim(monkeypatch)
+    JsonBlockProtocol = sys.modules["pear.agent_loop.protocol"].JsonBlockProtocol
+    mod = _load_wiggle_libero_module()
+    WiggleLiberoEnv = mod.WiggleLiberoEnv
+    WiggleLiberoDirectEnv = mod.WiggleLiberoDirectEnv
+
+    # Alignment checks with v9.8.5b exact inference specs
+    assert WiggleLiberoEnv.RENDER_SIZE == 512
+    assert WiggleLiberoEnv.WRIST_RENDER_SIZE == 256
+    assert WiggleLiberoEnv.DEFAULT_MAX_TURNS == 16
+    assert WiggleLiberoEnv.REUSE_PROCESS is True
+    assert WiggleLiberoEnv.SYSTEM_PROMPT_TEMPLATE == PURE_SYSTEM_PROMPT
+    assert WiggleLiberoEnv.ENVIRONMENT_PROMPT == ""
+    assert JsonBlockProtocol.system_prompt(
+        WiggleLiberoEnv.SYSTEM_PROMPT_TEMPLATE, WiggleLiberoEnv.ENVIRONMENT_PROMPT, "pick up the bowl"
+    ) == PURE_SYSTEM_PROMPT
+    assert WiggleLiberoEnv.CAMERAS == (
+        "Image 1 — VIEW 1:",
+        "Image 2 — VIEW 2:",
+        "Image 3 — WRIST VIEW (close-up eye-in-hand camera looking directly between the fingers):",
+    )
+    assert "{instruction}" in PURE_RL_DIRECT_COORDS_SYSTEM_PROMPT
+
+    # Validation: frozen_grounder accepts all 5 orthogonal actions and rejects legacy 'pinch'
+    for valid_act in (
+        {"action": "click", "target": "black bowl", "approach": "top", "z_offset_cm": 5},
+        {"action": "click", "view1": [400, 500], "view2": [520, 480], "approach": "direct"},
+        {"action": "rotate", "angle_deg": 45},
+        {"action": "rotate", "finger_direction_v1": [0, 1]},
+        {"action": "rotate", "wrist_direction_v1": [1, 0]},
+        {"action": "drag", "start_target": "current", "direction_v1": [1, 0], "distance_cm": 18},
+        {"action": "gripper", "state": "close"},
+        {"action": "done"},
+    ):
+        WiggleLiberoEnv.validate_action(valid_act)
+
+    # Invalid action (or legacy pinch) raises PEAR InvalidAction
+    with pytest.raises(InvalidAction):
+        WiggleLiberoEnv.validate_action({"action": "teleport", "x": 1})
+    with pytest.raises(InvalidAction):
+        WiggleLiberoEnv.validate_action({"action": "click"})
+    with pytest.raises(InvalidAction, match="pinch"):
+        WiggleLiberoEnv.validate_action({"action": "pinch", "target": "black bowl"})
+
+    # Direct-coords mode forbids semantic target (other than 'current')
+    WiggleLiberoDirectEnv.validate_action({"action": "click", "target": "current", "z_offset_cm": -6})
+    WiggleLiberoDirectEnv.validate_action({"action": "click", "view1": [400, 500], "view2": [520, 480]})
+    with pytest.raises(InvalidAction, match="direct_coords"):
+        WiggleLiberoDirectEnv.validate_action({"action": "click", "target": "black bowl"})
+
+    # format_observation matches v9.8.5b OpenAICompatibleGUIAgent.predict(): 3 labelled images FIRST, then user_text
+    dummy_imgs = ["im1", "im2", "im3"]
+    obs = WiggleLiberoEnv.format_observation(
+        {
+            "instruction": "put the black bowl on the plate",
+            "images": dummy_imgs,
+            "state": {
+                "turn": 2,
+                "max_turns": 16,
+                "cursor_and_gripper": (
+                    "Current gripper TCP cursor: VIEW 1 = [500, 500], VIEW 2 = [510, 490] (in [0..1000]).\n"
+                    "Current gripper state: OPEN (finger gap 8.0 cm)"
+                ),
+                "history": [
+                    "Turn 1 [click(target='black bowl', z=+5cm)]: Converged in 5 steps.",
+                    "PROPRIOCEPTIVE ALERT: SLIPPED OUT",
+                ],
+                "slip_alert": "PROPRIOCEPTIVE ALERT: SLIPPED OUT",
+            },
+        },
+        "ignored reminder",
+    )
+    assert obs is not None and len(obs) == 7
+    assert [b["type"] for b in obs] == ["text", "image", "text", "image", "text", "image", "text"]
+    assert obs[0]["text"] == "Image 1 — VIEW 1:" and obs[1]["image"] == "im1"
+    assert obs[2]["text"] == "Image 2 — VIEW 2:" and obs[3]["image"] == "im2"
+    assert obs[4]["text"].startswith("Image 3 — WRIST VIEW") and obs[5]["image"] == "im3"
+    txt = obs[6]["text"]
+    assert txt.startswith("Task instruction: put the black bowl on the plate\n")
+    assert "Current gripper TCP cursor: VIEW 1 = [500, 500]" in txt
+    assert "Execution history:\n- Turn 1 [click(target='black bowl', z=+5cm)]: Converged in 5 steps." in txt
+    assert "- PROPRIOCEPTIVE ALERT: SLIPPED OUT" in txt
+    assert txt.endswith("Look carefully at the latest dual-view images and gripper state, then emit the single next 2D GUI JSON action.")
+    assert WiggleLiberoEnv.format_observation({"images": None}, "") is None
+
+    # Verify cached _last_batch prevents redundant stationary-frame tracker.update() calls in step()
+    update_calls = []
+
+    class _CountingTracker:
+        def update(self, batch):
+            update_calls.append(batch)
+            return "state_ok"
+
+    class _FakeEnv:
+        def read_cameras(self):
+            return CameraBatch(
+                view1=np.zeros((16, 16, 3), dtype=np.uint8),
+                view2=np.zeros((16, 16, 3), dtype=np.uint8),
+                wrist=np.zeros((8, 8, 3), dtype=np.uint8),
+            )
+
+        def is_success(self):
+            return False
+
+    class _FakeAgent:
+        def __init__(self):
+            self.tracker = _CountingTracker()
+            self.state = "state_init"
+
+        def step_turn(self, env, cmd, batch_before, turn_idx, max_turns):
+            from wiggle2click.types import ServoOutcome
+
+            return (
+                ServoOutcome(converged=True, contact_triggered=False, steps_taken=3, final_pixel_error=1.0, reprobe_count=0, message="OK"),
+                None,
+                None,
+                False,
+                None,
+            )
+
+        def format_cursor_and_gripper_text(self, env, batch, state, prompt_mode="pure"):
+            return "Current gripper state: OPEN"
+
+    w_env = WiggleLiberoEnv(suite="libero_goal", task_id=0, trial_id=0)
+    w_env.env = _FakeEnv()
+    w_env.agent = _FakeAgent()
+    w_env.instruction = "test task"
+    w_env._last_batch = w_env.env.read_cameras()
+    monkeypatch.setattr(w_env, "_render_result_images", lambda b: ["i1", "i2", "i3"])
+    res_step = w_env.step({"action": "rotate", "angle_deg": 20})
+    assert len(update_calls) == 1, "step() must NOT re-feed stationary batch_before into SAM 2.1!"
+    assert res_step["state"]["history"] == ["Turn 1 [rotate(angle=+20deg)]: OK"]
+
+    # Verify StatefulEnv.run() warm reuse over real multiprocessing Pipe (OPEN -> STEP -> CLOSE -> OPEN -> EOF)
+    opened_count = []
+    closed_count = []
+
+    class _DummyReusableEnv(StatefulEnv):
+        REUSE_PROCESS = True
+
+        def __init__(self, ep_id: int):
+            self.ep_id = ep_id
+
+        def open(self):
+            opened_count.append(self.ep_id)
+            return {"done": False, "ep_id": self.ep_id}
+
+        def step(self, action):
+            return {"done": False, "echo": action, "ep_id": self.ep_id}
+
+        def close(self):
+            closed_count.append(self.ep_id)
+
+    parent_conn, child_conn = Pipe()
+    t = threading.Thread(target=_DummyReusableEnv.run, args=(child_conn,), daemon=True)
+    t.start()
+    assert parent_conn.recv() == "ready"
+
+    parent_conn.send({"op": StatefulEnv.OPEN_OP, "env_args": {"ep_id": 1}})
+    assert parent_conn.recv()["ep_id"] == 1
+    parent_conn.send({"op": StatefulEnv.STEP_OP, "action": {"action": "rotate", "angle_deg": 15}})
+    assert parent_conn.recv()["echo"]["angle_deg"] == 15
+    parent_conn.send({"op": StatefulEnv.CLOSE_OP})
+    assert parent_conn.recv() == {}
+    # Reuse the SAME worker loop for episode 2 without exiting!
+    parent_conn.send({"op": StatefulEnv.OPEN_OP, "env_args": {"ep_id": 2}})
+    assert parent_conn.recv()["ep_id"] == 2
+    parent_conn.close()
+    t.join(timeout=5.0)
+    assert not t.is_alive()
+    assert opened_count == [1, 2]
+    assert closed_count == [1, 2]
+
+
+def test_pear_bridge_shell_scripts_syntax_and_patch_format():
+    """All shell scripts pass `bash -n`, patch covers all 5 PEAR hooks, and configs align with v9.8.5b + SAM 2.1."""
+    root = Path(__file__).resolve().parents[1]
+    scripts = [
+        root / "scripts/install_pear_bridge.sh",
+        root / "pear_bridge/recipes/qwen3_5_9b.sh",
+        root / "pear_bridge/recipes/start_ray_4xh100.sh",
+        root / "pear_bridge/recipes/run_phase_a_4xh100.sh",
+        root / "pear_bridge/recipes/run_pear_3d_baseline_4xh100.sh",
+    ]
+    for sh in scripts:
+        assert sh.exists(), f"Missing script {sh}"
+        p = subprocess.run(["bash", "-n", str(sh)], text=True, capture_output=True)
+        assert p.returncode == 0, f"bash -n failed on {sh}: {p.stderr}"
+
+    patch_p = root / "pear_bridge/patches/pear_stateful_hooks.patch"
+    txt = patch_p.read_text()
+    for target in (
+        "a/pear/agent_loop/agent_loop.py",
+        "a/pear/agent_loop/tool_parser.py",
+        "a/pear/envs/tool.py",
+        "a/pear/sim/env.py",
+        "a/pear/sim/server.py",
+    ):
+        assert target in txt
+    for json_p in (root / "pear_bridge/wiggle_libero/configs").glob("*.json"):
+        data = json.loads(json_p.read_text())
+        assert data["env_class"] == "pear.envs.wiggle_libero.env.WiggleLiberoEnv"
+
+    # Verify YAML configs & recipes default to 100% real SAM 2.1 + GPU 3 colocation (12 workers, empirically verified 3.66 GiB/worker) + 8192 cap + 40960 budget
+    for yaml_p in (root / "pear_bridge/wiggle_libero/configs").glob("*.yaml"):
+        ytxt = yaml_p.read_text()
+        assert "mujoco_noisy" not in ytxt
+        assert "sam2" in ytxt and "12" in ytxt
+        assert "max_turn_tokens" in ytxt and "8192" in ytxt
+        assert "40960" in ytxt
+    ray_txt = (root / "pear_bridge/recipes/start_ray_4xh100.sh").read_text()
+    assert "GROUNDER_GPU_MEM_UTIL:-0.40" in ray_txt
+    assert "WIGGLE_SERVERS:-12" in ray_txt
+    phase_a_txt = (root / "pear_bridge/recipes/run_phase_a_4xh100.sh").read_text()
+    assert "WIGGLE_TRACKER_TYPE:-sam2" in phase_a_txt
+    assert "WIGGLE_SAM2_GPUS:-3" in phase_a_txt
+    assert "WIGGLE_MAX_TURN_TOKENS:-8192" in phase_a_txt
+    assert "MAX_RESPONSE:-40960" in phase_a_txt
+    assert "mujoco_noisy" not in phase_a_txt
+
+
+def test_patched_tool_parser_extract_last_json_object():
+    """Verify patched PEAR JsonBlockToolParser handles braces-in-thought, untagged fences, bare JSON & trailing commas."""
+    import re as _re
+
+    root = Path(__file__).resolve().parents[1]
+    patch_txt = (root / "pear_bridge/patches/pear_stateful_hooks.patch").read_text()
+    # Extract the added _extract_last_json_object staticmethod directly from the patch and exec it
+    m = _re.search(
+        r"(\+\s+@staticmethod\n\+\s+def _extract_last_json_object.*?)\n \n",
+        patch_txt,
+        flags=_re.DOTALL,
+    )
+    assert m is not None
+    src_lines = [ln[1:] for ln in m.group(1).splitlines() if ln.startswith("+")]
+    # Dedent 4 spaces so it becomes a top-level function
+    fn_src = "import json, re\n" + "\n".join(
+        ln[4:] if ln.startswith("    ") else ln for ln in src_lines if "@staticmethod" not in ln
+    )
+    ns: dict[str, Any] = {}
+    exec(fn_src, ns)
+    extract = ns["_extract_last_json_object"]
+
+    # 1. Braces inside thought string (would break PEAR's stock non-greedy \{.*?\})
+    s1 = '```json\n{"thought": "align {bowl} -> {plate}", "action": "click", "target": "black bowl"}\n```'
+    assert json.loads(extract(s1))["action"] == "click"
+
+    # 2. Untagged ``` fence
+    s2 = '```\n{"thought": "close now", "action": "gripper", "state": "close"}\n```'
+    assert json.loads(extract(s2)) == {"thought": "close now", "action": "gripper", "state": "close"}
+
+    # 3. Bare JSON with trailing comma
+    s3 = 'Moving arm now.\n{"thought": "finished", "action": "done",}'
+    assert json.loads(extract(s3))["action"] == "done"
+
+    # 4. Multiple fenced blocks -> picks LAST valid block
+    s4 = '```json\n{"action": "click", "target": "old"}\n```\nActually:\n```json\n{"action": "done"}\n```'
+    assert json.loads(extract(s4))["action"] == "done"
+
+    # 5. No JSON -> None
+    assert extract("Still thinking without any json block") is None

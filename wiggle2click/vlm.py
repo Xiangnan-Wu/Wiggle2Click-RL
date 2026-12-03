@@ -119,6 +119,86 @@ General principles:
 """
 
 
+PURE_RL_SYSTEM_PROMPT = (
+    PURE_SYSTEM_PROMPT.rstrip()
+    + """
+
+## RESPONSE FORMAT
+
+End your response with exactly one fenced json block containing the next atomic GUI action, and nothing after it:
+
+```json
+<action>
+```
+
+{environment}## TASK
+
+{instruction}
+"""
+)
+
+
+PURE_RL_DIRECT_COORDS_SYSTEM_PROMPT = """You are a general-purpose Robot-Use Agent operating a robot arm through a 2D Computer-Use GUI.
+Every turn you receive TWO fixed uncalibrated RGB camera images — [VIEW 1] and [VIEW 2] — plus [WRIST VIEW] (close-up eye-in-hand camera looking directly between the two fingers), along with the current gripper TCP cursor coordinates and proprioceptive gripper state (OPEN / CLOSED and finger gap in cm).
+- Visual markers: the green crosshair (TCP) marks the gripper center; L and R dots connected by a green bar mark the two parallel fingers; the yellow dot W connected to TCP by a yellow stem marks the wrist handle (on the wrist/back side of the hand, opposite to the finger pointing direction).
+- You do NOT need 3D coordinates, camera calibration, or Euler angles. Operate the robot strictly through explicit 2D normalized [0..1000] GUI coordinates.
+
+Respond with ONE concise JSON object (inside ```json ... ```) matching ONE of these 5 orthogonal atomic GUI actions:
+1. CLICK (3-DoF free-space TCP translation ONLY, wrist orientation locked):
+   - Move to or above explicit normalized [0..1000] coordinates in both fixed views ("approach": "top" automatically lifts clear along the wrist axis during transit; "approach": "direct" moves straight):
+     {"thought": "...", "action": "click", "view1": [u1, v1], "view2": [u2, v2], "approach": "top", "z_offset_cm": 0}
+   - Translate purely vertically at the current XY position (e.g., lower down onto an object or lift straight up):
+     {"thought": "...", "action": "click", "target": "current", "approach": "direct", "z_offset_cm": -8}
+2. ROTATE (ALL 3-DoF in-place wrist rotation around pinned TCP — Yaw + Roll/Pitch; ZERO translation, NEVER opens or closes the gripper):
+   - Spin wrist YAW by relative degrees (+ CCW, - CW in WRIST VIEW):
+     {"thought": "...", "action": "rotate", "angle_deg": 45}
+   - OR align the green L-R finger bar along a 2D direction [dx, dy] in VIEW 1 (+x right, +y down):
+     {"thought": "...", "action": "rotate", "finger_direction_v1": [0, 1]}
+   - OR tilt wrist ROLL/PITCH by moving yellow handle W toward a 2D direction in VIEW 1 (fingers point opposite to W):
+     {"thought": "...", "action": "rotate", "wrist_direction_v1": [dx, dy]}
+3. DRAG (ONLY for linear contact-tolerant TCP push/pull sweeps along a surface or track — does NOT stop on friction/contact):
+   {"thought": "...", "action": "drag", "start_target": "current", "direction_v1": [dx, dy], "distance_cm": 20}
+4. GRIPPER (the ONLY action that opens or closes the parallel fingers):
+   {"thought": "...", "action": "gripper", "state": "close"}
+5. DONE (declare task complete ONLY after visually confirming the goal state in the latest live images):
+   {"thought": "...", "action": "done"}
+
+## RESPONSE FORMAT
+
+End your response with exactly one fenced json block containing the next atomic GUI action, and nothing after it:
+
+```json
+<action>
+```
+
+{environment}## TASK
+
+{instruction}
+"""
+
+
+def render_cursor_overlay_views(
+    batch: CameraBatch,
+    state: TrackingState,
+    epipolar_line_v2: Optional[tuple[tuple[int, int], tuple[int, int]]] = None,
+    last_click_v1: Optional[np.ndarray] = None,
+    draw_grid: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Render annotated (VIEW 1, VIEW 2) RGB frames separately (zero concatenation/reslicing)."""
+    combined = render_cursor_overlay(
+        batch,
+        state,
+        epipolar_line_v2=epipolar_line_v2,
+        last_click_v1=last_click_v1,
+        draw_grid=draw_grid,
+    )
+    w1 = batch.shape1[1]
+    sep_w = max(0, combined.shape[1] - w1 - batch.shape2[1])
+    im1 = np.ascontiguousarray(combined[:, :w1])
+    im2 = np.ascontiguousarray(combined[:, w1 + sep_w:])
+    return im1, im2
+
+
 def render_cursor_overlay(
     batch: CameraBatch,
     state: TrackingState,
@@ -1183,6 +1263,96 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         self.last_raw_reasoning = saved_reasoning
         self.last_raw_content = last_content
         raise ValueError(f"Failed to parse GUI command ({last_err}); raw_content={last_content[-200:]!r}")
+
+
+class GrounderOnlyBackend(OpenAICompatibleGUIAgent):
+    """Frozen single-view non-thinking Grounder client for RL rollouts (PEAR Planner + Frozen Grounder).
+
+    Exposes `ground_target_dual_view`, `ground_held_object_dual_view`, and `ground_pinch_contacts_closeup`
+    against a dedicated OpenAI-compatible vLLM Grounder server while forbidding `predict()` (which is
+    served by PEAR's trained policy rollout engine).
+    """
+
+    def __init__(
+        self,
+        model: str,
+        base_url: str,
+        api_key: Optional[str] = None,
+        grounding_max_tokens: int = 512,
+        prompt_mode: str = "pure",
+        timeout: float = 60.0,
+        max_retries: int = 2,
+    ):
+        super().__init__(
+            model=model,
+            base_url=base_url,
+            api_key=api_key,
+            temperature=0.0,
+            top_p=1.0,
+            presence_penalty=0.0,
+            repetition_penalty=1.0,
+            max_tokens=grounding_max_tokens,
+            grounding_max_tokens=grounding_max_tokens,
+            enable_thinking=False,
+            grounding_enable_thinking=False,
+            prompt_mode=prompt_mode,
+            timeout=timeout,
+        )
+        self.grounder_max_retries = max(0, int(max_retries))
+
+    def _call_json_single_image(
+        self,
+        img_rgb: np.ndarray,
+        prompt: str,
+        max_tokens: Optional[int] = None,
+    ) -> tuple[Any, str, float]:
+        last_exc: Optional[Exception] = None
+        for attempt in range(self.grounder_max_retries + 1):
+            try:
+                return super()._call_json_single_image(img_rgb, prompt, max_tokens=max_tokens)
+            except ValueError as exc:
+                msg = str(exc)
+                is_transport = any(
+                    tok in msg
+                    for tok in (
+                        "Connection",
+                        "Timeout",
+                        "Timed out",
+                        "timed out",
+                        "502",
+                        "503",
+                        "504",
+                        "ConnectionRefused",
+                        "APIConnectionError",
+                        "APITimeoutError",
+                        "InternalServerError",
+                    )
+                )
+                if not is_transport:
+                    raise
+                last_exc = exc
+                if attempt < self.grounder_max_retries:
+                    time.sleep(0.35 * (attempt + 1))
+                    continue
+                raise ConnectionError(f"Frozen Grounder HTTP error after {attempt + 1} attempts: {exc}") from exc
+            except Exception as exc:
+                last_exc = exc
+                if attempt < self.grounder_max_retries:
+                    time.sleep(0.35 * (attempt + 1))
+                    continue
+                raise ConnectionError(f"Frozen Grounder HTTP error after {attempt + 1} attempts: {exc}") from exc
+        raise ConnectionError(f"Frozen Grounder unreachable: {last_exc}")
+
+    def predict(
+        self,
+        prompt_image: np.ndarray,
+        instruction: str,
+        history: list[str],
+        batch: Optional[CameraBatch] = None,
+        state: Optional[TrackingState] = None,
+        gripper_status: Optional[str] = None,
+    ) -> GUICommand:
+        raise RuntimeError("GrounderOnlyBackend does not run Planner predict(); external RL policy supplies actions.")
 
 
 class AnthropicGUIAgent(BaseGUIAgent):

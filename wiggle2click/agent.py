@@ -136,6 +136,7 @@ class WiggleToClickAgent:
         self._max_open_jaw_m: Optional[float] = None
         self._init_visual_L_f: Optional[float] = None
         self._wrist_axis_3d: np.ndarray = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        self._done_holding_guard_used: bool = False
         self._target_cb: Optional[Callable[[str, Optional[np.ndarray], Optional[dict]], None]] = None
 
     def _current_wrist_axis_3d(self, J_tcp: np.ndarray) -> np.ndarray:
@@ -488,6 +489,8 @@ class WiggleToClickAgent:
     ) -> tuple[np.ndarray, TrackingState]:
         """Step 1: Self-Discover gripper/tool tips (0.2s) + Active Micro-Probe initial Jacobian (0.4s)."""
         self._gripper_cmd_state = "open"
+        self._was_holding = False
+        self._done_holding_guard_used = False
         self._last_pinch_height_m = 0.0
         self._held_height_m = 0.0
         self._last_pinch_diam_m = 0.0
@@ -1749,6 +1752,194 @@ class WiggleToClickAgent:
             None,
         )
 
+    @staticmethod
+    def format_action_summary(cmd: GUICommand) -> str:
+        """Render the concise single-line action summary used in Execution history (shared by eval & RL)."""
+        act_summary = f"{cmd.action}"
+        if cmd.action == "click":
+            if cmd.target:
+                act_summary += f"(target='{cmd.target}', z={cmd.z_offset_cm:+.0f}cm)"
+            else:
+                act_summary += f"(v1={cmd.view1}, v2={cmd.view2}, z={cmd.z_offset_cm:+.0f}cm)"
+        elif cmd.action == "rotate":
+            if cmd.wrist_direction_v1 is not None:
+                act_summary += f"(wrist_dir_v1={cmd.wrist_direction_v1})"
+            elif cmd.end_view1 is not None and cmd.end_view2 is not None:
+                act_summary += f"(end_v1={cmd.end_view1}, end_v2={cmd.end_view2})"
+            elif cmd.angle_deg is not None:
+                act_summary += f"(angle={cmd.angle_deg:+.0f}deg)"
+            elif cmd.direction_v1 is not None:
+                act_summary += f"(finger_dir_v1={cmd.direction_v1})"
+            elif cmd.target:
+                act_summary += f"(target='{cmd.target}')"
+        elif cmd.action == "pinch":
+            if cmd.target:
+                act_summary += f"(target='{cmd.target}', z={cmd.z_offset_cm:+.0f}cm)"
+            else:
+                act_summary += f"(v1={cmd.pinch_view1}, v2={cmd.pinch_view2}, z={cmd.z_offset_cm:+.0f}cm)"
+        elif cmd.action == "drag":
+            if cmd.direction_v1 is not None:
+                act_summary += f"('{cmd.start_target}', dir_v1={cmd.direction_v1}, dist={cmd.distance_cm:.0f}cm, hold={cmd.hold})"
+            elif cmd.start_target or cmd.end_target:
+                act_summary += f"('{cmd.start_target}'->'{cmd.end_target}', hold={cmd.hold}, z={cmd.z_offset_cm:+.0f}cm)"
+            else:
+                act_summary += f"(s1={cmd.start_view1}->e1={cmd.end_view1}, hold={cmd.hold}, z={cmd.z_offset_cm:+.0f}cm)"
+        elif cmd.action == "gripper":
+            act_summary += f"({cmd.gripper_state})"
+        return act_summary
+
+    def format_cursor_and_gripper_text(
+        self,
+        env,
+        batch: CameraBatch,
+        state: Optional[TrackingState] = None,
+        prompt_mode: str = "pure",
+    ) -> str:
+        """Render the exact [0..1000] cursor + yellow handle W + proprioceptive gripper status text block."""
+        st = state if state is not None else self.state
+        lines: list[str] = []
+        if st is not None:
+            tcp4 = st.tcp_pixels()
+            c1 = pixels_to_norm1000(tcp4[0:2], batch.shape1)
+            c2 = pixels_to_norm1000(tcp4[2:4], batch.shape2)
+            lines.append(
+                f"Current gripper TCP cursor: VIEW 1 = [{int(round(c1[0]))}, {int(round(c1[1]))}], "
+                f"VIEW 2 = [{int(round(c2[0]))}, {int(round(c2[1]))}] (in [0..1000])."
+            )
+            if st.pixels.shape[0] == 12:
+                w1 = pixels_to_norm1000(st.pixels[4:6], batch.shape1)
+                w2 = pixels_to_norm1000(st.pixels[10:12], batch.shape2)
+                w_hint = (
+                    "(use rotate with wrist_direction_v1 to tilt/re-orient the gripper in-place around TCP)."
+                    if prompt_mode == "pure"
+                    else "(drag start_target='W' to tilt/re-orient the gripper in 6-DoF around TCP)."
+                )
+                lines.append(
+                    f"Current yellow wrist handle W: VIEW 1 = [{int(round(w1[0]))}, {int(round(w1[1]))}], "
+                    f"VIEW 2 = [{int(round(w2[0]))}, {int(round(w2[1]))}] {w_hint}"
+                )
+        lines.append(f"Current gripper state: {self._gripper_status_str(env)}")
+        return "\n".join(lines)
+
+    def step_turn(
+        self,
+        env,
+        cmd: GUICommand,
+        batch: CameraBatch,
+        turn_idx: int = 0,
+        max_turns: Optional[int] = None,
+    ) -> tuple[
+        ServoOutcome,
+        Optional[tuple[tuple[int, int], tuple[int, int]]],
+        Optional[np.ndarray],
+        bool,
+        Optional[str],
+    ]:
+        """Execute one full multi-turn CUA step (shared by external RL loops such as PEAR StatefulEnv).
+
+        Returns:
+            (outcome, epipolar_line_v2, last_click_v1, episode_done, slip_alert)
+        """
+        assert self.state is not None
+        max_t = int(max_turns if max_turns is not None else self.config.max_vlm_turns)
+
+        cur_holding_before = self._is_holding_object(env)
+        slip_alert: Optional[str] = None
+        if self._was_holding and not cur_holding_before and self._gripper_cmd_state == "close":
+            slip_alert = (
+                "PROPRIOCEPTIVE ALERT: Finger gap dropped to empty — the held object SLIPPED OUT during movement! "
+                "You are NO LONGER holding it. Open the gripper and re-grasp the target object."
+            )
+        self._was_holding = cur_holding_before
+
+        if cmd.action == "done":
+            if (
+                cur_holding_before
+                and (not self._done_holding_guard_used)
+                and (turn_idx < max_t - 1)
+            ):
+                self._done_holding_guard_used = True
+                return (
+                    ServoOutcome(
+                        converged=False,
+                        contact_triggered=False,
+                        steps_taken=0,
+                        final_pixel_error=0.0,
+                        reprobe_count=0,
+                        message=(
+                            "DONE rejected: gripper proprioception shows you are STILL HOLDING an object! "
+                            "If the task requires placing/releasing the object, call gripper 'open' first, "
+                            "verify placement, then call 'done' (or emit 'done' again if holding is intended)."
+                        ),
+                    ),
+                    None,
+                    None,
+                    False,
+                    slip_alert,
+                )
+            return (
+                ServoOutcome(
+                    converged=True,
+                    contact_triggered=False,
+                    steps_taken=0,
+                    final_pixel_error=0.0,
+                    reprobe_count=0,
+                    message="Agent signaled DONE.",
+                ),
+                None,
+                None,
+                True,
+                slip_alert,
+            )
+
+        try:
+            outcome, epipolar_line_v2, last_click_v1 = self.execute_command(env, cmd, batch)
+        except ConnectionError:
+            # Propagate unreachable Grounder transport failures so RL engine can cleanly restart episode
+            raise
+        except Exception as exc:
+            outcome = ServoOutcome(
+                converged=False,
+                contact_triggered=False,
+                steps_taken=0,
+                final_pixel_error=0.0,
+                reprobe_count=0,
+                message=f"Execution/grounding error: {exc}. Try rephrasing target clearly or use explicit coordinates.",
+            )
+            epipolar_line_v2, last_click_v1 = None, None
+
+        if (
+            not np.isfinite(outcome.final_pixel_error)
+            and self.config.mode == "hand_keypoints"
+            and self.config.enable_self_discovery
+        ):
+            if not self._is_holding_object(env):
+                try:
+                    lift_d = np.zeros(self.config.dof, dtype=np.float64)
+                    lift_d[2] = 0.06
+                    env.move_delta(lift_d)
+                    self.initialize(env)
+                    outcome.message += " [Tracker lost visibility -> auto re-anchored hand keypoints!]"
+                except Exception:
+                    pass
+            else:
+                try:
+                    if self._reanchor_while_holding(env):
+                        outcome.message += " [Tracker lost held hand -> hold-safe translation-wiggle re-anchored!]"
+                except Exception:
+                    pass
+
+        self._was_holding = self._is_holding_object(env)
+        if self._gripper_cmd_state == "close" and cur_holding_before and (not self._was_holding) and slip_alert is None:
+            slip_alert = (
+                "PROPRIOCEPTIVE ALERT: Finger gap dropped to empty — the held object SLIPPED OUT during movement! "
+                "You are NO LONGER holding it. Open the gripper and re-grasp the target object."
+            )
+
+        is_ok = bool(env.is_success()) if hasattr(env, "is_success") else False
+        episode_done = bool(self.config.early_stop_on_success and is_ok) or ((turn_idx + 1) >= max_t)
+        return outcome, epipolar_line_v2, last_click_v1, episode_done, slip_alert
+
     def run_episode(
         self,
         env,
@@ -1953,37 +2144,7 @@ class WiggleToClickAgent:
                 if k not in ("raw_text", "raw_reasoning", "grounding_info") and v is not None
             }
 
-            act_summary = f"{cmd.action}"
-            if cmd.action == "click":
-                if cmd.target:
-                    act_summary += f"(target='{cmd.target}', z={cmd.z_offset_cm:+.0f}cm)"
-                else:
-                    act_summary += f"(v1={cmd.view1}, v2={cmd.view2}, z={cmd.z_offset_cm:+.0f}cm)"
-            elif cmd.action == "rotate":
-                if cmd.wrist_direction_v1 is not None:
-                    act_summary += f"(wrist_dir_v1={cmd.wrist_direction_v1})"
-                elif cmd.end_view1 is not None and cmd.end_view2 is not None:
-                    act_summary += f"(end_v1={cmd.end_view1}, end_v2={cmd.end_view2})"
-                elif cmd.angle_deg is not None:
-                    act_summary += f"(angle={cmd.angle_deg:+.0f}deg)"
-                elif cmd.direction_v1 is not None:
-                    act_summary += f"(finger_dir_v1={cmd.direction_v1})"
-                elif cmd.target:
-                    act_summary += f"(target='{cmd.target}')"
-            elif cmd.action == "pinch":
-                if cmd.target:
-                    act_summary += f"(target='{cmd.target}', z={cmd.z_offset_cm:+.0f}cm)"
-                else:
-                    act_summary += f"(v1={cmd.pinch_view1}, v2={cmd.pinch_view2}, z={cmd.z_offset_cm:+.0f}cm)"
-            elif cmd.action == "drag":
-                if cmd.direction_v1 is not None:
-                    act_summary += f"('{cmd.start_target}', dir_v1={cmd.direction_v1}, dist={cmd.distance_cm:.0f}cm, hold={cmd.hold})"
-                elif cmd.start_target or cmd.end_target:
-                    act_summary += f"('{cmd.start_target}'->'{cmd.end_target}', hold={cmd.hold}, z={cmd.z_offset_cm:+.0f}cm)"
-                else:
-                    act_summary += f"(s1={cmd.start_view1}->e1={cmd.end_view1}, hold={cmd.hold}, z={cmd.z_offset_cm:+.0f}cm)"
-            elif cmd.action == "gripper":
-                act_summary += f"({cmd.gripper_state})"
+            act_summary = self.format_action_summary(cmd)
             log.history.append(f"Turn {turn + 1} [{act_summary}]: {outcome.message}")
 
             g_info = cmd.grounding_info

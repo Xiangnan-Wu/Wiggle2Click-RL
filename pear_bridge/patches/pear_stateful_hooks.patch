@@ -1,0 +1,231 @@
+diff --git a/pear/agent_loop/agent_loop.py b/pear/agent_loop/agent_loop.py
+index eef623b..ec14488 100644
+--- a/pear/agent_loop/agent_loop.py
++++ b/pear/agent_loop/agent_loop.py
+@@ -128,6 +128,9 @@ class PearAgentLoop(ToolAgentLoop):
+         # generated, 0 for injected); _resume_generating left room in it, so the turn gets at least one token. A turn
+         # may use all of the episode's remaining budget: there is no cap per turn
+         max_tokens = self.response_budget - len(agent_data.response_mask)
++        max_turn_tokens = self.tool.config.get("max_turn_tokens")
++        if max_turn_tokens is not None:
++            max_tokens = min(max_tokens, int(max_turn_tokens))
+         await super()._handle_generating_state(
+             agent_data, {**sampling_params, "max_tokens": max_tokens}, ignore_termination
+         )
+diff --git a/pear/agent_loop/tool_parser.py b/pear/agent_loop/tool_parser.py
+index f7c7ffa..351a038 100644
+--- a/pear/agent_loop/tool_parser.py
++++ b/pear/agent_loop/tool_parser.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ import json
++import re
+ 
+ from pear.agent_loop.protocol import JsonBlockProtocol
+ from verl.experimental.agent_loop.tool_parser import FunctionCall, ToolParser
+@@ -34,17 +35,55 @@ class JsonBlockToolParser(ToolParser):
+         text = await get_event_loop().run_in_executor(None, self.tokenizer.decode, responses_ids)
+         answer = text.rpartition(self.THINK_END)[2] if self.THINK_END else text
+         blocks = JsonBlockProtocol.JSON_BLOCK_PATTERN.findall(answer)
++        if blocks:
++            try:
++                parsed = json.loads(blocks[-1])
++                if isinstance(parsed, dict):
++                    return text, [FunctionCall(name=tools[0].function.name, arguments=blocks[-1])]
++            except json.JSONDecodeError:
++                pass
++
++        # Fallback: handle braces inside string values (e.g. thought), untagged ``` fences, bare JSON, or trailing commas
++        extracted = self._extract_last_json_object(answer)
++        if extracted is not None:
++            return text, [FunctionCall(name=tools[0].function.name, arguments=extracted)]
++
+         if not blocks:
+             raise NoToolCall("no ```json block found", text, answer)
+-
+         try:
+-            json.loads(blocks[-1])  # the call carries the block's text: here it only has to parse
++            json.loads(blocks[-1])
+         except json.JSONDecodeError as exc:
+             raise NoToolCall(
+                 f"the ```json block is not valid JSON ({exc.msg} at line {exc.lineno})", text, answer
+             ) from None
++        raise NoToolCall("no valid JSON object found", text, answer)
+ 
+-        return text, [FunctionCall(name=tools[0].function.name, arguments=blocks[-1])]
++    @staticmethod
++    def _extract_last_json_object(answer: str) -> str | None:
++        """Extract the last valid JSON object dict from ``answer`` (tolerant to ``` fences and trailing commas)."""
++        decoder = json.JSONDecoder()
++        candidates: list[str] = []
++        for m in reversed(list(re.finditer(r"```(?:json)?\s*(.*?)```", answer, flags=re.DOTALL))):
++            candidates.append(m.group(1).strip())
++        candidates.append(answer)
++        for blob in candidates:
++            cleaned = re.sub(r",\s*([\}\]])", r"\1", blob)
++            best: str | None = None
++            idx = 0
++            while True:
++                pos = cleaned.find("{", idx)
++                if pos < 0:
++                    break
++                try:
++                    obj, end = decoder.raw_decode(cleaned, pos)
++                    if isinstance(obj, dict):
++                        best = cleaned[pos:end]
++                    idx = end
++                except json.JSONDecodeError:
++                    idx = pos + 1
++            if best is not None:
++                return best
++        return None
+ 
+ 
+ class NoToolCall(ValueError):
+diff --git a/pear/envs/tool.py b/pear/envs/tool.py
+index 9ec2691..d1587e0 100644
+--- a/pear/envs/tool.py
++++ b/pear/envs/tool.py
+@@ -70,15 +70,16 @@ class EnvironmentTool(BaseTool):
+ 
+     def system_prompt(self, result: EnvResult) -> str:
+         """Returns the episode's system prompt, from the result of its initial observation."""
++        template = getattr(self.env_class, "SYSTEM_PROMPT_TEMPLATE", None) or self.SYSTEM_PROMPT_TEMPLATE
+         return JsonBlockProtocol.system_prompt(
+-            self.SYSTEM_PROMPT_TEMPLATE, self.env_class.environment_prompt(result), result["instruction"]
++            template, self.env_class.environment_prompt(result), result["instruction"]
+         )
+ 
+     async def step(self, episode: Episode, action: Any) -> tuple[list[dict[str, Any]] | None, EnvResult]:
+         """Carries out the answer's ``action`` in ``episode`` and returns the next user turn's content (None once the
+         episode ended) with the result; raises InvalidAction for a json block that is no action."""
+         steps_before, start_time = len(episode.actions), time.monotonic()
+-        JsonBlockProtocol.check_action(action, self.env_class.SCHEMA)
++        self.env_class.validate_action(action)
+         result = await self.client.step(episode.uid, action)
+         self._log_call(episode, steps_before, action, result, time.monotonic() - start_time)
+ 
+@@ -112,16 +113,5 @@ class EnvironmentTool(BaseTool):
+         append_line(self.log_path, json.dumps(record))
+ 
+     def _observation(self, result: EnvResult) -> list[dict[str, Any]] | None:
+-        """Returns the content of the user turn for one result (None once the episode ended): the parts' quantities
+-        and the reminder, then "[camera]" and the frame per camera."""
+-        if result["images"] is None:
+-            return None
+-
+-        text = JsonBlockProtocol.turn_text(result["state"], self.REMINDER)
+-        blocks: list[dict[str, Any]] = [{"type": "text", "text": text}]
+-
+-        for name, image in zip(self.env_class.CAMERAS, result["images"]):
+-            blocks.append({"type": "text", "text": f"[{name}]"})
+-            blocks.append({"type": "image", "image": image})
+-
+-        return blocks
++        """Returns the content of the user turn for one result (None once the episode ended)."""
++        return self.env_class.format_observation(result, self.REMINDER)
+diff --git a/pear/sim/env.py b/pear/sim/env.py
+index 5017874..d09bf7d 100644
+--- a/pear/sim/env.py
++++ b/pear/sim/env.py
+@@ -29,6 +29,7 @@ class BaseEnv(ABC):
+     SCHEMA: dict[str, tuple[str, ...]]  # the parts and the quantities an action sets
+     CAMERAS: tuple[str, ...]  # the frames' names, in the order of a result's images
+     ENVIRONMENT_PROMPT: str  # the facts the protocol leaves out, in the family's words; empty: no ENVIRONMENT section
++    SYSTEM_PROMPT_TEMPLATE: str | None = None  # optional per-family system prompt template (None: PEAR default)
+     LOG_KEYS: tuple[str, ...] = ()  # the keys of its results the call log records besides the protocol's
+ 
+     @classmethod
+@@ -72,6 +73,31 @@ class BaseEnv(ABC):
+         """Returns the family's facts for the episode of ``result``."""
+         return cls.ENVIRONMENT_PROMPT
+ 
++    @classmethod
++    def validate_action(cls, action: Any) -> None:
++        """Validates ``action`` before stepping the simulator; raises InvalidAction on schema mismatch."""
++        from pear.agent_loop.protocol import JsonBlockProtocol
++
++        JsonBlockProtocol.check_action(action, cls.SCHEMA)
++
++    @classmethod
++    def format_turn_text(cls, result: EnvResult, reminder: str) -> str:
++        """Returns the text block of the next user turn for ``result``."""
++        from pear.agent_loop.protocol import JsonBlockProtocol
++
++        return JsonBlockProtocol.turn_text(result["state"], reminder)
++
++    @classmethod
++    def format_observation(cls, result: EnvResult, reminder: str) -> list[dict[str, Any]] | None:
++        """Returns the content blocks of the next user turn for ``result`` (None once the episode ended)."""
++        if result["images"] is None:
++            return None
++        blocks: list[dict[str, Any]] = [{"type": "text", "text": cls.format_turn_text(result, reminder)}]
++        for name, image in zip(cls.CAMERAS, result["images"]):
++            blocks.append({"type": "text", "text": f"[{name}]"})
++            blocks.append({"type": "image", "image": image})
++        return blocks
++
+ 
+ class StatelessEnv(BaseEnv):
+     """The base of an env whose process keeps nothing of an episode between calls: each call rebuilds the episode from
+@@ -116,7 +142,11 @@ class StatefulEnv(BaseEnv):
+     # reply holds nothing of it
+     OPEN_OP = "open"
+     STEP_OP = "step"
++    CLOSE_OP = "close"
+     WARM_UP_OP = "warm"
++    # when True, Server.close sends CLOSE_OP and returns the warm process to IDLE instead of respawning it per episode
++    REUSE_PROCESS: bool = False
++    CLOSE_TIMEOUT_S: float = 30.0
+     # how long an open and a step may take before the server kills the process and the episode is lost (the wait for an
+     # idle process does not count)
+     OPEN_TIMEOUT_S: float
+@@ -151,7 +181,15 @@ class StatefulEnv(BaseEnv):
+                 try:
+                     if request["op"] == cls.STEP_OP:
+                         reply = env.step(request["action"])
++                    elif request["op"] == cls.CLOSE_OP:
++                        if env is not None:
++                            env.close()
++                            env = None
++                        reply = {}
+                     else:  # open or warm up
++                        if env is not None:
++                            env.close()
++                            env = None
+                         env = cls(**request["env_args"])
+                         result = env.open()
+                         reply = result if request["op"] == cls.OPEN_OP else {}
+diff --git a/pear/sim/server.py b/pear/sim/server.py
+index ed90186..4f171b7 100644
+--- a/pear/sim/server.py
++++ b/pear/sim/server.py
+@@ -109,10 +109,24 @@ class Server:
+         return await self._call(index, {"op": StatefulEnv.STEP_OP, "action": action}, self.env_class.STEP_TIMEOUT_S)
+ 
+     async def close(self, uid: str) -> None:
+-        """Ends the episode ``uid``: its process closes it and exits, and its daemon starts it again."""
++        """Ends the episode ``uid``: closes cleanly in-place when REUSE_PROCESS is True, else restarts the process."""
+         index = self._index(uid)
+-        if index is not None:  # (not when the episode was lost with its process)
+-            self._restart(index)
++        if index is None:  # (not when the episode was lost with its process)
++            return
++        if getattr(self.env_class, "REUSE_PROCESS", False):
++            try:
++                await self._call(
++                    index,
++                    {"op": StatefulEnv.CLOSE_OP},
++                    float(getattr(self.env_class, "CLOSE_TIMEOUT_S", 30.0)),
++                )
++                with self.state_condition:
++                    self.episode_uids[index] = None
++                self._release(index)
++                return
++            except EpisodeLost:
++                return
++        self._restart(index)
+ 
+     def _daemon(self, index: int, first_start: Future) -> None:
+         """Keeps process ``index`` running for the server's life and resolves ``first_start`` with the outcome of its
