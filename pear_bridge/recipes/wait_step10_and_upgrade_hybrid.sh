@@ -79,7 +79,7 @@ setsid nohup "$PY" "$MGR" \
   --rollout-gpu-mem-util 0.38 \
   --hybrid-engine \
   --hybrid-gpu-mem-util 0.68 \
-  --ray-gpus 5,6,7 \
+  --ray-gpus 6,7,5 \
   </dev/null >> "$BASE_RUN/manager.log" 2>&1 &
 NEW_MGR_PID=$!
 echo "$NEW_MGR_PID" > "$BASE_RUN/manager.pid"

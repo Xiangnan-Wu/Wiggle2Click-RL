@@ -131,9 +131,10 @@ def restart_ray_head(cfg: dict[str, str], log_dir: Path) -> None:
 
 
 def build_hybrid_hydra_args(cfg: dict[str, str]) -> list[str]:
+    base = [f"trainer.max_actor_ckpt_to_keep={cfg.get('MAX_CKPT_TO_KEEP', '1')}"]
     if cfg.get("HYBRID_ENGINE", "0") != "1":
-        return []
-    return [
+        return base
+    return base + [
         "actor_rollout_ref.hybrid_engine=True",
         "trainer.v1.separate_async.hybrid_rollout.enable_switch=True",
         "actor_rollout_ref.rollout.enable_sleep_mode=True",
