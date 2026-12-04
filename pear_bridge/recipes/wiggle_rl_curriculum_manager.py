@@ -41,6 +41,7 @@ CSV_FIELDS = [
     "step",
     "stage",
     "overall_step",
+    "overall_macro",
     "overall_samples",
     "overall_groups",
     "avg_at_n",
@@ -48,18 +49,22 @@ CSV_FIELDS = [
     "one_rate",
     "libero_spatial_step",
     "libero_spatial_rolling",
+    "libero_spatial_macro",
     "libero_spatial_groups",
     "libero_spatial_samples",
     "libero_object_step",
     "libero_object_rolling",
+    "libero_object_macro",
     "libero_object_groups",
     "libero_object_samples",
     "libero_goal_step",
     "libero_goal_rolling",
+    "libero_goal_macro",
     "libero_goal_groups",
     "libero_goal_samples",
     "libero_10_step",
     "libero_10_rolling",
+    "libero_10_macro",
     "libero_10_groups",
     "libero_10_samples",
 ]
@@ -175,6 +180,14 @@ def launch_pear_stage(
         "SAM2_CHECKPOINT": cfg["SAM2_CHECKPOINT"],
         "WIGGLE_GROUNDER_URL": cfg["WIGGLE_GROUNDER_URL"],
         "WIGGLE_GROUNDER_MODEL": cfg["WIGGLE_GROUNDER_MODEL"],
+        "WIGGLE_GROUNDER_TEMPERATURE": cfg.get("WIGGLE_GROUNDER_TEMPERATURE", "0.0"),
+        "WIGGLE_ADAPTIVE_SAMPLING": cfg.get("WIGGLE_ADAPTIVE_SAMPLING", "0"),
+        "WIGGLE_ADAPTIVE_ALPHA": cfg.get("WIGGLE_ADAPTIVE_ALPHA", "0.5"),
+        "WIGGLE_ADAPTIVE_BETA": cfg.get("WIGGLE_ADAPTIVE_BETA", "1.5"),
+        "WIGGLE_ADAPTIVE_FLOOR": cfg.get("WIGGLE_ADAPTIVE_FLOOR", "0.06"),
+        "WIGGLE_ADAPTIVE_WINDOW": cfg.get("WIGGLE_ADAPTIVE_WINDOW", "8"),
+        "WIGGLE_ADAPTIVE_WARMUP_GROUPS": cfg.get("WIGGLE_ADAPTIVE_WARMUP_GROUPS", "2"),
+        "WIGGLE_ADAPTIVE_INIT_STATS": cfg.get("WIGGLE_ADAPTIVE_INIT_STATS", ""),
         "WIGGLE_SAM2_GPUS": cfg["WIGGLE_SAM2_GPUS"],
         "WIGGLE_SESSION_CAP": cfg["WIGGLE_SESSION_CAP"],
         "SESSIONS_PER_REPLICA": cfg["WIGGLE_SESSION_CAP"],
@@ -275,6 +288,7 @@ def parse_metrics_rows(stage_dir: Path, stage_idx: int) -> list[dict[str, Any]]:
                         "step": step_i,
                         "stage": stage_idx,
                         "overall_step": data.get("training/suite_success/overall", data.get("training/filter_groups/avg@n")),
+                        "overall_macro": data.get("training/suite_macro_success/overall"),
                         "overall_samples": data.get("training/suite_samples/overall"),
                         "overall_groups": data.get("training/suite_groups/overall"),
                         "avg_at_n": data.get("training/filter_groups/avg@n"),
@@ -284,6 +298,7 @@ def parse_metrics_rows(stage_dir: Path, stage_idx: int) -> list[dict[str, Any]]:
                     for s in SUITES_ALL:
                         row[f"{s}_step"] = data.get(f"training/suite_success/{s}")
                         row[f"{s}_rolling"] = data.get(f"training/suite_success_rolling/{s}")
+                        row[f"{s}_macro"] = data.get(f"training/suite_macro_success/{s}")
                         row[f"{s}_groups"] = data.get(f"training/suite_groups/{s}")
                         row[f"{s}_samples"] = data.get(f"training/suite_samples/{s}")
                         row[f"{s}_cum_groups"] = data.get(f"training/suite_groups_cumulative/{s}")
@@ -417,7 +432,14 @@ def main() -> int:
     ap.add_argument("--hybrid-engine", action="store_true")
     ap.add_argument("--hybrid-gpu-mem-util", default="0.68")
     ap.add_argument("--ray-gpus", default="5,6,7")
-    ap.add_argument("--grounder-temperature", default="1.0")
+    ap.add_argument("--grounder-temperature", default="0.0")
+    ap.add_argument("--adaptive-sampling", action="store_true")
+    ap.add_argument("--adaptive-alpha", default="0.5")
+    ap.add_argument("--adaptive-beta", default="1.5")
+    ap.add_argument("--adaptive-floor", default="0.06")
+    ap.add_argument("--adaptive-window", default="8")
+    ap.add_argument("--adaptive-warmup-groups", default="2")
+    ap.add_argument("--adaptive-init-stats", default="")
     args = ap.parse_args()
 
     base_run = Path(args.base_run).resolve()
@@ -439,6 +461,13 @@ def main() -> int:
         "WIGGLE_GROUNDER_URL": "http://127.0.0.1:18022/v1",
         "WIGGLE_GROUNDER_MODEL": "qwen35-9b",
         "WIGGLE_GROUNDER_TEMPERATURE": args.grounder_temperature,
+        "WIGGLE_ADAPTIVE_SAMPLING": "1" if args.adaptive_sampling else "0",
+        "WIGGLE_ADAPTIVE_ALPHA": args.adaptive_alpha,
+        "WIGGLE_ADAPTIVE_BETA": args.adaptive_beta,
+        "WIGGLE_ADAPTIVE_FLOOR": args.adaptive_floor,
+        "WIGGLE_ADAPTIVE_WINDOW": args.adaptive_window,
+        "WIGGLE_ADAPTIVE_WARMUP_GROUPS": args.adaptive_warmup_groups,
+        "WIGGLE_ADAPTIVE_INIT_STATS": args.adaptive_init_stats,
         "GROUNDER_PORT": "18022",
         "WIGGLE_SAM2_GPUS": args.sam2_gpus,
         "WIGGLE_SESSION_CAP": session_cap,
@@ -524,6 +553,7 @@ def main() -> int:
             "stage": stage,
             "stage1_subdir": args.stage1_subdir,
             "hybrid_engine": bool(args.hybrid_engine),
+            "adaptive_sampling": bool(args.adaptive_sampling),
             "session_cap": int(session_cap),
             "active_pid": active_proc.pid,
             "active_alive": active_proc.poll() is None,
@@ -534,18 +564,22 @@ def main() -> int:
             "promotion_step": promotion_step,
             "promotion_ckpt": promotion_ckpt,
             "latest_rolling": {s: latest.get(f"{s}_rolling") for s in SUITES_ALL},
+            "latest_macro": {s: latest.get(f"{s}_macro") for s in SUITES_ALL},
             "latest_cum_groups": {s: latest.get(f"{s}_cum_groups") for s in SUITES_ALL},
             "latest_overall_step": latest.get("overall_step"),
+            "latest_overall_macro": latest.get("overall_macro"),
             "latest_overall_samples": latest.get("overall_samples"),
         }
         status_path.write_text(json.dumps(status_doc, indent=2) + "\n")
 
-        # Check Stage 1 -> Stage 2 promotion rule (evaluated strictly on active Stage 1 rows)
+        # Check Stage 1 -> Stage 2 promotion rule (use unbiased macro rate under adaptive sampling when present)
         if stage == 1 and latest_stage1:
             if promotion_armed_step is None:
                 all_ready = True
                 for s in SUITES_STAGE1:
-                    r_val = latest_stage1.get(f"{s}_rolling")
+                    r_val = latest_stage1.get(f"{s}_macro") if args.adaptive_sampling else None
+                    if r_val is None:
+                        r_val = latest_stage1.get(f"{s}_rolling")
                     g_cnt = latest_stage1.get(f"{s}_cum_groups") or 0
                     if r_val is None or r_val < args.threshold or g_cnt < args.min_groups_per_suite:
                         all_ready = False
@@ -554,7 +588,10 @@ def main() -> int:
                     promotion_armed_step = int(latest_stage1["step"])
                     log(
                         f"PROMOTION ARMED at step {promotion_armed_step}! All 3 Stage-1 suites >= {args.threshold*100:.0f}%: "
-                        + ", ".join(f"{s}={latest_stage1[f'{s}_rolling']*100:.1f}%" for s in SUITES_STAGE1)
+                        + ", ".join(
+                            f"{s}={(latest_stage1.get(f'{s}_macro') if (args.adaptive_sampling and latest_stage1.get(f'{s}_macro') is not None) else latest_stage1[f'{s}_rolling'])*100:.1f}%"
+                            for s in SUITES_STAGE1
+                        )
                         + ". Waiting for next completed checkpoint..."
                     )
 
