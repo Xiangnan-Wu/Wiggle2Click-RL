@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 """Detached server-side PEAR Phase A GRPO curriculum supervisor & 4-suite curve plotter.
 
+Supports both standalone mode and hybrid_engine=True (3x vLLM across GPUs 5,6,7 + 16 concurrent SAM 2.1
+workers across GPUs 4 & 5 = 2 full N=8 groups in flight simultaneously, preserving WIGGLE_MAX_TURN_TOKENS=8192).
+
 Workflow:
   1. Ensures Frozen Grounder is healthy and Ray head (RAY_GPUS=5,6,7) is running.
   2. Launches Stage 1 GRPO on `libero_gso_all.json` (libero_spatial + libero_object + libero_goal)
-     with all 10 verified ResearchBoost-Agent (2.077x) rollout engine optimizations enabled.
+     with verified ResearchBoost-Agent rollout engine optimizations enabled (optionally resuming from
+     `--resume-from` into `--stage1-subdir`, while merging any prior `stage1/metrics_*.jsonl` into the
+     unified 4-suite curve!).
   3. On every training step (dynamically for any batch_size and rollout.n, covering all judged rollout
      samples before filter_groups eviction), writes unified `suite_success_curve.csv`,
      `suite_success_curve.jsonl`, `curriculum_status.json`, and redraws `suite_success_curve.png`.
@@ -87,7 +92,11 @@ def ray_is_up(verl_env: str) -> bool:
 def restart_ray_head(cfg: dict[str, str], log_dir: Path) -> None:
     verl_env = cfg["WORK_DIR"] + "/envs/verl"
     ray_bin = os.path.join(verl_env, "bin", "ray")
-    log("Stopping any prior Ray instance and starting clean Ray head on GPUs " + cfg["RAY_GPUS"])
+    log(
+        "Stopping any prior Ray instance and starting clean Ray head on GPUs "
+        + cfg["RAY_GPUS"]
+        + f" (wiggle_libero={cfg['WIGGLE_SESSION_CAP']})"
+    )
     subprocess.run([ray_bin, "stop", "--force"], capture_output=True, text=True, timeout=30)
     time.sleep(3)
 
@@ -121,6 +130,19 @@ def restart_ray_head(cfg: dict[str, str], log_dir: Path) -> None:
     raise RuntimeError("Ray head failed to start within 80s; check ray_head.log")
 
 
+def build_hybrid_hydra_args(cfg: dict[str, str]) -> list[str]:
+    if cfg.get("HYBRID_ENGINE", "0") != "1":
+        return []
+    return [
+        "actor_rollout_ref.hybrid_engine=True",
+        "trainer.v1.separate_async.hybrid_rollout.enable_switch=True",
+        "actor_rollout_ref.rollout.enable_sleep_mode=True",
+        "actor_rollout_ref.rollout.free_cache_engine=True",
+        "actor_rollout_ref.actor.fsdp_config.param_offload=True",
+        f"actor_rollout_ref.rollout.gpu_memory_utilization={cfg['HYBRID_GPU_MEM_UTIL']}",
+    ]
+
+
 def launch_pear_stage(
     stage_name: str,
     stage_run_dir: Path,
@@ -131,6 +153,14 @@ def launch_pear_stage(
     stage_run_dir.mkdir(parents=True, exist_ok=True)
     Path(cfg["WORK_DIR"], "cache", "inductor").mkdir(parents=True, exist_ok=True)
     Path(cfg["WORK_DIR"], "cache", "triton").mkdir(parents=True, exist_ok=True)
+    # Reset deterministic round-robin counter inside fresh sim/ dir so worker->GPU split is exact
+    rr_file = stage_run_dir / "sim" / ".sam2_gpu_rr"
+    if rr_file.exists():
+        try:
+            rr_file.unlink()
+        except OSError:
+            pass
+
     env = os.environ.copy()
     env.update({
         "PEAR_ROOT": cfg["PEAR_ROOT"],
@@ -156,14 +186,14 @@ def launch_pear_stage(
         "STEPS": cfg["STEPS"],
         "EPOCHS": cfg["EPOCHS"],
         "SAVE_FREQ": cfg["SAVE_FREQ"],
-        # All 10 verified ResearchBoost-Agent optimizations (2.077x, Tier N1)
+        # Verified ResearchBoost-Agent optimizations (2.077x with CUDAGRAPH=1, 2.06x with CUDAGRAPH=0)
         "WIGGLE_SKIP_UNUSED_CAM_OBS": "1",
         "WIGGLE_SAM2_BF16_CACHE": "1",
         "WIGGLE_SAM2_BATCH_COMPILE_ENC": "1",
         "WIGGLE_SAM2_CUDNN_SDPA": "1",
         "WIGGLE_SAM2_BATCH_TRACK": "1",
         "WIGGLE_REUSE_MUJOCO_ENV": "1",
-        "WIGGLE_SAM2_CUDAGRAPH_ENC": "1",
+        "WIGGLE_SAM2_CUDAGRAPH_ENC": cfg.get("WIGGLE_SAM2_CUDAGRAPH_ENC", "1"),
         "WIGGLE_SAM2_FAST_MEM_ATTN": "1",
         "WIGGLE_SAM2_FAST_MEM_KV": "1",
         "WIGGLE_FAST_MUJOCO_STEP": "1",
@@ -171,11 +201,18 @@ def launch_pear_stage(
         "TRITON_CACHE_DIR": cfg["WORK_DIR"] + "/cache/triton",
     })
     cmd = ["bash", f"{cfg['WIGGLE2CLICK_ROOT']}/pear_bridge/recipes/run_phase_a_4xh100.sh"]
+    hydra_args = build_hybrid_hydra_args(cfg)
     if extra_hydra_args:
-        cmd.extend(extra_hydra_args)
+        hydra_args.extend(extra_hydra_args)
+    cmd.extend(hydra_args)
 
     launcher_log = open(stage_run_dir / "launcher.log", "ab")
-    log(f"Launching {stage_name}: episodes={episodes_json} run={stage_run_dir} extra={extra_hydra_args or []}")
+    log(
+        f"Launching {stage_name}: episodes={episodes_json} run={stage_run_dir} "
+        f"hybrid={cfg.get('HYBRID_ENGINE','0')} session_cap={cfg['WIGGLE_SESSION_CAP']} "
+        f"sam2_gpus={cfg['WIGGLE_SAM2_GPUS']} cudagraph={cfg.get('WIGGLE_SAM2_CUDAGRAPH_ENC','1')} "
+        f"extra={hydra_args}"
+    )
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,
@@ -215,6 +252,8 @@ def stop_process_group(proc: subprocess.Popen, label: str) -> None:
 
 def parse_metrics_rows(stage_dir: Path, stage_idx: int) -> list[dict[str, Any]]:
     rows_by_step: dict[int, dict[str, Any]] = {}
+    if not stage_dir.is_dir():
+        return []
     for mf in sorted(glob.glob(str(stage_dir / "metrics_*.jsonl"))):
         try:
             with open(mf, "r", encoding="utf-8") as f:
@@ -299,7 +338,6 @@ def write_curve_artifacts(
 
         fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(11, 8.2), sharex=True, gridspec_kw={"height_ratios": [2.2, 1.3]})
 
-        # Top panel: Rolling per-suite success rates + overall step avg
         for s in SUITES_ALL:
             xs = [r["step"] for r in all_rows if r.get(f"{s}_rolling") is not None]
             ys = [r[f"{s}_rolling"] * 100.0 for r in all_rows if r.get(f"{s}_rolling") is not None]
@@ -321,7 +359,6 @@ def write_curve_artifacts(
         ax1.legend(loc="upper left", fontsize=8.5, ncol=2)
         ax1.set_title("Wiggle-to-Click x PEAR GRPO: LIBERO 4-Suite Rollout Success Rate (All Samples Pre-Update)")
 
-        # Bottom panel: Raw per-step suite points + sample count annotation
         for s in SUITES_ALL:
             xs = [r["step"] for r in all_rows if r.get(f"{s}_step") is not None]
             ys = [r[f"{s}_step"] * 100.0 for r in all_rows if r.get(f"{s}_step") is not None]
@@ -363,22 +400,30 @@ def find_ready_checkpoint(stage_dir: Path, min_step: int) -> tuple[int, Path] | 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--base-run", required=True)
+    ap.add_argument("--stage1-subdir", default="stage1")
+    ap.add_argument("--resume-from", default="")
     ap.add_argument("--threshold", type=float, default=0.60)
     ap.add_argument("--min-groups-per-suite", type=int, default=6)
     ap.add_argument("--poll-seconds", type=int, default=15)
     ap.add_argument("--batch", default="8")
     ap.add_argument("--rollout-n", default="8")
+    ap.add_argument("--session-cap", default="")
     ap.add_argument("--save-freq", default="5")
     ap.add_argument("--steps", default="500")
     ap.add_argument("--sam2-gpus", default="4,4,4,5")
+    ap.add_argument("--cudagraph-enc", default="1")
     ap.add_argument("--rollout-gpu-mem-util", default="0.68")
+    ap.add_argument("--hybrid-engine", action="store_true")
+    ap.add_argument("--hybrid-gpu-mem-util", default="0.68")
     ap.add_argument("--ray-gpus", default="5,6,7")
     args = ap.parse_args()
 
     base_run = Path(args.base_run).resolve()
     base_run.mkdir(parents=True, exist_ok=True)
-    stage1_dir = base_run / "stage1"
+    stage1_orig_dir = base_run / "stage1"
+    stage1_dir = base_run / args.stage1_subdir
     stage2_dir = base_run / "stage2"
+    session_cap = args.session_cap or args.rollout_n
 
     cfg = {
         "PEAR_ROOT": "/DATA/wxn/code/pear",
@@ -393,8 +438,11 @@ def main() -> int:
         "WIGGLE_GROUNDER_MODEL": "qwen35-9b",
         "GROUNDER_PORT": "18022",
         "WIGGLE_SAM2_GPUS": args.sam2_gpus,
-        "WIGGLE_SESSION_CAP": args.rollout_n,
+        "WIGGLE_SESSION_CAP": session_cap,
+        "WIGGLE_SAM2_CUDAGRAPH_ENC": args.cudagraph_enc,
         "ROLLOUT_GPU_MEM_UTIL": args.rollout_gpu_mem_util,
+        "HYBRID_ENGINE": "1" if args.hybrid_engine else "0",
+        "HYBRID_GPU_MEM_UTIL": args.hybrid_gpu_mem_util,
         "WIGGLE_EXTRA_PYTHONPATH": "/DATA/wxn/code/LIBERO:/DATA/wxn/code/sam2_pylib",
         "VAL_EPISODES": "/DATA/wxn/code/pear/pear/envs/wiggle_libero/configs/libero_goal_val.json",
         "BATCH": args.batch,
@@ -414,7 +462,19 @@ def main() -> int:
     log(f"Frozen Grounder healthy at {cfg['WIGGLE_GROUNDER_URL']}.")
 
     restart_ray_head(cfg, base_run)
-    stage1_proc = launch_pear_stage("Stage 1 (spatial+object+goal)", stage1_dir, ep_stage1, cfg)
+    stage1_extra: list[str] = []
+    if args.resume_from:
+        stage1_extra = [
+            "trainer.resume_mode=resume_path",
+            f"trainer.resume_from_path={args.resume_from}",
+        ]
+    stage1_proc = launch_pear_stage(
+        f"Stage 1 ({args.stage1_subdir}: spatial+object+goal)",
+        stage1_dir,
+        ep_stage1,
+        cfg,
+        extra_hydra_args=stage1_extra,
+    )
 
     status_path = base_run / "curriculum_status.json"
     stage = 1
@@ -425,10 +485,13 @@ def main() -> int:
     last_row_count = -1
 
     while True:
+        # Merge history from original stage1 (if distinct) + current stage1_dir + stage2
+        rows_hist = parse_metrics_rows(stage1_orig_dir, 1) if stage1_dir != stage1_orig_dir else []
         rows1 = parse_metrics_rows(stage1_dir, 1)
         rows2 = parse_metrics_rows(stage2_dir, 2) if stage == 2 else []
-        # Deduplicate by step, Stage 2 supersedes Stage 1 at/after promotion
         merged_map: dict[int, dict[str, Any]] = {}
+        for r in rows_hist:
+            merged_map[r["step"]] = r
         for r in rows1:
             merged_map[r["step"]] = r
         for r in rows2:
@@ -446,14 +509,19 @@ def main() -> int:
                     if lr.get(f"{s}_rolling") is not None
                 )
                 log(
-                    f"Step {lr['step']} (stage {stage}): overall_step={(lr.get('overall_step') or 0)*100:.1f}% "
+                    f"Step {lr['step']} (stage {stage}, hybrid={cfg['HYBRID_ENGINE']}): "
+                    f"overall_step={(lr.get('overall_step') or 0)*100:.1f}% "
                     f"({int(lr.get('overall_samples') or 0)} samples) | rolling: {rates_str}"
                 )
 
         latest = all_rows[-1] if all_rows else {}
+        latest_stage1 = rows1[-1] if rows1 else {}
         status_doc = {
             "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             "stage": stage,
+            "stage1_subdir": args.stage1_subdir,
+            "hybrid_engine": bool(args.hybrid_engine),
+            "session_cap": int(session_cap),
             "active_pid": active_proc.pid,
             "active_alive": active_proc.poll() is None,
             "current_step": latest.get("step", 0),
@@ -469,21 +537,21 @@ def main() -> int:
         }
         status_path.write_text(json.dumps(status_doc, indent=2) + "\n")
 
-        # Check Stage 1 -> Stage 2 promotion rule
-        if stage == 1 and latest:
+        # Check Stage 1 -> Stage 2 promotion rule (evaluated strictly on active Stage 1 rows)
+        if stage == 1 and latest_stage1:
             if promotion_armed_step is None:
                 all_ready = True
                 for s in SUITES_STAGE1:
-                    r_val = latest.get(f"{s}_rolling")
-                    g_cnt = latest.get(f"{s}_cum_groups") or 0
+                    r_val = latest_stage1.get(f"{s}_rolling")
+                    g_cnt = latest_stage1.get(f"{s}_cum_groups") or 0
                     if r_val is None or r_val < args.threshold or g_cnt < args.min_groups_per_suite:
                         all_ready = False
                         break
                 if all_ready:
-                    promotion_armed_step = int(latest["step"])
+                    promotion_armed_step = int(latest_stage1["step"])
                     log(
                         f"PROMOTION ARMED at step {promotion_armed_step}! All 3 Stage-1 suites >= {args.threshold*100:.0f}%: "
-                        + ", ".join(f"{s}={latest[f'{s}_rolling']*100:.1f}%" for s in SUITES_STAGE1)
+                        + ", ".join(f"{s}={latest_stage1[f'{s}_rolling']*100:.1f}%" for s in SUITES_STAGE1)
                         + ". Waiting for next completed checkpoint..."
                     )
 
