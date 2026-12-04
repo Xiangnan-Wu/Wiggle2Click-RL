@@ -592,6 +592,7 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         repetition_penalty: float = 1.08,
         max_tokens: int = 2048,
         grounding_max_tokens: int = 512,
+        grounding_temperature: Optional[float] = None,
         enable_thinking: Optional[bool] = None,
         grounding_enable_thinking: bool = False,
         extra_body: Optional[dict] = None,
@@ -608,6 +609,7 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         self.repetition_penalty = repetition_penalty
         self.max_tokens = max_tokens
         self.grounding_max_tokens = grounding_max_tokens
+        self.grounding_temperature = grounding_temperature
         self.enable_thinking = enable_thinking
         self.grounding_enable_thinking = grounding_enable_thinking
         self.extra_body = extra_body
@@ -640,12 +642,25 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         max_tokens: int,
     ) -> dict:
         # Qwen3.5 thinking mode requires non-zero sampling (temp=0.6, top_p=0.95) to prevent CoT repetition loops;
-        # non-thinking fallback stays crisp with temperature=0.0.
+        # non-thinking grounding defaults to temperature=0.0 unless grounding_temperature > 0 is explicitly set (e.g. RL exploration).
         use_think_sampling = (think_flag is not False) and (self.temperature > 0.0)
+        if use_think_sampling:
+            eff_temp = float(self.temperature)
+            eff_top_p = float(self.top_p)
+        elif (
+            think_flag is False
+            and self.grounding_temperature is not None
+            and float(self.grounding_temperature) > 0.0
+        ):
+            eff_temp = float(self.grounding_temperature)
+            eff_top_p = float(self.top_p)
+        else:
+            eff_temp = 0.0
+            eff_top_p = 1.0
         kwargs: dict[str, Any] = dict(
             model=self.model,
-            temperature=(self.temperature if use_think_sampling else 0.0),
-            top_p=(self.top_p if use_think_sampling else 1.0),
+            temperature=eff_temp,
+            top_p=eff_top_p,
             max_tokens=(max_tokens if think_flag is not False else min(512, max_tokens)),
             messages=messages,
             timeout=self.timeout,
@@ -1279,15 +1294,18 @@ class GrounderOnlyBackend(OpenAICompatibleGUIAgent):
         base_url: str,
         api_key: Optional[str] = None,
         grounding_max_tokens: int = 512,
+        temperature: float = 0.0,
         prompt_mode: str = "pure",
         timeout: float = 60.0,
         max_retries: int = 2,
     ):
+        eff_temp = float(temperature)
         super().__init__(
             model=model,
             base_url=base_url,
             api_key=api_key,
-            temperature=0.0,
+            temperature=eff_temp,
+            grounding_temperature=eff_temp,
             top_p=1.0,
             presence_penalty=0.0,
             repetition_penalty=1.0,

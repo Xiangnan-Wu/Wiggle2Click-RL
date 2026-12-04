@@ -210,6 +210,7 @@ class WiggleLiberoEnv(StatefulEnv):
         cfg_env_map = {
             "grounder_url": "WIGGLE_GROUNDER_URL",
             "grounder_model": "WIGGLE_GROUNDER_MODEL",
+            "grounder_temperature": "WIGGLE_GROUNDER_TEMPERATURE",
             "tracker_type": "WIGGLE_TRACKER_TYPE",
             "grounding_mode": "WIGGLE_GROUNDING_MODE",
             "max_turns": "WIGGLE_MAX_TURNS",
@@ -409,11 +410,13 @@ class WiggleLiberoEnv(StatefulEnv):
         base_url = os.environ.get("WIGGLE_GROUNDER_URL", "http://127.0.0.1:18100/v1")
         model = os.environ.get("WIGGLE_GROUNDER_MODEL", "qwen35-9b")
         api_key = os.environ.get("WIGGLE_GROUNDER_API_KEY", "EMPTY")
+        grounder_temp = float(os.environ.get("WIGGLE_GROUNDER_TEMPERATURE", "0.0") or "0.0")
         return GrounderOnlyBackend(
             model=model,
             base_url=base_url,
             api_key=api_key,
             grounding_max_tokens=512,
+            temperature=grounder_temp,
             prompt_mode="pure",
             timeout=60.0,
             max_retries=2,

@@ -584,3 +584,25 @@ def test_patched_tool_parser_extract_last_json_object():
 
     # 5. No JSON -> None
     assert extract("Still thinking without any json block") is None
+
+
+def test_grounder_temperature_wiring(monkeypatch: pytest.MonkeyPatch):
+    """Verify GrounderOnlyBackend respects temperature > 0 even with enable_thinking=False, and defaults to 0.0."""
+    import types as _types
+    from wiggle2click.vlm import GrounderOnlyBackend
+
+    fake_openai = _types.ModuleType("openai")
+    fake_openai.OpenAI = lambda **kw: object()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "openai", fake_openai)
+
+    g_zero = GrounderOnlyBackend(model="qwen35-9b", base_url="http://127.0.0.1:18022/v1")
+    kw0 = g_zero._build_completion_kwargs([{"role": "user", "content": "hi"}], think_flag=False, max_tokens=128)
+    assert kw0["temperature"] == 0.0
+    assert kw0["extra_body"]["chat_template_kwargs"]["enable_thinking"] is False
+
+    g_one = GrounderOnlyBackend(model="qwen35-9b", base_url="http://127.0.0.1:18022/v1", temperature=1.0)
+    kw1 = g_one._build_completion_kwargs([{"role": "user", "content": "hi"}], think_flag=False, max_tokens=128)
+    assert kw1["temperature"] == 1.0
+    assert kw1["top_p"] == 1.0
+    assert kw1["extra_body"]["chat_template_kwargs"]["enable_thinking"] is False
+    assert "presence_penalty" not in kw1

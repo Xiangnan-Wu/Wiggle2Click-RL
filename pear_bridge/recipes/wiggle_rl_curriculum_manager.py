@@ -417,6 +417,7 @@ def main() -> int:
     ap.add_argument("--hybrid-engine", action="store_true")
     ap.add_argument("--hybrid-gpu-mem-util", default="0.68")
     ap.add_argument("--ray-gpus", default="5,6,7")
+    ap.add_argument("--grounder-temperature", default="1.0")
     args = ap.parse_args()
 
     base_run = Path(args.base_run).resolve()
@@ -437,6 +438,7 @@ def main() -> int:
         "SAM2_CHECKPOINT": "/home/wxn/cgvm_pilot_20261030/weights/sam2.1_hiera_large.pt",
         "WIGGLE_GROUNDER_URL": "http://127.0.0.1:18022/v1",
         "WIGGLE_GROUNDER_MODEL": "qwen35-9b",
+        "WIGGLE_GROUNDER_TEMPERATURE": args.grounder_temperature,
         "GROUNDER_PORT": "18022",
         "WIGGLE_SAM2_GPUS": args.sam2_gpus,
         "WIGGLE_SESSION_CAP": session_cap,
