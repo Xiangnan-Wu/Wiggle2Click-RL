@@ -44,4 +44,4 @@ STEPS=10 \
 ```
 
 ## Scaling to 8×B300 / 32×H200
-Switch `GPU=gb300_8gpu` or `GPU=h200_32gpu` with standard multi-node `start_ray_node.sh`, spread warm SAM 2.1 workers across rollout GPUs via `WIGGLE_SAM2_GPUS=0,1,2,3` (deterministic hash round-robin), bump `BATCH=64` (or `128`) and `WIGGLE_SESSION_CAP`, and point `WIGGLE_GROUNDER_URL` to your dedicated Grounder replica pool — zero Python code changes required.
+For single-node **8×B300 (8 × 288 GB HBM3e)** high-speed training (Phase B.1 Joint Planner+Grounder GRPO, Hybrid 8× vLLM Rollout, 64 warm SAM 2.1 + EGL workers, `BATCH=32`, no GPU model assertion) and the complete step-by-step installation & debug runbook, see **[`docs/RL_SETUP_DEBUG_AND_8xB300.md`](../docs/RL_SETUP_DEBUG_AND_8xB300.md)** and launch directly via `pear_bridge/recipes/run_8xb300.sh`.

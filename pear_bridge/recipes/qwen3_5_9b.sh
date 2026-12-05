@@ -1,6 +1,6 @@
 # shellcheck shell=bash disable=SC2034
 # Sourced, not run: Qwen3.5-9B model & hardware profile for Wiggle-to-Click x PEAR GRPO.
-# Caller sets: GPU (h100_4gpu | h200_32gpu | gb300_8gpu), MODEL, RUN, MAX_MODEL_LEN.
+# Caller sets: GPU (h100_4gpu | h200_32gpu | gb300_8gpu | b300_8gpu), MODEL, RUN, MAX_MODEL_LEN.
 #
 # CRITICAL Qwen3.5-9B note:
 # - Qwen3_5TrainingKernels is model-size agnostic (any dense qwen3_5 on Hopper/Blackwell) -> KEEP ON!
@@ -59,9 +59,12 @@ configure_h200_32gpu() {
   TQ_NODE_RESOURCE=trainer
 }
 
-# 8xB300 / 2x4 GB300 scale-up (Blackwell):
-#   e.g. 1 trainer node (4xB300, FSDP=4, SP=4, FA4) + 1 rollout node (4xB300, 4x TP=1 replicas!)
-configure_gb300_8gpu() {
+# Single-node 8xB300 (288 GB HBM3e/GPU) or 2x4 GB300 scale-up (Blackwell):
+#   GPUs 0-3: FSDP2 Trainer (FSDP=4, Ulysses SP=4, FA4, TOK_PER_GPU=69632, zero CPU offload)
+#             + Hybrid Rollout vLLM replicas when HYBRID_ENGINE=1 (4+4 = 8x TP=1 replicas during rollout!)
+#   GPUs 4-7: 4x Always-On Standalone TP=1 vLLM Rollout + 64x warm SAM 2.1 / MuJoCo EGL workers (16/GPU)
+# Note: Never validates GPU model name — adapts purely via overridable B300 high-speed defaults.
+configure_b300_8gpu() {
   TRAINER_GPUS_PER_NODE=${TRAINER_GPUS_PER_NODE:-4}
   ROLLOUT_GPUS_PER_NODE=${ROLLOUT_GPUS_PER_NODE:-4}
   TRAINER_NNODES=${TRAINER_NNODES:-1}
@@ -69,22 +72,29 @@ configure_gb300_8gpu() {
   TP=${TP:-1}
   SP=${SP:-4}
   FSDP_SIZE=${FSDP_SIZE:-4}
-  SESSIONS_PER_REPLICA=${SESSIONS_PER_REPLICA:-32}
-  TRTLLM_ARGS=("+actor_rollout_ref.rollout.engine_kwargs.vllm.attention_config={use_trtllm_attention: true}")
+  SESSIONS_PER_REPLICA=${SESSIONS_PER_REPLICA:-16}
+  if [ "${USE_TRTLLM_ATTN:-1}" = "1" ]; then
+    TRTLLM_ARGS=("+actor_rollout_ref.rollout.engine_kwargs.vllm.attention_config={use_trtllm_attention: true}")
+  else
+    TRTLLM_ARGS=()
+  fi
   LMCACHE_ARGS=("+actor_rollout_ref.rollout.custom.lmcache={enable: false}")
-  ATTN_IMPL=flash_attention_4
-  RETAIN_ATTN=true
-  TOK_PER_GPU=69632
-  ACTIVATION_OFFLOAD_ARGS=()
-  TQ_NODE_RESOURCE=rollout
+  ATTN_IMPL=${ATTN_IMPL:-flash_attention_4}
+  RETAIN_ATTN=${RETAIN_ATTN:-true}
+  TOK_PER_GPU=${TOK_PER_GPU:-69632}
+  ACTIVATION_OFFLOAD_ARGS=(actor_rollout_ref.model.enable_activation_offload="${ACTIVATION_OFFLOAD:-False}")
+  PARAM_OFFLOAD=${PARAM_OFFLOAD:-False}
+  OPTIMIZER_OFFLOAD=${OPTIMIZER_OFFLOAD:-False}
+  OPTIMIZER_OFFLOAD_STEP=${OPTIMIZER_OFFLOAD_STEP:-False}
+  TQ_NODE_RESOURCE=${TQ_NODE_RESOURCE:-trainer}
 }
 
 case "$GPU" in
   h100_4gpu) configure_h100_4gpu ;;
   h200_32gpu) configure_h200_32gpu ;;
-  gb300_8gpu) configure_gb300_8gpu ;;
+  gb300_8gpu | b300_8gpu) configure_b300_8gpu ;;
   *)
-    echo "unknown GPU profile '$GPU' (expected: h100_4gpu | h200_32gpu | gb300_8gpu)" >&2
+    echo "unknown GPU profile '$GPU' (expected: h100_4gpu | h200_32gpu | b300_8gpu | gb300_8gpu)" >&2
     exit 1
     ;;
 esac
@@ -114,8 +124,11 @@ MODEL_TRAINING_ARGS=(
   actor_rollout_ref.actor.fsdp_config.fsdp_size="$FSDP_SIZE"
   actor_rollout_ref.actor.ppo_max_token_len_per_gpu="$TOK_PER_GPU"
   actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu="$TOK_PER_GPU"
-  actor_rollout_ref.actor.fsdp_config.param_offload=False
-  actor_rollout_ref.actor.fsdp_config.optimizer_offload=True
-  actor_rollout_ref.actor.fsdp_config.optimizer_offload_step=True
+  actor_rollout_ref.actor.fsdp_config.param_offload="${PARAM_OFFLOAD:-False}"
+  actor_rollout_ref.actor.fsdp_config.optimizer_offload="${OPTIMIZER_OFFLOAD:-True}"
+  actor_rollout_ref.actor.fsdp_config.optimizer_offload_step="${OPTIMIZER_OFFLOAD_STEP:-True}"
   "+transfer_queue.backend.SimpleStorage.required_node_resource=$TQ_NODE_RESOURCE"
 )
+if [ -n "${USE_GPU_BACKEND:-}" ]; then
+  MODEL_TRAINING_ARGS+=(actor_rollout_ref.actor.fsdp_config.use_gpu_backend="$USE_GPU_BACKEND")
+fi

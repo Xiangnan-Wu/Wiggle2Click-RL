@@ -1,8 +1,79 @@
 diff --git a/pear/agent_loop/agent_loop.py b/pear/agent_loop/agent_loop.py
-index eef623b..ec14488 100644
+index eef623b..c3f917b 100644
 --- a/pear/agent_loop/agent_loop.py
 +++ b/pear/agent_loop/agent_loop.py
-@@ -128,6 +128,9 @@ class PearAgentLoop(ToolAgentLoop):
+@@ -6,6 +6,7 @@ import time
+ from typing import Any
+ 
+ from pear.agent_loop.episode import EndReason, Episode
++from pear.agent_loop.grounder_proxy import JointGrounderProxy, _env_flag
+ from pear.agent_loop.protocol import InvalidAction
+ from pear.agent_loop.tool_parser import NoToolCall
+ from pear.monitor.progress_tracker import ProgressTracker
+@@ -37,6 +38,8 @@ class PearAgentLoop(ToolAgentLoop):
+         self.response_budget: int | None = None  # the trajectory's response tokens (run): its tool's, else the run's
+         self.episode: Episode | None = None  # created when a run of the trajectory starts (run)
+         self.end_reason: EndReason | None = None  # how the episode ended, once it has
++        self._joint_grounder_enabled: bool = _env_flag("WIGGLE_JOINT_GROUNDER", False)
++        self._grounder_proxy: JointGrounderProxy | None = None
+ 
+     async def run(self, sampling_params: dict[str, Any], **kwargs) -> AgentLoopOutput:
+         # the row's tool (EpisodeDataset), the only one verl's run then parses the answers for
+@@ -47,12 +50,25 @@ class PearAgentLoop(ToolAgentLoop):
+         # each run of the trajectory is an episode of its own, from the row's env args (EpisodeDataset), which the
+         # tool closes however the run ends; a run whose episode was lost (a stateful one) cannot go on: the
+         # trajectory starts over in a new episode, the lost run discarded
++        if self._joint_grounder_enabled:
++            self._grounder_proxy = await JointGrounderProxy.get_or_start(
++                self.server_manager, self.tokenizer, self.processor, self.rollout_config
++            )
++
++        grounder_outputs: list[AgentLoopOutput] = []
++        record_grounder = bool(sampling_params.get("topk_log_probs", 0) > 0 or not self.rollout_config.topk_log_probs)
+         for restart in range(self.MAX_RESTARTS + 1):
+             self.episode, self.end_reason = Episode(json.loads(kwargs["extra_info"]["env"])), None
++            if self._grounder_proxy is not None:
++                self._grounder_proxy.register_episode(self.episode.uid, record=record_grounder)
+             try:
+                 output = await super().run(sampling_params, **kwargs)
++                if self._grounder_proxy is not None:
++                    grounder_outputs = self._grounder_proxy.pop_episode(self.episode.uid)
+                 break
+             except EpisodeLost as exc:
++                if self._grounder_proxy is not None:
++                    self._grounder_proxy.pop_episode(self.episode.uid)
+                 if restart == self.MAX_RESTARTS:
+                     raise
+                 logger.warning(
+@@ -62,6 +78,10 @@ class PearAgentLoop(ToolAgentLoop):
+                     restart + 1,
+                     exc,
+                 )
++            except BaseException:
++                if self._grounder_proxy is not None:
++                    self._grounder_proxy.pop_episode(self.episode.uid)
++                raise
+             finally:
+                 await self.tool.close(self.episode)
+ 
+@@ -90,9 +110,16 @@ class PearAgentLoop(ToolAgentLoop):
+             "uid": kwargs["uid"],
+             "step": int(kwargs["global_steps"]),
+         }
++        if self._joint_grounder_enabled:
++            record["grounder_subtrajs"] = len(grounder_outputs)
++            output.extra_fields["role"] = "planner"
+         logger.warning("EPISODE_END %s", record)
+         ProgressTracker.report_trajectory(record)
+ 
++        if self._joint_grounder_enabled and grounder_outputs:
++            # Grounder sub-trajectories come BEFORE planner output so verl's final_output = outputs[-1]
++            # and compute_advantage_for_multi_trajectories use planner's session reward & broadcast to all!
++            return [*grounder_outputs, output]
+         return output
+ 
+     async def _handle_pending_state(self, agent_data: AgentData, sampling_params: dict[str, Any]) -> AgentState:
+@@ -128,6 +155,9 @@ class PearAgentLoop(ToolAgentLoop):
          # generated, 0 for injected); _resume_generating left room in it, so the turn gets at least one token. A turn
          # may use all of the episode's remaining budget: there is no cap per turn
          max_tokens = self.response_budget - len(agent_data.response_mask)
@@ -12,6 +83,17 @@ index eef623b..ec14488 100644
          await super()._handle_generating_state(
              agent_data, {**sampling_params, "max_tokens": max_tokens}, ignore_termination
          )
+@@ -156,6 +186,10 @@ class PearAgentLoop(ToolAgentLoop):
+     async def _handle_processing_tools_state(self, agent_data: AgentData) -> AgentState:
+         with simple_timer("tool_calls", agent_data.metrics):
+             action = json.loads(agent_data.tool_calls[0].arguments)
++            if self._grounder_proxy is not None and isinstance(action, dict):
++                action = dict(action)
++                action["_grounder_proxy_url"] = self._grounder_proxy.base_url
++                action["_grounder_episode_uid"] = self.episode.uid
+             try:
+                 content, result = await self.tool.step(self.episode, action)
+             except InvalidAction as exc:  # the block is not a valid action: the tool's reason
 diff --git a/pear/agent_loop/tool_parser.py b/pear/agent_loop/tool_parser.py
 index f7c7ffa..351a038 100644
 --- a/pear/agent_loop/tool_parser.py
@@ -84,7 +166,7 @@ index f7c7ffa..351a038 100644
  
  class NoToolCall(ValueError):
 diff --git a/pear/envs/tool.py b/pear/envs/tool.py
-index 9ec2691..d1587e0 100644
+index 9ec2691..02ca1c5 100644
 --- a/pear/envs/tool.py
 +++ b/pear/envs/tool.py
 @@ -70,15 +70,16 @@ class EnvironmentTool(BaseTool):
@@ -106,7 +188,27 @@ index 9ec2691..d1587e0 100644
          result = await self.client.step(episode.uid, action)
          self._log_call(episode, steps_before, action, result, time.monotonic() - start_time)
  
-@@ -112,16 +113,5 @@ class EnvironmentTool(BaseTool):
+@@ -94,13 +95,18 @@ class EnvironmentTool(BaseTool):
+         included)."""
+         # the episodes can be read while they run; the val dump comes only at the end of a validation. The uid tells
+         # apart the calls of a task's concurrent episodes (the val dump's extra_fields.episode.uid)
++        logged_action = (
++            {k: v for k, v in action.items() if not str(k).startswith("_grounder_")}
++            if isinstance(action, dict)
++            else action
++        )
+         record = {
+             "time": round(time.time(), 1),
+             "seconds": round(duration_s, 2),
+             "uid": episode.uid,
+             "env": episode.env_args,
+             "steps_before": steps_before,
+-            "action": action,
++            "action": logged_action,
+             "outcome": result["outcome"],
+             "executed": result["executed"],
+             "done": result["done"],
+@@ -112,16 +118,5 @@ class EnvironmentTool(BaseTool):
          append_line(self.log_path, json.dumps(record))
  
      def _observation(self, result: EnvResult) -> list[dict[str, Any]] | None:
@@ -229,3 +331,1036 @@ index ed90186..4f171b7 100644
  
      def _daemon(self, index: int, first_start: Future) -> None:
          """Keeps process ``index`` running for the server's life and resolves ``first_start`` with the outcome of its
+diff --git a/pear/trainer/replay_buffer.py b/pear/trainer/replay_buffer.py
+index 02f7323..48434f7 100644
+--- a/pear/trainer/replay_buffer.py
++++ b/pear/trainer/replay_buffer.py
+@@ -1,17 +1,33 @@
+-from collections import Counter, defaultdict
++from collections import Counter, defaultdict, deque
++import json
++import os
+ 
+ import numpy as np
++import transfer_queue as tq
+ from transfer_queue import KVBatchMeta
+ 
+-from verl.trainer.ppo.v1.replay_buffer import ReplayBufferAsync
++from pear.utils.logging_utils import get_logger
++from verl.trainer.ppo.v1.replay_buffer import FILTER_GROUPS_REWARD_METRIC, ReplayBufferAsync
++
++logger = get_logger(__name__, default_level="INFO")
++
++
++def _env_flag(name: str, default: bool = False) -> bool:
++    raw = os.environ.get(name)
++    if raw is None:
++        return default
++    return raw.strip().lower() in {"1", "true", "yes", "on"}
+ 
+ 
+ class PearReplayBuffer(ReplayBufferAsync):
+     """verl's asynchronous replay buffer under caps on the sessions in flight, overall and by tool, which also reports
+-    the pass rates of the groups it judges."""
++    the pass rates of the groups it judges (overall, by tool, dynamically per data_source / task suite, and per task)
++    and optionally drives online Zone-of-Proximal-Development adaptive difficulty sampling."""
+ 
+     # the status of a restored prompt group that waits for room under the session cap, next to verl's own statuses
+     QUEUED_STATUS = "queued"
++    SUITE_ROLLING_GROUPS = 16
++    TASK_ROLLING_GROUPS = 8
+ 
+     def __init__(
+         self,
+@@ -29,8 +45,120 @@ class PearReplayBuffer(ReplayBufferAsync):
+ 
+         # partition_id => {prompt_key: the tools its row selects}, which the session cap per tool counts it under
+         self.prompt_tool_selections: dict[str, dict[str, list[str] | None]] = defaultdict(dict)
+-        # pass rates of the groups judged since the last sample(), each with the tools its row selects
+-        self._group_pass_rates: dict[str, list[tuple[float, list[str] | None]]] = defaultdict(list)
++        # partition_id => {prompt_key: data_source (e.g. libero_spatial / libero_object / libero_goal / libero_10)}
++        self.prompt_data_sources: dict[str, dict[str, str | None]] = defaultdict(dict)
++        # partition_id => {prompt_key: task_key (e.g. libero_spatial/task_4)} for per-task adaptive difficulty sampling
++        self.prompt_task_keys: dict[str, dict[str, str | None]] = defaultdict(dict)
++        # pass rates of the groups judged since the last sample(): (mean_rate, tool_selection, data_source, n_succ, n_tot)
++        self._group_pass_rates: dict[str, list[tuple[float, list[str] | None, str | None, int, int]]] = defaultdict(list)
++        # rolling window of recent judged groups per data_source for smooth TensorBoard curves & curriculum monitoring
++        self._suite_rolling: dict[str, dict[str, deque[tuple[int, int]]]] = defaultdict(
++            lambda: defaultdict(lambda: deque(maxlen=self.SUITE_ROLLING_GROUPS))
++        )
++        self._suite_total_groups: dict[str, Counter[str]] = defaultdict(Counter)
++
++        # Online Adaptive Difficulty Sampling (ZPD / variance-optimal curriculum) configuration
++        self.adaptive_sampling_enabled: bool = _env_flag("WIGGLE_ADAPTIVE_SAMPLING", False)
++        self.adaptive_alpha: float = max(0.0, float(os.environ.get("WIGGLE_ADAPTIVE_ALPHA", "0.5")))
++        self.adaptive_beta: float = max(0.0, float(os.environ.get("WIGGLE_ADAPTIVE_BETA", "1.5")))
++        self.adaptive_floor: float = max(1e-4, float(os.environ.get("WIGGLE_ADAPTIVE_FLOOR", "0.06")))
++        self.adaptive_window: int = max(1, int(os.environ.get("WIGGLE_ADAPTIVE_WINDOW", str(self.TASK_ROLLING_GROUPS))))
++        self.adaptive_warmup_groups: int = max(0, int(os.environ.get("WIGGLE_ADAPTIVE_WARMUP_GROUPS", "2")))
++        self.adaptive_max_draws_per_slot: int = max(4, int(os.environ.get("WIGGLE_ADAPTIVE_MAX_DRAWS_PER_SLOT", "64")))
++
++        if self.adaptive_alpha > 0.0 and self.adaptive_beta > 0.0:
++            p_star = self.adaptive_alpha / (self.adaptive_alpha + self.adaptive_beta)
++            peak_core = (p_star ** self.adaptive_alpha) * ((1.0 - p_star) ** self.adaptive_beta)
++        else:
++            peak_core = 1.0
++        self._adaptive_w_max: float = max(1e-9, float(peak_core) + self.adaptive_floor)
++
++        self._task_rolling: dict[str, dict[str, deque[tuple[int, int]]]] = defaultdict(
++            lambda: defaultdict(lambda: deque(maxlen=self.adaptive_window))
++        )
++        self._task_total_groups: dict[str, Counter[str]] = defaultdict(Counter)
++
++        self._sampler_accepted: int = 0
++        self._sampler_rejected: int = 0
++        self._sampler_forced: int = 0
++        self._sampler_accept_probs: list[float] = []
++
++        init_stats_path = os.environ.get("WIGGLE_ADAPTIVE_INIT_STATS", "").strip()
++        if init_stats_path:
++            self._load_adaptive_init_stats(init_stats_path)
++        elif self.adaptive_sampling_enabled:
++            logger.info(
++                "Adaptive difficulty sampler enabled (cold start): alpha=%.2f beta=%.2f floor=%.3f window=%d warmup=%d",
++                self.adaptive_alpha,
++                self.adaptive_beta,
++                self.adaptive_floor,
++                self.adaptive_window,
++                self.adaptive_warmup_groups,
++            )
++
++    def _load_adaptive_init_stats(self, path: str, partition_id: str = "train") -> int:
++        with open(path, "r", encoding="utf-8") as f:
++            payload = json.load(f)
++        task_map = payload.get("tasks", payload) if isinstance(payload, dict) else {}
++        loaded = 0
++        for task_key, groups in task_map.items():
++            if not isinstance(groups, list):
++                continue
++            dq = self._task_rolling[partition_id][str(task_key)]
++            for entry in groups[-self.adaptive_window :]:
++                if isinstance(entry, (list, tuple)) and len(entry) >= 2:
++                    n_succ, n_tot = int(entry[0]), int(entry[1])
++                    if n_tot > 0:
++                        dq.append((max(0, min(n_succ, n_tot)), n_tot))
++                        self._task_total_groups[partition_id][str(task_key)] += 1
++            if dq:
++                loaded += 1
++        logger.info(
++            "Adaptive difficulty sampler loaded priors for %d tasks from %s (enabled=%s alpha=%.2f beta=%.2f floor=%.3f window=%d warmup=%d)",
++            loaded,
++            path,
++            self.adaptive_sampling_enabled,
++            self.adaptive_alpha,
++            self.adaptive_beta,
++            self.adaptive_floor,
++            self.adaptive_window,
++            self.adaptive_warmup_groups,
++        )
++        return loaded
++
++    def task_success_rate(self, task_key: str, partition_id: str = "train") -> tuple[float | None, int]:
++        dq = self._task_rolling[partition_id].get(task_key)
++        n_groups = self._task_total_groups[partition_id].get(task_key, 0)
++        if not dq:
++            return None, n_groups
++        tot = sum(x[1] for x in dq)
++        if tot <= 0:
++            return None, n_groups
++        succ = sum(x[0] for x in dq)
++        return float(succ / tot), n_groups
++
++    def task_sampling_weight(self, task_key: str | None, partition_id: str = "train") -> float:
++        if task_key is None:
++            return self._adaptive_w_max
++        p_hat, n_groups = self.task_success_rate(task_key, partition_id=partition_id)
++        if p_hat is None or n_groups < self.adaptive_warmup_groups:
++            return self._adaptive_w_max
++        p = min(1.0, max(0.0, p_hat))
++        core = (p ** self.adaptive_alpha) * ((1.0 - p) ** self.adaptive_beta)
++        return float(core + self.adaptive_floor)
++
++    def task_accept_prob(self, task_key: str | None, partition_id: str = "train") -> float:
++        w = self.task_sampling_weight(task_key, partition_id=partition_id)
++        return float(min(1.0, max(0.01, w / self._adaptive_w_max)))
++
++    def record_sampler_decision(self, *, accepted: bool, accept_p: float, forced: bool = False) -> None:
++        if accepted:
++            self._sampler_accepted += 1
++        else:
++            self._sampler_rejected += 1
++        if forced:
++            self._sampler_forced += 1
++        self._sampler_accept_probs.append(float(accept_p))
+ 
+     def _validate_mode_config(self) -> None:
+         if self.max_inflight_sessions_by_tool and self.max_inflight_sessions is None:
+@@ -44,17 +172,106 @@ class PearReplayBuffer(ReplayBufferAsync):
+ 
+     def _sync_metadata_from_transfer_queue(self) -> None:
+         self.prompt_tool_selections.clear()
++        self.prompt_data_sources.clear()
++        self.prompt_task_keys.clear()
+         super()._sync_metadata_from_transfer_queue()
+ 
+     def _track_prompt(self, partition_id: str, key: str, tag: dict) -> None:
+         self.prompt_tool_selections[partition_id][key] = tag.get("tool_selection")
++        if tag.get("data_source") is not None:
++            self.prompt_data_sources[partition_id][key] = str(tag["data_source"])
++        if tag.get("task_key") is not None:
++            self.prompt_task_keys[partition_id][key] = str(tag["task_key"])
+         # not generating, so outside the in-flight count: the refill sends it under the cap
+         if tag["status"] != self.QUEUED_STATUS:
+             super()._track_prompt(partition_id, key, tag)
+ 
++    def _dapo_filtered_keys(self, partition_id: str) -> tuple[set[str], Counter]:
++        """Session-deduplicated DAPO group filter: when an AgentLoop emits multiple sub-trajectories per session
++        (e.g. Phase B.1 Grounder + Planner `{uid}_{session_id}_{index}`), judge each session once via its final
++        (highest-index) output so pass rates, suite metrics, and adaptive sampling are strictly per-session."""
++        if partition_id == "val" or self.filter_groups_metric is None:
++            return set(), Counter()
++
++        finished_uids = self.finished_keys[partition_id]
++        classification_cache = self._dapo_classification_cache[partition_id]
++        for uid in classification_cache.keys() - finished_uids:
++            del classification_cache[uid]
++
++        new_finished_uids = finished_uids - classification_cache.keys()
++        # Pick only the final (highest-index) key per (uid, session_id)
++        final_key_by_session: dict[tuple[str, str], tuple[int, str]] = {}
++        for key in self.partitions[partition_id]:
++            parts = key.rsplit("_", 2)
++            if len(parts) != 3:
++                continue
++            uid, session_id, idx_s = parts
++            if uid not in new_finished_uids:
++                continue
++            try:
++                idx = int(idx_s)
++            except ValueError:
++                idx = 0
++            sess_k = (uid, session_id)
++            prev = final_key_by_session.get(sess_k)
++            if prev is None or idx > prev[0]:
++                final_key_by_session[sess_k] = (idx, key)
++
++        trajectory_keys = [v[1] for v in final_key_by_session.values()]
++        use_canonical_reward = self.filter_groups_metric == FILTER_GROUPS_REWARD_METRIC
++        metrics_by_uid: dict[str, list[float]] = defaultdict(list)
++        missing_metric_uids = new_finished_uids - {k.split("_")[0] for k in trajectory_keys}
++
++        if trajectory_keys:
++            data = tq.kv_batch_get(
++                keys=trajectory_keys,
++                partition_id=partition_id,
++                select_fields=["rm_scores"] if use_canonical_reward else ["extra_fields"],
++            )
++            metric_data = list(data["rm_scores"] if use_canonical_reward else data["extra_fields"])
++        else:
++            metric_data = []
++
++        for key, value in zip(trajectory_keys, metric_data, strict=True):
++            uid = key.split("_")[0]
++            if use_canonical_reward:
++                metrics_by_uid[uid].append(float(value.sum().item()))
++            else:
++                extra_fields = getattr(value, "data", value)
++                reward_extra_info = extra_fields.get("reward_extra_info", {}) if isinstance(extra_fields, dict) else {}
++                if self.filter_groups_metric not in reward_extra_info:
++                    missing_metric_uids.add(uid)
++                else:
++                    metrics_by_uid[uid].append(float(reward_extra_info[self.filter_groups_metric]))
++
++        if missing_metric_uids:
++            raise RuntimeError(
++                f"Finished groups are missing DAPO metric {self.filter_groups_metric!r}: "
++                f"{sorted(missing_metric_uids)[:5]}"
++            )
++
++        for uid in new_finished_uids:
++            values = metrics_by_uid[uid]
++            classification_cache[uid] = float(values[0]) if len(values) > 1 and float(np.std(values)) == 0.0 else None
++            self._on_group_judged(partition_id, uid, values)
++
++        filtered_rewards = {uid: reward for uid, reward in classification_cache.items() if reward is not None}
++        return set(filtered_rewards), Counter(filtered_rewards.values())
++
+     def _on_group_judged(self, partition_id: str, uid: str, values: list[float]) -> None:
+         tool_selection = self.prompt_tool_selections[partition_id].get(uid)
+-        self._group_pass_rates[partition_id].append((float(np.mean(values)), tool_selection))
++        data_source = self.prompt_data_sources[partition_id].get(uid)
++        task_key = self.prompt_task_keys[partition_id].get(uid)
++        n_tot = len(values)
++        n_succ = sum(1 for v in values if float(v) > 0.5)
++        mean_rate = float(np.mean(values)) if n_tot > 0 else 0.0
++        self._group_pass_rates[partition_id].append((mean_rate, tool_selection, data_source, n_succ, n_tot))
++        if data_source is not None and n_tot > 0:
++            self._suite_rolling[partition_id][data_source].append((n_succ, n_tot))
++            self._suite_total_groups[partition_id][data_source] += 1
++        if task_key is not None and n_tot > 0:
++            self._task_rolling[partition_id][task_key].append((n_succ, n_tot))
++            self._task_total_groups[partition_id][task_key] += 1
+ 
+     def _refill_evicted(self, evicted_uids: set[str]) -> None:
+         # with a session cap, finished and evicted groups alike free room that _refill_free_room refills up to the cap
+@@ -91,23 +308,102 @@ class PearReplayBuffer(ReplayBufferAsync):
+         return sum(self.rollout_n - stored_session_n[uid] for uid in inflight_uids)
+ 
+     def _pass_rate_metrics(self, partition_id: str) -> dict:
+-        """The DAPO metric's per-group mean over the groups judged since the last sample, for a 0/1 reward: the
+-        policy's pass rate on this step's prompts (avg@n), also over each tool's groups (avg@n/<tool>), and the share of
+-        groups it never or always solved (what the filter evicts)."""
++        """The DAPO metric's per-group mean over all groups judged since the last sample (dynamically covering every
++        generated rollout sample regardless of batch size or rollout.n, including all-0/all-1 filtered groups): overall
++        avg@n, per-tool avg@n/<tool>, per-data_source (suite) step/rolling/unbiased-macro rates, and adaptive sampler
++        telemetry."""
+         group_pass_rates = self._group_pass_rates.pop(partition_id, [])
+         if not group_pass_rates:
+             return {}
+ 
+-        rates = np.array([rate for rate, _ in group_pass_rates])
++        rates = np.array([entry[0] for entry in group_pass_rates], dtype=np.float64)
+         prefix = self._metrics_prefix(partition_id)
+-        metrics = {
++        tot_succ = sum(entry[3] for entry in group_pass_rates)
++        tot_samples = sum(entry[4] for entry in group_pass_rates)
++        metrics: dict[str, float] = {
+             f"{prefix}/filter_groups/avg@n": float(rates.mean()),
+             f"{prefix}/filter_groups/passrate/zero": float((rates <= 0.0).mean()),
+             f"{prefix}/filter_groups/passrate/one": float((rates >= 1.0).mean()),
++            f"{prefix}/suite_success/overall": float(tot_succ / tot_samples) if tot_samples > 0 else 0.0,
++            f"{prefix}/suite_samples/overall": float(tot_samples),
++            f"{prefix}/suite_groups/overall": float(len(group_pass_rates)),
+         }
+ 
+-        for tool in sorted({tool for _, tool_selection in group_pass_rates for tool in tool_selection or ()}):
+-            tool_rates = [rate for rate, tool_selection in group_pass_rates if tool in (tool_selection or ())]
++        for tool in sorted({tool for entry in group_pass_rates for tool in entry[1] or ()}):
++            tool_rates = [entry[0] for entry in group_pass_rates if tool in (entry[1] or ())]
+             metrics[f"{prefix}/filter_groups/avg@n/{tool}"] = float(np.mean(tool_rates))
+ 
++        # Per-suite step metrics (all judged rollout samples before filter_groups eviction)
++        by_src: dict[str, list[tuple[float, int, int]]] = defaultdict(list)
++        for mean_rate, _, src, n_succ, n_tot in group_pass_rates:
++            if src is not None:
++                by_src[src].append((mean_rate, n_succ, n_tot))
++        for src, entries in sorted(by_src.items()):
++            s_succ = sum(e[1] for e in entries)
++            s_tot = sum(e[2] for e in entries)
++            s_rates = np.array([e[0] for e in entries], dtype=np.float64)
++            metrics[f"{prefix}/suite_success/{src}"] = float(s_succ / s_tot) if s_tot > 0 else 0.0
++            metrics[f"{prefix}/suite_samples/{src}"] = float(s_tot)
++            metrics[f"{prefix}/suite_groups/{src}"] = float(len(entries))
++            metrics[f"{prefix}/suite_passrate_zero/{src}"] = float((s_rates <= 0.0).mean())
++            metrics[f"{prefix}/suite_passrate_one/{src}"] = float((s_rates >= 1.0).mean())
++
++        # Rolling window per-suite success rates (logged every step for smooth continuous curves)
++        for src, dq in sorted(self._suite_rolling[partition_id].items()):
++            r_succ = sum(x[0] for x in dq)
++            r_tot = sum(x[1] for x in dq)
++            if r_tot > 0:
++                metrics[f"{prefix}/suite_success_rolling/{src}"] = float(r_succ / r_tot)
++                metrics[f"{prefix}/suite_groups_cumulative/{src}"] = float(self._suite_total_groups[partition_id][src])
++
++        # Unbiased macro per-task rolling average (unaffected by adaptive difficulty sampling skew)
++        macro_by_suite: dict[str, list[float]] = defaultdict(list)
++        all_task_rates: list[float] = []
++        for task_key in sorted(self._task_rolling[partition_id]):
++            p_hat, _ = self.task_success_rate(task_key, partition_id=partition_id)
++            if p_hat is None:
++                continue
++            all_task_rates.append(p_hat)
++            if "/" in task_key:
++                suite = task_key.split("/", 1)[0]
++                macro_by_suite[suite].append(p_hat)
++        if all_task_rates:
++            metrics[f"{prefix}/suite_macro_success/overall"] = float(np.mean(all_task_rates))
++            for suite, vals in sorted(macro_by_suite.items()):
++                metrics[f"{prefix}/suite_macro_success/{suite}"] = float(np.mean(vals))
++
++        # Adaptive difficulty sampler telemetry
++        if self.adaptive_sampling_enabled:
++            acc = self._sampler_accepted
++            rej = self._sampler_rejected
++            forced = self._sampler_forced
++            probs = self._sampler_accept_probs
++            self._sampler_accepted = 0
++            self._sampler_rejected = 0
++            self._sampler_forced = 0
++            self._sampler_accept_probs = []
++
++            metrics[f"{prefix}/adaptive_sampler/enabled"] = 1.0
++            metrics[f"{prefix}/adaptive_sampler/tracked_tasks"] = float(len(self._task_rolling[partition_id]))
++            metrics[f"{prefix}/adaptive_sampler/accepted"] = float(acc)
++            metrics[f"{prefix}/adaptive_sampler/rejected"] = float(rej)
++            metrics[f"{prefix}/adaptive_sampler/forced"] = float(forced)
++            metrics[f"{prefix}/adaptive_sampler/accept_rate"] = float(acc / max(1, acc + rej))
++            metrics[f"{prefix}/adaptive_sampler/mean_accept_prob"] = float(np.mean(probs)) if probs else 0.0
++            macro_str = " ".join(
++                f"{s.replace('libero_', '')}={np.mean(vs)*100:.1f}%"
++                for s, vs in sorted(macro_by_suite.items())
++            )
++            logger.info(
++                "Adaptive sampler step summary: accepted=%d rejected=%d forced=%d accept_rate=%.1f%% "
++                "tracked_tasks=%d | unbiased_macro: overall=%.1f%% %s",
++                acc,
++                rej,
++                forced,
++                100.0 * acc / max(1, acc + rej),
++                len(self._task_rolling[partition_id]),
++                100.0 * float(np.mean(all_task_rates)) if all_task_rates else 0.0,
++                macro_str,
++            )
++
+         return metrics
+diff --git a/pear/trainer/trainer.py b/pear/trainer/trainer.py
+index 3eef66a..e5492cd 100644
+--- a/pear/trainer/trainer.py
++++ b/pear/trainer/trainer.py
+@@ -1,15 +1,24 @@
++import json
++import os
+ import pkgutil
++import random
++import time
+ from collections import defaultdict
+ from concurrent.futures import ThreadPoolExecutor
+ from dataclasses import dataclass
+ from typing import Any
+ 
++import numpy as np
+ import transfer_queue as tq
+ from omegaconf import DictConfig
+ from tensordict import TensorDict
+ 
+ from pear.envs.tool import EnvironmentTool
+-from pear.trainer.replay_buffer import PearReplayBuffer
++from pear.trainer.replay_buffer import PearReplayBuffer, _env_flag
++from transfer_queue import KVBatchMeta
++from verl.trainer.distillation import is_distillation_enabled
++from verl.utils.metric import reduce_metrics
++from verl.utils.py_functional import rename_dict
+ from pear.utils.logging_utils import get_logger
+ from verl.trainer.ppo.v1 import get_trainer_cls
+ from verl.trainer.ppo.v1.trainer_separate_async import PPOTrainerSeparateAsync
+@@ -77,9 +86,15 @@ class SessionCapMixin:
+ 
+     def _prompt_tags(self, batch: TensorDict) -> list[dict]:
+         tags = super()._prompt_tags(batch)
+-        # a session cap per tool counts the group under the tools its row selects
+-        for tag, tool_selection in zip(tags, self._tool_selections(batch), strict=True):
++        # a session cap per tool counts the group under the tools its row selects; data_source & task_key track rates
++        for tag, tool_selection, data_source, task_key in zip(
++            tags, self._tool_selections(batch), self._data_sources(batch), self._task_keys(batch), strict=True
++        ):
+             tag["tool_selection"] = tool_selection
++            if data_source is not None:
++                tag["data_source"] = data_source
++            if task_key is not None:
++                tag["task_key"] = task_key
+ 
+         return tags
+ 
+@@ -90,17 +105,68 @@ class SessionCapMixin:
+ 
+         return batch
+ 
++    @staticmethod
++    def _extra_info_list(batch: TensorDict) -> list[dict | None]:
++        extra_infos = tu.get(batch, "extra_info", default=[None] * len(batch))
++        if isinstance(extra_infos, dict) or not hasattr(extra_infos, "__len__"):
++            return [extra_infos] * len(batch)
++        return list(extra_infos)
++
+     @staticmethod
+     def _tool_selections(batch: TensorDict) -> list[list[str] | None]:
+         """Each row's ``extra_info.tool_selection`` as a list (None without one): the tools whose session caps count
+         its group."""
+-        extra_infos = tu.get(batch, "extra_info", default=[None] * len(batch))
+-        if not isinstance(extra_infos, list):  # one value stored for every row of the batch
+-            extra_infos = [extra_infos] * len(batch)
++        extra_infos = SessionCapMixin._extra_info_list(batch)
+         tool_selections = [(extra_info or {}).get("tool_selection") for extra_info in extra_infos]
+ 
+         return [None if tool_selection is None else list(tool_selection) for tool_selection in tool_selections]
+ 
++    @staticmethod
++    def _data_sources(batch: TensorDict) -> list[str | None]:
++        """Each row's ``data_source`` label (e.g. LIBERO task suite name) for per-suite pass-rate tracking."""
++        sources = tu.get(batch, "data_source", default=[None] * len(batch))
++        if isinstance(sources, (str, bytes)) or not hasattr(sources, "__len__"):
++            sources = [sources] * len(batch)
++        return [None if s is None else str(s) for s in list(sources)]
++
++    @staticmethod
++    def _task_keys(batch: TensorDict) -> list[str | None]:
++        """Each row's task key (e.g. ``libero_spatial/task_4``) parsed from ``extra_info.env`` for online adaptive
++        difficulty sampling."""
++        extra_infos = SessionCapMixin._extra_info_list(batch)
++        sources = SessionCapMixin._data_sources(batch)
++        keys: list[str | None] = []
++        for extra_info, src in zip(extra_infos, sources, strict=True):
++            env_raw = (extra_info or {}).get("env")
++            env_dict: dict[str, Any] = {}
++            if isinstance(env_raw, dict):
++                env_dict = env_raw
++            elif isinstance(env_raw, str) and env_raw.strip():
++                try:
++                    parsed = json.loads(env_raw)
++                    if isinstance(parsed, dict):
++                        env_dict = parsed
++                except Exception:
++                    env_dict = {}
++            if "suite" in env_dict and "task_id" in env_dict:
++                keys.append(f"{env_dict['suite']}/task_{env_dict['task_id']}")
++            elif "task_id" in env_dict:
++                keys.append(f"{src or 'default'}/task_{env_dict['task_id']}")
++            elif "task_name" in env_dict:
++                keys.append(f"{src or 'default'}/{env_dict['task_name']}")
++            else:
++                keys.append(src)
++        return keys
++
++    @staticmethod
++    def _has_tool_room(
++        free_sessions_by_tool: dict[str, int] | None, tool_selection: list[str] | None, session_n: int
++    ) -> bool:
++        if not free_sessions_by_tool:
++            return True
++        capped_tools = [tool for tool in tool_selection or () if tool in free_sessions_by_tool]
++        return all(free_sessions_by_tool[tool] >= session_n for tool in capped_tools)
++
+     @staticmethod
+     def _take_tool_room(
+         free_sessions_by_tool: dict[str, int], tool_selection: list[str] | None, session_n: int
+@@ -136,6 +202,12 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
+         super().__init__(config)
+         # restored in-flight prompt groups the refill sends first, under the session cap
+         self._reissue_queue: list[RestoredGroup] = []
++        self._adaptive_rng = random.Random(time.time_ns())
++        self._adaptive_startup_offset_done = False
++        self._joint_grounder_enabled = _env_flag("WIGGLE_JOINT_GROUNDER", False)
++        self._grounder_adv_scale = float(os.environ.get("WIGGLE_GROUNDER_ADV_SCALE", "1.5") or "1.5")
++        if self._joint_grounder_enabled:
++            logger.info("Phase B.1 Joint Planner+Grounder GRPO enabled (grounder_adv_scale=%.2f)", self._grounder_adv_scale)
+ 
+     def _setup(self) -> None:
+         # next to hybrid replicas the standalone ranks follow theirs, which the training worker group sets
+@@ -248,6 +320,73 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
+         if self.replay_buffer.max_inflight_sessions is None:
+             super()._add_batch_to_generate()
+ 
++    def _maybe_apply_adaptive_startup_offset(self) -> None:
++        if getattr(self, "_adaptive_startup_offset_done", False):
++            return
++        self._adaptive_startup_offset_done = True
++        rng = getattr(self, "_adaptive_rng", None)
++        if rng is None:
++            rng = random.Random(time.time_ns())
++            self._adaptive_rng = rng
++        try:
++            ds_len = len(self.train_dataloader)
++        except Exception:
++            ds_len = 0
++        if ds_len >= 16:
++            offset = rng.randrange(0, min(128, ds_len))
++            for _ in range(offset):
++                self._next_dataloader_batch()
++            logger.info("Adaptive sampler applied random dataloader startup offset=%d (dataset_len=%d)", offset, ds_len)
++
++    def _sample_adaptive_rows(
++        self,
++        need_groups: int,
++        *,
++        free_sessions_by_tool: dict[str, int] | None,
++        rollout_n: int,
++        max_tool_skips: int | None = None,
++    ) -> list[TensorDict]:
++        """Bounded deadlock-free rejection sampler that focuses rollout slots on tasks in the learnable hard zone."""
++        self._maybe_apply_adaptive_startup_offset()
++        rng = getattr(self, "_adaptive_rng", None)
++        if rng is None:
++            rng = random.Random(time.time_ns())
++            self._adaptive_rng = rng
++
++        max_draws = self.replay_buffer.adaptive_max_draws_per_slot
++        rows: list[TensorDict] = []
++        added_groups = 0
++        tool_skipped_n = 0
++        slot_draws = 0
++
++        while added_groups < need_groups:
++            if max_tool_skips is not None and tool_skipped_n >= max_tool_skips:
++                break
++            row = self._fetch_one_gen_batch()
++            row_n = max(1, len(row))
++            tool_sel = self._tool_selections(row)[0]
++            if free_sessions_by_tool and not self._has_tool_room(free_sessions_by_tool, tool_sel, rollout_n * row_n):
++                tool_skipped_n += 1
++                continue
++
++            task_keys = self._task_keys(row)
++            accept_p = (
++                float(np.mean([self.replay_buffer.task_accept_prob(tk) for tk in task_keys])) if task_keys else 1.0
++            )
++            forced = slot_draws >= max_draws
++            accepted = forced or (rng.random() < accept_p)
++            self.replay_buffer.record_sampler_decision(accepted=accepted, accept_p=accept_p, forced=forced)
++            if accepted:
++                if free_sessions_by_tool:
++                    self._take_tool_room(free_sessions_by_tool, tool_sel, rollout_n * row_n)
++                rows.append(row)
++                added_groups += row_n
++                slot_draws = 0
++            else:
++                slot_draws += 1
++
++        return rows
++
+     def _add_prompts_to_generate(self, num_prompts: int, free_sessions_by_tool: dict[str, int] | None = None) -> int:
+         """Fill the room of num_prompts groups' sessions, the queued restored groups' sessions before fresh prompts; a
+         group whose row selects a tool without room for its sessions (free_sessions_by_tool, by tool) stays out."""
+@@ -275,8 +414,20 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
+         if free_session_n < rollout_n:
+             return len(reissue_groups)
+ 
++        need_groups = free_session_n // rollout_n
++        if self.replay_buffer.adaptive_sampling_enabled:
++            rows = self._sample_adaptive_rows(
++                need_groups,
++                free_sessions_by_tool=free_sessions_by_tool or None,
++                rollout_n=rollout_n,
++                max_tool_skips=num_prompts if free_sessions_by_tool else None,
++            )
++            if not rows:
++                return len(reissue_groups)
++            return len(reissue_groups) + self._submit_batch_to_rollout(self._stamped_batch(rows))
++
+         if not free_sessions_by_tool:
+-            batch = self._next_train_batch(free_session_n // rollout_n)
++            batch = self._next_train_batch(need_groups)
+             return len(reissue_groups) + self._submit_batch_to_rollout(batch)
+ 
+         # fresh prompts one at a time (an async dataloader fetches single prompts): one whose tool has no room is
+@@ -311,3 +462,138 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
+             tags = [{"is_prompt": True, "status": "pending", "global_steps": dispatch_step} for _ in uids]
+             tq.kv_batch_put(keys=uids, partition_id=partition_id, tags=tags)
+             self.agent_loop_manager.generate_sequences(batch)
++
++    def _get_required_batch_multiple(self, dp_size: int) -> int:
++        if self._joint_grounder_enabled and not self.use_critic:
++            return dp_size
++        return super()._get_required_batch_multiple(dp_size)
++
++    def _compute_advantage(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
++        batch = super()._compute_advantage(batch, metrics)
++        if not self._joint_grounder_enabled:
++            return batch
++
++        # Identify planner (highest index per {uid}_{session_id}) vs grounder sub-trajectories
++        max_idx_by_session: dict[str, int] = {}
++        parsed_rows: list[tuple[bool, str, int]] = []
++        for key, tag in zip(batch.keys, batch.tags, strict=True):
++            if tag.get("is_padding", False):
++                parsed_rows.append((True, "", -1))
++                continue
++            parts = key.rsplit("_", 2)
++            if len(parts) == 3 and parts[2].isdigit():
++                sess = f"{parts[0]}_{parts[1]}"
++                idx = int(parts[2])
++                parsed_rows.append((False, sess, idx))
++                if idx > max_idx_by_session.get(sess, -1):
++                    max_idx_by_session[sess] = idx
++            else:
++                parsed_rows.append((False, key, 0))
++                max_idx_by_session[key] = 0
++
++        data = tq.kv_batch_get(
++            keys=batch.keys, partition_id=batch.partition_id, select_fields=["advantages", "returns", "response_mask"]
++        )
++        advs = data["advantages"]
++        rets = data["returns"]
++        masks = data["response_mask"]
++
++        grounder_keys: list[str] = []
++        scaled_advs = []
++        scaled_rets = []
++        planner_trajs = 0
++        grounder_subtrajs = 0
++        planner_tokens = 0
++        grounder_tokens = 0
++
++        for i, (is_pad, sess, idx) in enumerate(parsed_rows):
++            if is_pad:
++                continue
++            tok_n = int(masks[i].sum().item())
++            if idx < max_idx_by_session[sess]:
++                grounder_subtrajs += 1
++                grounder_tokens += tok_n
++                if abs(self._grounder_adv_scale - 1.0) > 1e-6:
++                    grounder_keys.append(batch.keys[i])
++                    scaled_advs.append(advs[i] * self._grounder_adv_scale)
++                    scaled_rets.append(rets[i] * self._grounder_adv_scale)
++            else:
++                planner_trajs += 1
++                planner_tokens += tok_n
++
++        if grounder_keys:
++            import torch
++
++            upd = TensorDict(
++                {
++                    "advantages": torch.nested.as_nested_tensor(scaled_advs, layout=torch.jagged),
++                    "returns": torch.nested.as_nested_tensor(scaled_rets, layout=torch.jagged),
++                },
++                batch_size=len(grounder_keys),
++            )
++            tq.kv_batch_put(keys=grounder_keys, partition_id=batch.partition_id, fields=upd)
++
++        eff_g = grounder_tokens * self._grounder_adv_scale
++        eff_share = eff_g / max(1.0, planner_tokens + eff_g)
++        metrics["training/joint_grounder/planner_trajs"] = float(planner_trajs)
++        metrics["training/joint_grounder/grounder_subtrajs"] = float(grounder_subtrajs)
++        metrics["training/joint_grounder/planner_tokens"] = float(planner_tokens)
++        metrics["training/joint_grounder/grounder_tokens"] = float(grounder_tokens)
++        metrics["training/joint_grounder/adv_scale"] = float(self._grounder_adv_scale)
++        metrics["training/joint_grounder/grounder_grad_share_est"] = float(eff_share)
++        logger.info(
++            "Phase B.1 joint step batch: planner=%d trajs (%d tok) + grounder=%d subtrajs (%d tok, scale=%.2f, est_grad_share=%.1f%%)",
++            planner_trajs,
++            planner_tokens,
++            grounder_subtrajs,
++            grounder_tokens,
++            self._grounder_adv_scale,
++            eff_share * 100.0,
++        )
++        return batch
++
++    def _update_actor(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
++        if not self._joint_grounder_enabled:
++            return super()._update_actor(batch, metrics)
++
++        # Run ALL planner + grounder sub-trajectories in ONE exact joint FSDP2 gradient step
++        joint_batch_size = len(batch)
++        calculate_entropy = self.config.actor_rollout_ref.actor.calculate_entropy or (
++            self.config.actor_rollout_ref.actor.entropy_coeff != 0.0
++        )
++        distillation_use_topk = (
++            self.distillation_config.distillation_loss.loss_settings.use_topk
++            if is_distillation_enabled(self.config.get("distillation"))
++            else False
++        )
++        distillation_only = False
++        if is_distillation_enabled(self.config.get("distillation")):
++            distillation_loss_cfg = self.distillation_config.distillation_loss
++            distillation_only = (
++                distillation_use_topk
++                and not distillation_loss_cfg.use_task_rewards
++                and not distillation_loss_cfg.use_policy_gradient
++            )
++        score_centering = bool(
++            self.config.actor_rollout_ref.actor.policy_loss.get("rollout_correction", {}).get("score_centering", False)
++        )
++        extra_info = {
++            "calculate_entropy": calculate_entropy,
++            "distillation_use_topk": distillation_use_topk,
++            "distillation_only": distillation_only,
++            "score_centering": score_centering,
++            "global_batch_size": joint_batch_size,
++            "mini_batch_size": joint_batch_size,
++            "epochs": self.config.actor_rollout_ref.actor.ppo_epochs,
++            "seed": self.config.actor_rollout_ref.actor.data_loader_seed,
++            "dataloader_kwargs": {"shuffle": self.config.actor_rollout_ref.actor.shuffle},
++            "temperature": self.config.actor_rollout_ref.rollout.temperature,
++        }
++        batch.extra_info.update(extra_info)
++
++        output: TensorDict = self.actor_rollout_wg.update_actor(batch)
++        output = rename_dict(output["metrics"], "actor/")
++        output["perf/mfu/actor"] = output.pop("actor/mfu")
++        actor_metrics = reduce_metrics(output)
++        metrics.update(actor_metrics)
++        return batch
+diff --git a/pear/agent_loop/grounder_proxy.py b/pear/agent_loop/grounder_proxy.py
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/pear/agent_loop/grounder_proxy.py
+@@ -0,0 +1,277 @@
++from __future__ import annotations
++
++import asyncio
++import base64
++import io
++import os
++import time
++import uuid
++from typing import Any
++
++from aiohttp import web
++from PIL import Image
++
++from pear.utils.logging_utils import get_logger
++from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics, AgentLoopOutput
++
++logger = get_logger(__name__, default_level="INFO")
++
++
++def _env_flag(name: str, default: bool = False) -> bool:
++    raw = os.environ.get(name)
++    if raw is None:
++        return default
++    return raw.strip().lower() in {"1", "true", "yes", "on"}
++
++
++def _decode_data_url_image(url: str) -> Image.Image:
++    if "," in url:
++        _, b64_part = url.split(",", 1)
++    else:
++        b64_part = url
++    raw = base64.b64decode(b64_part)
++    return Image.open(io.BytesIO(raw)).convert("RGB")
++
++
++def _convert_openai_messages(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[Image.Image]]:
++    """Convert OpenAI chat messages (with base64 image_url) into HF processor messages + PIL images."""
++    hf_msgs: list[dict[str, Any]] = []
++    images: list[Image.Image] = []
++    for msg in messages:
++        role = msg.get("role", "user")
++        content = msg.get("content")
++        if isinstance(content, list):
++            blocks: list[dict[str, Any]] = []
++            for part in content:
++                if not isinstance(part, dict):
++                    continue
++                ptype = part.get("type")
++                if ptype == "image_url":
++                    img_url = (part.get("image_url") or {}).get("url", "")
++                    if img_url:
++                        img = _decode_data_url_image(img_url)
++                        images.append(img)
++                        blocks.append({"type": "image", "image": img})
++                elif ptype == "text":
++                    blocks.append({"type": "text", "text": str(part.get("text", ""))})
++            hf_msgs.append({"role": role, "content": blocks})
++        else:
++            hf_msgs.append({"role": role, "content": str(content or "")})
++    return hf_msgs, images
++
++
++def _build_nonthinking_prompt_ids(processor: Any, hf_msgs: list[dict[str, Any]], images: list[Image.Image]) -> list[int]:
++    text = processor.apply_chat_template(
++        hf_msgs,
++        tokenize=False,
++        add_generation_prompt=True,
++        enable_thinking=False,
++    )
++    inputs = processor(text=[text], images=images if images else None, return_tensors="pt")
++    return inputs["input_ids"][0].tolist()
++
++
++class JointGrounderProxy:
++    """Per-worker-process async OpenAI-compatible proxy that routes single-view Grounder requests directly to
++    PEAR's live trained vLLM engines (`server_manager.generate`) and records clean 1-image `AgentLoopOutput`
++    sub-trajectories (with exact rollout logprobs + score-centering top-k heads) for Phase B.1 joint GRPO."""
++
++    _instance: JointGrounderProxy | None = None
++    _lock: asyncio.Lock | None = None
++
++    def __init__(
++        self,
++        *,
++        server_manager: Any,
++        tokenizer: Any,
++        processor: Any,
++        rollout_config: Any,
++    ) -> None:
++        self.server_manager = server_manager
++        self.tokenizer = tokenizer
++        self.processor = processor
++        self.rollout_config = rollout_config
++
++        self.grounder_temperature = float(os.environ.get("WIGGLE_GROUNDER_TEMPERATURE", "1.0") or "1.0")
++        self.max_subtrajs_per_ep = max(1, int(os.environ.get("WIGGLE_MAX_GROUNDER_SUBTRAJS", "12") or "12"))
++        self.prompt_length = int(getattr(rollout_config, "prompt_length", 4096) or 4096)
++        self.topk_log_probs = int(getattr(rollout_config, "topk_log_probs", 0) or 0)
++        self.calculate_log_probs = bool(getattr(rollout_config, "calculate_log_probs", True))
++
++        # episode_uid => {"record": bool, "outputs": list[AgentLoopOutput], "calls": int}
++        self._episodes: dict[str, dict[str, Any]] = {}
++        self._runner: web.AppRunner | None = None
++        self._site: web.TCPSite | None = None
++        self.port: int = 0
++        self.base_url: str = ""
++
++    @classmethod
++    async def get_or_start(
++        cls,
++        server_manager: Any,
++        tokenizer: Any,
++        processor: Any,
++        rollout_config: Any,
++    ) -> JointGrounderProxy:
++        if cls._instance is not None and cls._instance.port > 0:
++            return cls._instance
++        if cls._lock is None:
++            cls._lock = asyncio.Lock()
++        async with cls._lock:
++            if cls._instance is not None and cls._instance.port > 0:
++                return cls._instance
++            proxy = cls(
++                server_manager=server_manager,
++                tokenizer=tokenizer,
++                processor=processor,
++                rollout_config=rollout_config,
++            )
++            await proxy._start()
++            cls._instance = proxy
++            return proxy
++
++    async def _start(self) -> None:
++        app = web.Application(client_max_size=32 * 1024 * 1024)
++        app.router.add_post("/v1/chat/completions", self._handle_chat_completions)
++        app.router.add_get("/health", self._handle_health)
++        runner = web.AppRunner(app, access_log=None)
++        await runner.setup()
++        host = os.environ.get("WIGGLE_GROUNDER_PROXY_HOST", "127.0.0.1")
++        site = web.TCPSite(runner, host=host, port=0)
++        await site.start()
++        sockets = site._server.sockets if site._server is not None else []
++        if not sockets:
++            raise RuntimeError("JointGrounderProxy failed to bind a local port")
++        self.port = int(sockets[0].getsockname()[1])
++        self.base_url = f"http://{host}:{self.port}/v1"
++        self._runner = runner
++        self._site = site
++        logger.info(
++            "JointGrounderProxy listening at %s (T=%.2f top_p=1.0 topk=%d max_subtrajs=%d)",
++            self.base_url,
++            self.grounder_temperature,
++            self.topk_log_probs,
++            self.max_subtrajs_per_ep,
++        )
++
++    def register_episode(self, episode_uid: str, *, record: bool = True) -> None:
++        self._episodes[str(episode_uid)] = {"record": bool(record), "outputs": [], "calls": 0}
++
++    def clear_episode(self, episode_uid: str) -> None:
++        ep = self._episodes.get(str(episode_uid))
++        if ep is not None:
++            ep["outputs"].clear()
++            ep["calls"] = 0
++
++    def pop_episode(self, episode_uid: str) -> list[AgentLoopOutput]:
++        ep = self._episodes.pop(str(episode_uid), None)
++        if ep is None:
++            return []
++        return list(ep["outputs"])
++
++    async def _handle_health(self, request: web.Request) -> web.Response:
++        return web.json_response({"status": "ok", "port": self.port})
++
++    async def _handle_chat_completions(self, request: web.Request) -> web.Response:
++        try:
++            body = await request.json()
++        except Exception as exc:
++            return web.json_response({"error": f"invalid json: {exc}"}, status=400)
++
++        episode_uid = str(request.headers.get("X-Wiggle-Episode-Uid", "")).strip()
++        ep_state = self._episodes.get(episode_uid) if episode_uid else None
++        record = bool(ep_state and ep_state["record"])
++
++        messages = body.get("messages") or []
++        max_tokens = min(256, max(16, int(body.get("max_tokens") or 128)))
++        loop = asyncio.get_running_loop()
++
++        try:
++            hf_msgs, images = await loop.run_in_executor(None, _convert_openai_messages, messages)
++            prompt_ids = await loop.run_in_executor(None, _build_nonthinking_prompt_ids, self.processor, hf_msgs, images)
++        except Exception as exc:
++            logger.warning("JointGrounderProxy prompt build failed: %r", exc)
++            return web.json_response({"error": f"prompt build failed: {exc}"}, status=400)
++
++        prompt_within_budget = len(prompt_ids) <= self.prompt_length
++        if not prompt_within_budget:
++            logger.warning(
++                "JointGrounderProxy prompt_len=%d exceeds prompt_length=%d (ep=%s); serving without recording",
++                len(prompt_ids),
++                self.prompt_length,
++                episode_uid,
++            )
++
++        # Enforce exact full-policy sampling (top_p=1.0, top_k=-1) for PEAR score centering compatibility
++        sp: dict[str, Any] = {
++            "temperature": self.grounder_temperature,
++            "top_p": 1.0,
++            "top_k": -1,
++            "repetition_penalty": 1.0,
++            "max_tokens": max_tokens,
++            "logprobs": self.calculate_log_probs,
++            "topk_log_probs": self.topk_log_probs if record else 0,
++        }
++
++        try:
++            t0 = time.monotonic()
++            token_out = await self.server_manager.generate(
++                request_id=f"grd-{uuid.uuid4().hex}",
++                prompt_ids=prompt_ids,
++                sampling_params=sp,
++                image_data=images if images else None,
++            )
++            gen_s = time.monotonic() - t0
++        except Exception as exc:
++            logger.warning("JointGrounderProxy vLLM generate failed (ep=%s): %r", episode_uid, exc)
++            return web.json_response({"error": f"vLLM generate failed: {exc}"}, status=503)
++
++        token_ids = list(token_out.token_ids or [])
++        if getattr(token_out, "stop_reason", None) == "aborted" and not token_ids:
++            return web.json_response({"error": "vLLM request aborted during rollout drain"}, status=503)
++        text = await loop.run_in_executor(None, lambda: self.tokenizer.decode(token_ids, skip_special_tokens=True))
++
++        if ep_state is not None:
++            ep_state["calls"] += 1
++            if record and prompt_within_budget and token_ids and len(ep_state["outputs"]) < self.max_subtrajs_per_ep:
++                extra = dict(token_out.extra_fields or {})
++                gs = extra.get("global_steps")
++                if gs is not None:
++                    extra.setdefault("min_global_steps", gs)
++                    extra.setdefault("max_global_steps", gs)
++                topk_ok = True
++                if self.topk_log_probs > 0:
++                    t_ids = extra.get("response_topk_ids")
++                    t_lps = extra.get("response_topk_log_probs")
++                    if t_ids is None or t_lps is None or len(t_ids) != len(token_ids):
++                        topk_ok = False
++                if topk_ok:
++                    extra["role"] = "grounder"
++                    sub_out = AgentLoopOutput(
++                        prompt_ids=prompt_ids,
++                        response_ids=token_ids,
++                        response_mask=[1] * len(token_ids),
++                        response_logprobs=list(token_out.log_probs) if token_out.log_probs else None,
++                        routed_experts=token_out.routed_experts,
++                        multi_modal_data={"images": images} if images else None,
++                        num_turns=2,
++                        metrics=AgentLoopMetrics(generate_sequences=gen_s),
++                        extra_fields=extra,
++                    )
++                    ep_state["outputs"].append(sub_out)
++
++        return web.json_response(
++            {
++                "id": f"chatcmpl-grd-{uuid.uuid4().hex[:12]}",
++                "object": "chat.completion",
++                "created": int(time.time()),
++                "model": str(body.get("model") or "qwen35-9b"),
++                "choices": [
++                    {
++                        "index": 0,
++                        "message": {"role": "assistant", "content": text},
++                        "finish_reason": "stop",
++                    }
++                ],
++            }
++        )

@@ -506,6 +506,8 @@ def test_pear_bridge_shell_scripts_syntax_and_patch_format():
         root / "pear_bridge/recipes/start_ray_4xh100.sh",
         root / "pear_bridge/recipes/run_phase_a_4xh100.sh",
         root / "pear_bridge/recipes/run_pear_3d_baseline_4xh100.sh",
+        root / "pear_bridge/recipes/start_ray_8xb300.sh",
+        root / "pear_bridge/recipes/run_8xb300.sh",
     ]
     for sh in scripts:
         assert sh.exists(), f"Missing script {sh}"
@@ -516,10 +518,13 @@ def test_pear_bridge_shell_scripts_syntax_and_patch_format():
     txt = patch_p.read_text()
     for target in (
         "a/pear/agent_loop/agent_loop.py",
+        "a/pear/agent_loop/grounder_proxy.py",
         "a/pear/agent_loop/tool_parser.py",
         "a/pear/envs/tool.py",
         "a/pear/sim/env.py",
         "a/pear/sim/server.py",
+        "a/pear/trainer/replay_buffer.py",
+        "a/pear/trainer/trainer.py",
     ):
         assert target in txt
     for json_p in (root / "pear_bridge/wiggle_libero/configs").glob("*.json"):
@@ -542,6 +547,17 @@ def test_pear_bridge_shell_scripts_syntax_and_patch_format():
     assert "WIGGLE_MAX_TURN_TOKENS:-8192" in phase_a_txt
     assert "MAX_RESPONSE:-40960" in phase_a_txt
     assert "mujoco_noisy" not in phase_a_txt
+
+    # Verify 8xB300 high-speed scripts: no GPU model assertion, full B300 defaults, 8192 cap, 64 SAM2/EGL on GPUs 4-7
+    b300_run_txt = (root / "pear_bridge/recipes/run_8xb300.sh").read_text()
+    b300_ray_txt = (root / "pear_bridge/recipes/start_ray_8xb300.sh").read_text()
+    assert "nvidia-smi" not in b300_run_txt and "nvidia-smi" not in b300_ray_txt
+    assert "GPU:-b300_8gpu" in b300_run_txt
+    assert "WIGGLE_SAM2_GPUS:-4,5,6,7" in b300_run_txt
+    assert "WIGGLE_SESSION_CAP:-64" in b300_run_txt
+    assert "WIGGLE_MAX_TURN_TOKENS:-8192" in b300_run_txt
+    assert "WIGGLE_JOINT_GROUNDER:-1" in b300_run_txt
+    assert (root / "docs/RL_SETUP_DEBUG_AND_8xB300.md").exists()
 
 
 def test_patched_tool_parser_extract_last_json_object():
