@@ -557,6 +557,10 @@ def test_pear_bridge_shell_scripts_syntax_and_patch_format():
     assert "WIGGLE_SESSION_CAP:-64" in b300_run_txt
     assert "WIGGLE_MAX_TURN_TOKENS:-8192" in b300_run_txt
     assert "WIGGLE_JOINT_GROUNDER:-1" in b300_run_txt
+    assert "WIGGLE_GROUNDER_EPI_GATING:-1" in b300_run_txt
+    assert "WIGGLE_GROUNDER_EPI_GATING:-1" in phase_a_txt
+    assert "WIGGLE_GROUNDER_NEG_CONSISTENT_SCALE:-0.0" in phase_a_txt
+    assert "WIGGLE_GROUNDER_EPI_PENALTY:-0.35" in phase_a_txt
     assert (root / "docs/RL_SETUP_DEBUG_AND_8xB300.md").exists()
 
 
@@ -666,3 +670,78 @@ def test_phase_b1_joint_grounder_plumbing(monkeypatch: pytest.MonkeyPatch):
             "_grounder_episode_uid": "ep-uid-456",
         }
     )
+
+
+def test_p1_epipolar_overlay_disable_and_feedback(monkeypatch: pytest.MonkeyPatch):
+    """Verify P1 disable_epipolar_overlay skips green-line re-query, tags clean pairs, and guards overlay with X-Wiggle-Record=0."""
+    import types as _types
+    from wiggle2click.types import TrackingState
+    from wiggle2click.vlm import GrounderOnlyBackend
+
+    fake_openai = _types.ModuleType("openai")
+    fake_openai.OpenAI = lambda **kw: object()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "openai", fake_openai)
+
+    env = SyntheticTabletopEnv(TabletopConfig(seed=7))
+    env.reset(ee_pos=np.array([0.0, 0.0, 0.22]), obj_pos=np.array([0.05, -0.03, 0.04]))
+    batch = env.read_cameras()
+    tcp1, tcp2 = env.project_point_both_views(env.ee_pos)
+    state = TrackingState(pixels=np.concatenate([tcp1, tcp2]), visibility=np.ones(4, dtype=np.float64))
+    # Finite-difference 4x3 Jacobian at current TCP
+    eps = 1e-3
+    J = np.zeros((4, 3), dtype=np.float64)
+    for k in range(3):
+        dp = np.zeros(3)
+        dp[k] = eps
+        p1p, p2p = env.project_point_both_views(env.ee_pos + dp)
+        p1m, p2m = env.project_point_both_views(env.ee_pos - dp)
+        J[0:2, k] = (p1p - p1m) / (2 * eps)
+        J[2:4, k] = (p2p - p2m) / (2 * eps)
+
+    # Deliberately inconsistent boxes across V1 & V2 (guaranteed epi > 0.22)
+    def _run_case(disable_overlay: bool):
+        g = GrounderOnlyBackend(
+            model="qwen35-9b",
+            base_url="http://127.0.0.1:18022/v1",
+            temperature=1.0,
+            disable_epipolar_overlay=disable_overlay,
+        )
+        calls: list[dict[str, Any]] = []
+        feedbacks: list[tuple[str, float, bool, float]] = []
+
+        def _fake_call(img_rgb, prompt, max_tokens=None, extra_headers=None):
+            calls.append({"headers": dict(extra_headers or {}), "prompt": prompt})
+            hdr = extra_headers or {}
+            if hdr.get("X-Wiggle-View") == "v1":
+                return {"bbox_2d": [150, 150, 210, 210]}, "", 0.05
+            if hdr.get("X-Wiggle-View") == "v2":
+                return {"bbox_2d": [800, 800, 860, 860]}, "", 0.05
+            return {"bbox_2d": [500, 500, 560, 560]}, "", 0.05
+
+        monkeypatch.setattr(g, "_call_json_single_image", _fake_call)
+        monkeypatch.setattr(
+            g,
+            "_report_epipolar_feedback",
+            lambda pid, res, ok, tau: feedbacks.append((pid, res, ok, tau)),
+        )
+        out = g.ground_target_dual_view("black bowl", batch, state, J, tau_epi=0.22)
+        return out, calls, feedbacks
+
+    # Case 1: training mode (disable_epipolar_overlay=True) -> exactly 2 clean calls, 0 green-line calls, feedback emitted
+    out_train, calls_train, fb_train = _run_case(disable_overlay=True)
+    assert len(calls_train) == 2
+    pair_ids = {c["headers"]["X-Wiggle-Pair-Id"] for c in calls_train}
+    assert len(pair_ids) == 1
+    assert {c["headers"]["X-Wiggle-View"] for c in calls_train} == {"v1", "v2"}
+    assert all(c["headers"]["X-Wiggle-Record"] == "1" for c in calls_train)
+    assert out_train["epipolar_disambiguated"] is False
+    assert out_train["epipolar_consistent"] is False
+    assert len(fb_train) == 1
+    assert fb_train[0][0] == next(iter(pair_ids))
+    assert fb_train[0][1] > 0.22 and fb_train[0][2] is False and fb_train[0][3] == 0.22
+
+    # Case 2: inference mode (disable_epipolar_overlay=False) -> 3rd green-line call explicitly marked X-Wiggle-Record=0
+    _, calls_eval, fb_eval = _run_case(disable_overlay=False)
+    assert len(calls_eval) == 3
+    assert calls_eval[2]["headers"].get("X-Wiggle-Record") == "0"
+    assert len(fb_eval) == 1 and fb_eval[0][2] is False

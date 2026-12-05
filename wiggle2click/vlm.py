@@ -618,7 +618,9 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         self.system_prompt = system_prompt or default_sp
         self.timeout = timeout
         self.client = OpenAI(base_url=base_url, api_key=api_key or "EMPTY")
+        self._joint_base_url: Optional[str] = None
         self._extra_request_headers: Optional[dict[str, str]] = None
+        self.disable_epipolar_overlay: bool = False
         self.last_vlm_time_s: float = 0.0
         self.last_prompt_text: str = ""
         self.last_raw_reasoning: str = ""
@@ -641,6 +643,7 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         messages: list[dict],
         think_flag: Optional[bool],
         max_tokens: int,
+        extra_headers: Optional[dict[str, str]] = None,
     ) -> dict:
         # Qwen3.5 thinking mode requires non-zero sampling (temp=0.6, top_p=0.95) to prevent CoT repetition loops;
         # non-thinking grounding defaults to temperature=0.0 unless grounding_temperature > 0 is explicitly set (e.g. RL exploration).
@@ -677,15 +680,64 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
             eb["chat_template_kwargs"] = ctk
         if eb:
             kwargs["extra_body"] = eb
-        if self._extra_request_headers:
-            kwargs["extra_headers"] = dict(self._extra_request_headers)
+        if self._extra_request_headers or extra_headers:
+            merged_headers = dict(self._extra_request_headers or {})
+            if extra_headers:
+                merged_headers.update(extra_headers)
+            kwargs["extra_headers"] = merged_headers
         return kwargs
+
+    def _report_epipolar_feedback(
+        self,
+        pair_id: str,
+        epipolar_residual: float,
+        epipolar_consistent: bool,
+        tau_epi: float,
+    ) -> None:
+        """Send per-pair zero-calibration SVD epipolar residual to JointGrounderProxy (non-fatal, localhost)."""
+        ep_uid = (getattr(self, "_extra_request_headers", None) or {}).get("X-Wiggle-Episode-Uid", "")
+        base_url = (getattr(self, "_joint_base_url", None) or "").rstrip("/")
+        if not base_url or not ep_uid or not pair_id:
+            return
+        try:
+            import urllib.request
+
+            url = f"{base_url}/epipolar_feedback"
+            payload = json.dumps(
+                {
+                    "episode_uid": str(ep_uid),
+                    "pair_id": str(pair_id),
+                    "epipolar_residual": float(epipolar_residual),
+                    "epipolar_consistent": bool(epipolar_consistent),
+                    "tau_epi": float(tau_epi),
+                }
+            ).encode("utf-8")
+            req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(req, timeout=2.0) as resp:
+                resp.read()
+        except Exception:
+            pass
+
+    def _call_json_single_image_tagged(
+        self,
+        img_rgb: np.ndarray,
+        prompt: str,
+        max_tokens: Optional[int] = None,
+        extra_headers: Optional[dict[str, str]] = None,
+    ) -> tuple[Any, str, float]:
+        """Wrapper around _call_json_single_image that stays compatible with 3-arg test mocks."""
+        try:
+            return self._call_json_single_image(img_rgb, prompt, max_tokens, extra_headers)
+        except TypeError:
+            return self._call_json_single_image(img_rgb, prompt, max_tokens)
 
     def _call_json_single_image(
         self,
         img_rgb: np.ndarray,
         prompt: str,
         max_tokens: Optional[int] = None,
+        extra_headers: Optional[dict[str, str]] = None,
     ) -> tuple[Any, str, float]:
         """Query the SAME VLM on ONE clean un-annotated RGB image and parse JSON (bbox_2d / contact points)."""
         messages = [
@@ -706,7 +758,9 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
 
         for think_flag in attempts:
             try:
-                kwargs = self._build_completion_kwargs(messages, think_flag, max_tokens=tok_cap)
+                kwargs = self._build_completion_kwargs(
+                    messages, think_flag, max_tokens=tok_cap, extra_headers=extra_headers
+                )
                 resp = self.client.chat.completions.create(**kwargs)
                 msg = resp.choices[0].message
                 content = (msg.content or "").strip()
@@ -776,10 +830,25 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
                 "- If the description refers to a top surface, box the flat top surface.\n"
                 'Output ONLY JSON: {"bbox_2d": [x1, y1, x2, y2]}'
             )
+        import uuid as _uuid
+
+        pair_id = _uuid.uuid4().hex[:12]
         t_par0 = time.time()
         with ThreadPoolExecutor(max_workers=2) as pool:
-            f1 = pool.submit(self._call_json_single_image, batch.view1, p_single)
-            f2 = pool.submit(self._call_json_single_image, batch.view2, p_single)
+            f1 = pool.submit(
+                self._call_json_single_image_tagged,
+                batch.view1,
+                p_single,
+                None,
+                {"X-Wiggle-Pair-Id": pair_id, "X-Wiggle-View": "v1", "X-Wiggle-Record": "1"},
+            )
+            f2 = pool.submit(
+                self._call_json_single_image_tagged,
+                batch.view2,
+                p_single,
+                None,
+                {"X-Wiggle-Pair-Id": pair_id, "X-Wiggle-View": "v2", "X-Wiggle-Record": "1"},
+            )
             d1, r1, _ = f1.result()
             d2, r2, _ = f2.result()
         t_pair = time.time() - t_par0
@@ -794,12 +863,14 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         c2_px = norm1000_to_pixels([0.5 * (bbox2[0] + bbox2[2]), 0.5 * (bbox2[1] + bbox2[3])], batch.shape2)
         u0_tcp = state.tcp_pixels()
         epi = epipolar_consistency_check(J, np.concatenate([c1_px, c2_px]) - u0_tcp, tau_epi=tau_epi)
+        # Report raw un-annotated dual-view SVD epipolar residual for P1 implicit epipolar-gated Grounder RL
+        self._report_epipolar_feedback(pair_id, float(epi.residual), bool(epi.is_consistent), float(tau_epi))
 
         disambig = False
         epi_seg = None
         t3 = 0.0
         r3 = ""
-        if not epi.is_consistent:
+        if (not epi.is_consistent) and (not getattr(self, "disable_epipolar_overlay", False)):
             epi_seg = compute_epipolar_line_view2(u0_tcp, c1_px, epi.null_vector, batch.shape2)
             if epi_seg is not None:
                 ann2 = batch.view2.copy()
@@ -811,7 +882,10 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
                     'Output ONLY JSON: {"bbox_2d": [x1, y1, x2, y2]}'
                 )
                 try:
-                    d2_alt, r3, t3 = self._call_json_single_image(ann2, p_epi)
+                    # Never record green-line overlay calls into clean single-image RL training trajectories!
+                    d2_alt, r3, t3 = self._call_json_single_image_tagged(
+                        ann2, p_epi, None, {"X-Wiggle-Record": "0"}
+                    )
                     bbox2_alt = _extract_bbox_from_parsed(d2_alt)
                     if bbox2_alt is not None:
                         c2_alt = norm1000_to_pixels(
@@ -903,10 +977,25 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
             'strictly EXCLUDE the robot gripper body, wrist, and fingers.\n'
             'Output ONLY JSON: {"bbox_2d": [x1, y1, x2, y2]}'
         )
+        import uuid as _uuid
+
+        pair_id = _uuid.uuid4().hex[:12]
         t_h0 = time.time()
         with ThreadPoolExecutor(max_workers=2) as pool:
-            fh1 = pool.submit(self._call_json_single_image, crop1, p_held)
-            fh2 = pool.submit(self._call_json_single_image, crop2, p_held)
+            fh1 = pool.submit(
+                self._call_json_single_image_tagged,
+                crop1,
+                p_held,
+                None,
+                {"X-Wiggle-Pair-Id": pair_id, "X-Wiggle-View": "v1_held", "X-Wiggle-Record": "1"},
+            )
+            fh2 = pool.submit(
+                self._call_json_single_image_tagged,
+                crop2,
+                p_held,
+                None,
+                {"X-Wiggle-Pair-Id": pair_id, "X-Wiggle-View": "v2_held", "X-Wiggle-Record": "1"},
+            )
             d1, r1, _ = fh1.result()
             d2, r2, _ = fh2.result()
         t_hpair = time.time() - t_h0
@@ -920,11 +1009,12 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         bbox1, c1_px = _crop_bbox_to_full(bc1, x0_1, y0_1, side1, (h1, w1))
         bbox2, c2_px = _crop_bbox_to_full(bc2, x0_2, y0_2, side2, (h2, w2))
         epi = epipolar_consistency_check(J, np.concatenate([c1_px, c2_px]) - u0_tcp, tau_epi=tau_epi)
+        self._report_epipolar_feedback(pair_id, float(epi.residual), bool(epi.is_consistent), float(tau_epi))
 
         disambig = False
         t3 = 0.0
         r3 = ""
-        if not epi.is_consistent:
+        if (not epi.is_consistent) and (not getattr(self, "disable_epipolar_overlay", False)):
             # Bidirectional epipolar disambiguation on the TCP crops: evaluate BOTH hypotheses
             # (trust V1 -> re-ground V2, AND trust V2 -> re-ground V1), then pick the epipolar-consistent
             # pair physically closest to TCP u0_tcp (so a wrist/arm false positive can never beat the held object!).
@@ -946,7 +1036,7 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
                     'Output ONLY JSON: {"bbox_2d": [x1, y1, x2, y2]}'
                 )
                 try:
-                    d2_alt, r_a, t_a = self._call_json_single_image(ann2, p_epi2)
+                    d2_alt, r_a, t_a = self._call_json_single_image_tagged(ann2, p_epi2, None, {"X-Wiggle-Record": "0"})
                     t3 += t_a
                     bc2_alt = _extract_bbox_from_parsed(d2_alt)
                     if bc2_alt is not None:
@@ -975,7 +1065,7 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
                     'Output ONLY JSON: {"bbox_2d": [x1, y1, x2, y2]}'
                 )
                 try:
-                    d1_alt, r_b, t_b = self._call_json_single_image(ann1, p_epi1)
+                    d1_alt, r_b, t_b = self._call_json_single_image_tagged(ann1, p_epi1, None, {"X-Wiggle-Record": "0"})
                     t3 += t_b
                     bc1_alt = _extract_bbox_from_parsed(d1_alt)
                     if bc1_alt is not None:
@@ -1301,6 +1391,7 @@ class GrounderOnlyBackend(OpenAICompatibleGUIAgent):
         prompt_mode: str = "pure",
         timeout: float = 60.0,
         max_retries: int = 2,
+        disable_epipolar_overlay: bool = False,
     ):
         eff_temp = float(temperature)
         super().__init__(
@@ -1321,6 +1412,7 @@ class GrounderOnlyBackend(OpenAICompatibleGUIAgent):
         )
         self.grounder_max_retries = max(0, int(max_retries))
         self._joint_base_url: Optional[str] = str(base_url or "")
+        self.disable_epipolar_overlay = bool(disable_epipolar_overlay)
 
     def set_joint_grounder(self, base_url: str, episode_uid: str) -> None:
         """Route single-view Grounder calls to the live RL AgentLoopWorkerTQ proxy for Phase B.1 joint GRPO."""
@@ -1337,11 +1429,14 @@ class GrounderOnlyBackend(OpenAICompatibleGUIAgent):
         img_rgb: np.ndarray,
         prompt: str,
         max_tokens: Optional[int] = None,
+        extra_headers: Optional[dict[str, str]] = None,
     ) -> tuple[Any, str, float]:
         last_exc: Optional[Exception] = None
         for attempt in range(self.grounder_max_retries + 1):
             try:
-                return super()._call_json_single_image(img_rgb, prompt, max_tokens=max_tokens)
+                return super()._call_json_single_image(
+                    img_rgb, prompt, max_tokens=max_tokens, extra_headers=extra_headers
+                )
             except ValueError as exc:
                 msg = str(exc)
                 is_transport = any(

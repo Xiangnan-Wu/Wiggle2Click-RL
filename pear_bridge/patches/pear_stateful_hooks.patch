@@ -714,7 +714,7 @@ index 02f7323..48434f7 100644
 +
          return metrics
 diff --git a/pear/trainer/trainer.py b/pear/trainer/trainer.py
-index 3eef66a..e5492cd 100644
+index 3eef66a..1968aa2 100644
 --- a/pear/trainer/trainer.py
 +++ b/pear/trainer/trainer.py
 @@ -1,15 +1,24 @@
@@ -833,20 +833,33 @@ index 3eef66a..e5492cd 100644
      @staticmethod
      def _take_tool_room(
          free_sessions_by_tool: dict[str, int], tool_selection: list[str] | None, session_n: int
-@@ -136,6 +202,12 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
+@@ -136,6 +202,25 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
          super().__init__(config)
          # restored in-flight prompt groups the refill sends first, under the session cap
          self._reissue_queue: list[RestoredGroup] = []
 +        self._adaptive_rng = random.Random(time.time_ns())
 +        self._adaptive_startup_offset_done = False
 +        self._joint_grounder_enabled = _env_flag("WIGGLE_JOINT_GROUNDER", False)
-+        self._grounder_adv_scale = float(os.environ.get("WIGGLE_GROUNDER_ADV_SCALE", "1.5") or "1.5")
++        self._grounder_adv_scale = float(os.environ.get("WIGGLE_GROUNDER_ADV_SCALE", "2.5") or "2.5")
++        self._grounder_epi_gating = _env_flag("WIGGLE_GROUNDER_EPI_GATING", True)
++        self._grounder_neg_consistent_scale = float(
++            os.environ.get("WIGGLE_GROUNDER_NEG_CONSISTENT_SCALE", "0.0") or "0.0"
++        )
++        self._grounder_epi_penalty = float(os.environ.get("WIGGLE_GROUNDER_EPI_PENALTY", "0.35") or "0.35")
++        self._grounder_epi_tau = float(os.environ.get("WIGGLE_GROUNDER_EPI_TAU", "0.22") or "0.22")
 +        if self._joint_grounder_enabled:
-+            logger.info("Phase B.1 Joint Planner+Grounder GRPO enabled (grounder_adv_scale=%.2f)", self._grounder_adv_scale)
++            logger.info(
++                "Phase B.1 Joint Planner+Grounder GRPO enabled (adv_scale=%.2f, epi_gating=%s, neg_consistent_scale=%.2f, epi_penalty=%.2f, tau=%.2f)",
++                self._grounder_adv_scale,
++                self._grounder_epi_gating,
++                self._grounder_neg_consistent_scale,
++                self._grounder_epi_penalty,
++                self._grounder_epi_tau,
++            )
  
      def _setup(self) -> None:
          # next to hybrid replicas the standalone ranks follow theirs, which the training worker group sets
-@@ -248,6 +320,73 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
+@@ -248,6 +333,73 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
          if self.replay_buffer.max_inflight_sessions is None:
              super()._add_batch_to_generate()
  
@@ -920,7 +933,7 @@ index 3eef66a..e5492cd 100644
      def _add_prompts_to_generate(self, num_prompts: int, free_sessions_by_tool: dict[str, int] | None = None) -> int:
          """Fill the room of num_prompts groups' sessions, the queued restored groups' sessions before fresh prompts; a
          group whose row selects a tool without room for its sessions (free_sessions_by_tool, by tool) stays out."""
-@@ -275,8 +414,20 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
+@@ -275,8 +427,20 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
          if free_session_n < rollout_n:
              return len(reissue_groups)
  
@@ -942,7 +955,7 @@ index 3eef66a..e5492cd 100644
              return len(reissue_groups) + self._submit_batch_to_rollout(batch)
  
          # fresh prompts one at a time (an async dataloader fetches single prompts): one whose tool has no room is
-@@ -311,3 +462,138 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
+@@ -311,3 +475,229 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
              tags = [{"is_prompt": True, "status": "pending", "global_steps": dispatch_step} for _ in uids]
              tq.kv_batch_put(keys=uids, partition_id=partition_id, tags=tags)
              self.agent_loop_manager.generate_sequences(batch)
@@ -975,12 +988,16 @@ index 3eef66a..e5492cd 100644
 +                parsed_rows.append((False, key, 0))
 +                max_idx_by_session[key] = 0
 +
++        select_cols = ["advantages", "returns", "response_mask"]
++        if self._grounder_epi_gating:
++            select_cols.append("extra_fields")
 +        data = tq.kv_batch_get(
-+            keys=batch.keys, partition_id=batch.partition_id, select_fields=["advantages", "returns", "response_mask"]
++            keys=batch.keys, partition_id=batch.partition_id, select_fields=select_cols
 +        )
 +        advs = data["advantages"]
 +        rets = data["returns"]
 +        masks = data["response_mask"]
++        extra_fields_col = data["extra_fields"] if "extra_fields" in data.keys() else None
 +
 +        grounder_keys: list[str] = []
 +        scaled_advs = []
@@ -990,20 +1007,87 @@ index 3eef66a..e5492cd 100644
 +        planner_tokens = 0
 +        grounder_tokens = 0
 +
++        # P1 Asymmetric Epipolar-Gated Grounder RL telemetry
++        epi_tagged_subtrajs = 0
++        epi_res_sum = 0.0
++        epi_viol_subtrajs = 0
++        pos_reinforced_subtrajs = 0
++        neg_masked_consistent_subtrajs = 0
++        epi_penalized_subtrajs = 0
++        sum_grounder_adv = 0.0
++        eff_g_tok_weight = 0.0
++        eff_p_tok_weight = 0.0
++
 +        for i, (is_pad, sess, idx) in enumerate(parsed_rows):
 +            if is_pad:
 +                continue
++            adv_i = advs[i]
++            ret_i = rets[i]
++            mask_f = masks[i].to(dtype=adv_i.dtype, device=adv_i.device)
 +            tok_n = int(masks[i].sum().item())
++            ep_adv = float((adv_i * mask_f).sum().item()) / max(1.0, float(tok_n))
++
 +            if idx < max_idx_by_session[sess]:
 +                grounder_subtrajs += 1
 +                grounder_tokens += tok_n
-+                if abs(self._grounder_adv_scale - 1.0) > 1e-6:
++
++                if self._grounder_epi_gating:
++                    ef: dict[str, Any] = {}
++                    if extra_fields_col is not None:
++                        raw_ef = extra_fields_col[i]
++                        raw_ef = getattr(raw_ef, "data", raw_ef)
++                        if isinstance(raw_ef, dict):
++                            ef = raw_ef
++
++                    epi_res_raw = ef.get("epipolar_residual")
++                    epi_ok_raw = ef.get("epipolar_consistent")
++                    tau_raw = ef.get("tau_epi")
++                    tau = float(tau_raw) if tau_raw is not None else self._grounder_epi_tau
++                    has_epi = epi_res_raw is not None
++                    epi_res = float(epi_res_raw) if has_epi else 0.0
++                    if has_epi:
++                        epi_ok = bool(epi_ok_raw) if epi_ok_raw is not None else (epi_res <= tau)
++                        epi_tagged_subtrajs += 1
++                        epi_res_sum += epi_res
++                        if not epi_ok:
++                            epi_viol_subtrajs += 1
++                    else:
++                        epi_ok = True
++
++                    if has_epi and (not epi_ok):
++                        excess = max(0.0, epi_res - tau) / max(1e-3, tau)
++                        p_epi = self._grounder_epi_penalty * min(1.5, excess)
++                        if ep_adv < 0.0:
++                            target_adv = self._grounder_adv_scale * ep_adv - p_epi
++                        else:
++                            target_adv = -p_epi
++                        epi_penalized_subtrajs += 1
++                    else:
++                        if ep_adv > 0.0:
++                            target_adv = self._grounder_adv_scale * ep_adv
++                            pos_reinforced_subtrajs += 1
++                        else:
++                            target_adv = self._grounder_neg_consistent_scale * ep_adv
++                            neg_masked_consistent_subtrajs += 1
++
++                    new_adv = mask_f * float(target_adv)
 +                    grounder_keys.append(batch.keys[i])
-+                    scaled_advs.append(advs[i] * self._grounder_adv_scale)
-+                    scaled_rets.append(rets[i] * self._grounder_adv_scale)
++                    scaled_advs.append(new_adv)
++                    scaled_rets.append(new_adv.clone())
++                    sum_grounder_adv += float(target_adv)
++                    eff_g_tok_weight += abs(float(target_adv)) * float(tok_n)
++                else:
++                    if abs(self._grounder_adv_scale - 1.0) > 1e-6:
++                        grounder_keys.append(batch.keys[i])
++                        scaled_advs.append(adv_i * self._grounder_adv_scale)
++                        scaled_rets.append(ret_i * self._grounder_adv_scale)
++                    target_adv = ep_adv * self._grounder_adv_scale
++                    sum_grounder_adv += float(target_adv)
++                    eff_g_tok_weight += abs(float(target_adv)) * float(tok_n)
 +            else:
 +                planner_trajs += 1
 +                planner_tokens += tok_n
++                eff_p_tok_weight += abs(float(ep_adv)) * float(tok_n)
 +
 +        if grounder_keys:
 +            import torch
@@ -1017,22 +1101,42 @@ index 3eef66a..e5492cd 100644
 +            )
 +            tq.kv_batch_put(keys=grounder_keys, partition_id=batch.partition_id, fields=upd)
 +
-+        eff_g = grounder_tokens * self._grounder_adv_scale
-+        eff_share = eff_g / max(1.0, planner_tokens + eff_g)
++        eff_share = eff_g_tok_weight / max(1e-6, eff_p_tok_weight + eff_g_tok_weight)
++        mean_epi_res = (epi_res_sum / epi_tagged_subtrajs) if epi_tagged_subtrajs > 0 else 0.0
++        epi_viol_rate = (epi_viol_subtrajs / epi_tagged_subtrajs) if epi_tagged_subtrajs > 0 else 0.0
++        mean_g_adv = (sum_grounder_adv / grounder_subtrajs) if grounder_subtrajs > 0 else 0.0
++
 +        metrics["training/joint_grounder/planner_trajs"] = float(planner_trajs)
 +        metrics["training/joint_grounder/grounder_subtrajs"] = float(grounder_subtrajs)
 +        metrics["training/joint_grounder/planner_tokens"] = float(planner_tokens)
 +        metrics["training/joint_grounder/grounder_tokens"] = float(grounder_tokens)
 +        metrics["training/joint_grounder/adv_scale"] = float(self._grounder_adv_scale)
 +        metrics["training/joint_grounder/grounder_grad_share_est"] = float(eff_share)
++        metrics["training/joint_grounder/epi_gating"] = 1.0 if self._grounder_epi_gating else 0.0
++        metrics["training/joint_grounder/epi_tagged_subtrajs"] = float(epi_tagged_subtrajs)
++        metrics["training/joint_grounder/mean_epi_residual"] = float(mean_epi_res)
++        metrics["training/joint_grounder/epi_violation_rate"] = float(epi_viol_rate)
++        metrics["training/joint_grounder/pos_reinforced_subtrajs"] = float(pos_reinforced_subtrajs)
++        metrics["training/joint_grounder/neg_masked_consistent_subtrajs"] = float(neg_masked_consistent_subtrajs)
++        metrics["training/joint_grounder/epi_penalized_subtrajs"] = float(epi_penalized_subtrajs)
++        metrics["training/joint_grounder/mean_grounder_adv"] = float(mean_g_adv)
 +        logger.info(
-+            "Phase B.1 joint step batch: planner=%d trajs (%d tok) + grounder=%d subtrajs (%d tok, scale=%.2f, est_grad_share=%.1f%%)",
++            "Phase B.1 P1 joint step batch: planner=%d trajs (%d tok) + grounder=%d subtrajs (%d tok, scale=%.2f, est_grad_share=%.1f%%) | epi_gating=%s tagged=%d/%d mean_epi=%.3f viol=%.1f%% pos=%d neg_masked=%d epi_pen=%d mean_adv=%.3f",
 +            planner_trajs,
 +            planner_tokens,
 +            grounder_subtrajs,
 +            grounder_tokens,
 +            self._grounder_adv_scale,
 +            eff_share * 100.0,
++            self._grounder_epi_gating,
++            epi_tagged_subtrajs,
++            grounder_subtrajs,
++            mean_epi_res,
++            epi_viol_rate * 100.0,
++            pos_reinforced_subtrajs,
++            neg_masked_consistent_subtrajs,
++            epi_penalized_subtrajs,
++            mean_g_adv,
 +        )
 +        return batch
 +
@@ -1083,10 +1187,10 @@ index 3eef66a..e5492cd 100644
 +        return batch
 diff --git a/pear/agent_loop/grounder_proxy.py b/pear/agent_loop/grounder_proxy.py
 new file mode 100644
-index 0000000..1111111
+index 0000000..7d7d8c5
 --- /dev/null
 +++ b/pear/agent_loop/grounder_proxy.py
-@@ -0,0 +1,277 @@
+@@ -0,0 +1,338 @@
 +from __future__ import annotations
 +
 +import asyncio
@@ -1222,6 +1326,8 @@ index 0000000..1111111
 +    async def _start(self) -> None:
 +        app = web.Application(client_max_size=32 * 1024 * 1024)
 +        app.router.add_post("/v1/chat/completions", self._handle_chat_completions)
++        app.router.add_post("/v1/epipolar_feedback", self._handle_epipolar_feedback)
++        app.router.add_post("/epipolar_feedback", self._handle_epipolar_feedback)
 +        app.router.add_get("/health", self._handle_health)
 +        runner = web.AppRunner(app, access_log=None)
 +        await runner.setup()
@@ -1244,22 +1350,70 @@ index 0000000..1111111
 +        )
 +
 +    def register_episode(self, episode_uid: str, *, record: bool = True) -> None:
-+        self._episodes[str(episode_uid)] = {"record": bool(record), "outputs": [], "calls": 0}
++        self._episodes[str(episode_uid)] = {
++            "record": bool(record),
++            "outputs": [],
++            "calls": 0,
++            "epi_by_pair": {},
++        }
 +
 +    def clear_episode(self, episode_uid: str) -> None:
 +        ep = self._episodes.get(str(episode_uid))
 +        if ep is not None:
 +            ep["outputs"].clear()
 +            ep["calls"] = 0
++            ep["epi_by_pair"].clear()
 +
 +    def pop_episode(self, episode_uid: str) -> list[AgentLoopOutput]:
 +        ep = self._episodes.pop(str(episode_uid), None)
 +        if ep is None:
 +            return []
++        epi_map = ep.get("epi_by_pair") or {}
++        if epi_map:
++            for out in ep["outputs"]:
++                ef = out.extra_fields
++                pid = ef.get("pair_id")
++                if pid and pid in epi_map and "epipolar_residual" not in ef:
++                    ef.update(epi_map[pid])
 +        return list(ep["outputs"])
 +
 +    async def _handle_health(self, request: web.Request) -> web.Response:
 +        return web.json_response({"status": "ok", "port": self.port})
++
++    async def _handle_epipolar_feedback(self, request: web.Request) -> web.Response:
++        try:
++            body = await request.json()
++        except Exception as exc:
++            return web.json_response({"error": f"invalid json: {exc}"}, status=400)
++
++        episode_uid = str(body.get("episode_uid") or request.headers.get("X-Wiggle-Episode-Uid", "")).strip()
++        pair_id = str(body.get("pair_id") or "").strip()
++        if not episode_uid or not pair_id:
++            return web.json_response({"error": "episode_uid and pair_id are required"}, status=400)
++
++        try:
++            epi_res = float(body["epipolar_residual"])
++            epi_ok = bool(body["epipolar_consistent"])
++            tau_epi = float(body.get("tau_epi", 0.22))
++        except Exception as exc:
++            return web.json_response({"error": f"invalid epipolar fields: {exc}"}, status=400)
++
++        ep_state = self._episodes.get(episode_uid)
++        if ep_state is None:
++            return web.json_response({"status": "ignored", "reason": "unknown_episode"})
++
++        fb = {
++            "epipolar_residual": epi_res,
++            "epipolar_consistent": epi_ok,
++            "tau_epi": tau_epi,
++        }
++        ep_state["epi_by_pair"][pair_id] = fb
++        tagged = 0
++        for out in ep_state["outputs"]:
++            if out.extra_fields.get("pair_id") == pair_id:
++                out.extra_fields.update(fb)
++                tagged += 1
++        return web.json_response({"status": "ok", "tagged": tagged})
 +
 +    async def _handle_chat_completions(self, request: web.Request) -> web.Response:
 +        try:
@@ -1268,8 +1422,12 @@ index 0000000..1111111
 +            return web.json_response({"error": f"invalid json: {exc}"}, status=400)
 +
 +        episode_uid = str(request.headers.get("X-Wiggle-Episode-Uid", "")).strip()
++        req_record_raw = str(request.headers.get("X-Wiggle-Record", "1")).strip().lower()
++        req_record = req_record_raw not in {"0", "false", "no", "off"}
++        pair_id = str(request.headers.get("X-Wiggle-Pair-Id", "")).strip()
++        view_tag = str(request.headers.get("X-Wiggle-View", "")).strip()
 +        ep_state = self._episodes.get(episode_uid) if episode_uid else None
-+        record = bool(ep_state and ep_state["record"])
++        record = bool(ep_state and ep_state["record"] and req_record)
 +
 +        messages = body.get("messages") or []
 +        max_tokens = min(256, max(16, int(body.get("max_tokens") or 128)))
@@ -1336,6 +1494,13 @@ index 0000000..1111111
 +                        topk_ok = False
 +                if topk_ok:
 +                    extra["role"] = "grounder"
++                    if pair_id:
++                        extra["pair_id"] = pair_id
++                        fb = (ep_state.get("epi_by_pair") or {}).get(pair_id)
++                        if fb is not None:
++                            extra.update(fb)
++                    if view_tag:
++                        extra["view_tag"] = view_tag
 +                    sub_out = AgentLoopOutput(
 +                        prompt_ids=prompt_ids,
 +                        response_ids=token_ids,

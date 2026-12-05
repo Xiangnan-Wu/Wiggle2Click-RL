@@ -395,7 +395,8 @@ echo "LAUNCHED_PID=$(cat "$RUN/launcher.pid") RUN=$RUN"
 ```
 
 默认生效的核心超参：
-- **模式**：`WIGGLE_JOINT_GROUNDER=1`（Phase B.1 联合 Planner+Grounder GRPO）、`WIGGLE_GROUNDER_TEMPERATURE=1.0`、`WIGGLE_GROUNDER_ADV_SCALE=1.5`、`WIGGLE_MAX_GROUNDER_SUBTRAJS=12`
+- **模式**：`WIGGLE_JOINT_GROUNDER=1`（Phase B.1 P1 非对称极线门控联合 Planner+Grounder GRPO）、`WIGGLE_GROUNDER_TEMPERATURE=1.0`、`WIGGLE_GROUNDER_ADV_SCALE=2.5`、`WIGGLE_MAX_GROUNDER_SUBTRAJS=12`
+- **P1 极线门控与防退化**：`WIGGLE_DISABLE_EPIPOLAR_OVERLAY=1`（训练期禁画绿线重查且硬隔离 `X-Wiggle-Record: 0`）、`WIGGLE_GROUNDER_EPI_GATING=1`、`WIGGLE_GROUNDER_NEG_CONSISTENT_SCALE=0.0`（极线一致但整局失败时零盲目负梯度，保预训练框精度）、`WIGGLE_GROUNDER_EPI_PENALTY=0.35`、`WIGGLE_GROUNDER_EPI_TAU=0.22`（极线违约定向惩罚）
 - **优化**：`BATCH=32`、`N=8`、`ACTOR_LR=7e-7`、`SAVE_FREQ=5`、`MAX_ACTOR_CKPT_TO_KEEP=2`
 - **采样**：`WIGGLE_ADAPTIVE_SAMPLING=1`、`WIGGLE_ADAPTIVE_ALPHA=0.5`、`WIGGLE_ADAPTIVE_BETA=1.5`、`WIGGLE_ADAPTIVE_FLOOR=0.15`
 - **拓扑**：`HYBRID_ENGINE=1`、`WIGGLE_SESSION_CAP=64`、`WIGGLE_SAM2_GPUS=4,5,6,7`、`WIGGLE_MAX_TURN_TOKENS=8192`、`MAX_RESPONSE=40960`
@@ -447,7 +448,7 @@ nvidia-smi --query-gpu=index,memory.used,memory.total,utilization.gpu --format=c
 df -h "$RUN"
 
 # 2. 检查核心生命体征日志
-grep -E "Phase B\.1|JointGrounderProxy listening|Adaptive difficulty|Loaded model|Phase B\.1 joint step batch|Adaptive sampler step summary|Saving checkpoint" \
+grep -E "Phase B\.1|JointGrounderProxy listening|Adaptive difficulty|Loaded model|joint step batch|Adaptive sampler step summary|Saving checkpoint" \
   "$RUN/train.log" | tail -n 25
 
 # 3. 检查异常与报错（应为空）

@@ -413,6 +413,12 @@ class WiggleLiberoEnv(StatefulEnv):
         api_key = os.environ.get("WIGGLE_GROUNDER_API_KEY", "EMPTY")
         grounder_temp = float(os.environ.get("WIGGLE_GROUNDER_TEMPERATURE", "0.0") or "0.0")
         joint_mode = os.environ.get("WIGGLE_JOINT_GROUNDER", "0").strip().lower() in ("1", "true", "yes")
+        raw_dis_ov = os.environ.get("WIGGLE_DISABLE_EPIPOLAR_OVERLAY")
+        disable_overlay = (
+            joint_mode
+            if raw_dis_ov is None or raw_dis_ov.strip() == ""
+            else raw_dis_ov.strip().lower() in ("1", "true", "yes")
+        )
         return GrounderOnlyBackend(
             model=model,
             base_url=base_url,
@@ -422,6 +428,7 @@ class WiggleLiberoEnv(StatefulEnv):
             prompt_mode="pure",
             timeout=1200.0 if joint_mode else 60.0,
             max_retries=2,
+            disable_epipolar_overlay=disable_overlay,
         )
 
     def _render_result_images(self, batch: CameraBatch) -> list[Image.Image]:
