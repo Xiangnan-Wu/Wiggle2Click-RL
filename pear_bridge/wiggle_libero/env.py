@@ -86,7 +86,7 @@ class WiggleLiberoEnv(StatefulEnv):
     SERVER_RESOURCES = {"num_cpus": 1, "resources": {SLOT_RESOURCE: 1}}
     START_TIMEOUT_S = 300.0
     OPEN_TIMEOUT_S = 180.0
-    STEP_TIMEOUT_S = 660.0
+    STEP_TIMEOUT_S = 1260.0
     CLOSE_TIMEOUT_S = 30.0
     REUSE_PROCESS = True
 
@@ -420,7 +420,7 @@ class WiggleLiberoEnv(StatefulEnv):
             grounding_max_tokens=512,
             temperature=grounder_temp,
             prompt_mode="pure",
-            timeout=600.0 if joint_mode else 60.0,
+            timeout=1200.0 if joint_mode else 60.0,
             max_retries=2,
         )
 
