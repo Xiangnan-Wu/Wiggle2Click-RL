@@ -606,3 +606,47 @@ def test_grounder_temperature_wiring(monkeypatch: pytest.MonkeyPatch):
     assert kw1["top_p"] == 1.0
     assert kw1["extra_body"]["chat_template_kwargs"]["enable_thinking"] is False
     assert "presence_penalty" not in kw1
+
+
+def test_phase_b1_joint_grounder_plumbing(monkeypatch: pytest.MonkeyPatch):
+    """Verify Phase B.1 joint-grounder header forwarding and internal key stripping in WiggleLiberoEnv."""
+    import types as _types
+    from wiggle2click.vlm import GrounderOnlyBackend
+
+    created_clients = []
+
+    class _DummyOpenAI:
+        def __init__(self, **kw):
+            self.kw = kw
+            created_clients.append(kw)
+
+    fake_openai = _types.ModuleType("openai")
+    fake_openai.OpenAI = _DummyOpenAI  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "openai", fake_openai)
+
+    g = GrounderOnlyBackend(model="qwen35-9b", base_url="http://127.0.0.1:18022/v1", temperature=1.0)
+    g.set_joint_grounder("http://127.0.0.1:54321/v1", "ep-uid-123")
+    assert g._joint_base_url == "http://127.0.0.1:54321/v1"
+    assert created_clients[-1]["base_url"] == "http://127.0.0.1:54321/v1"
+    kw = g._build_completion_kwargs([{"role": "user", "content": "hi"}], think_flag=False, max_tokens=128)
+    assert kw["extra_headers"] == {"X-Wiggle-Episode-Uid": "ep-uid-123"}
+
+    # Changing only episode_uid reuses the existing client without rebuilding it
+    n_clients = len(created_clients)
+    g.set_joint_grounder("http://127.0.0.1:54321/v1", "ep-uid-456")
+    assert len(created_clients) == n_clients
+    kw2 = g._build_completion_kwargs([{"role": "user", "content": "hi"}], think_flag=False, max_tokens=128)
+    assert kw2["extra_headers"] == {"X-Wiggle-Episode-Uid": "ep-uid-456"}
+
+    # WiggleLiberoEnv.validate_action strips internal _grounder_* routing keys
+    _install_pear_shim(monkeypatch)
+    mod = _load_wiggle_libero_module()
+    WiggleLiberoEnv = mod.WiggleLiberoEnv
+    WiggleLiberoEnv.validate_action(
+        {
+            "action": "click",
+            "target": "black bowl",
+            "_grounder_proxy_url": "http://127.0.0.1:54321/v1",
+            "_grounder_episode_uid": "ep-uid-456",
+        }
+    )

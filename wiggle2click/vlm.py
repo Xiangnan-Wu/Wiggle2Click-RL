@@ -618,6 +618,7 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         self.system_prompt = system_prompt or default_sp
         self.timeout = timeout
         self.client = OpenAI(base_url=base_url, api_key=api_key or "EMPTY")
+        self._extra_request_headers: Optional[dict[str, str]] = None
         self.last_vlm_time_s: float = 0.0
         self.last_prompt_text: str = ""
         self.last_raw_reasoning: str = ""
@@ -676,6 +677,8 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
             eb["chat_template_kwargs"] = ctk
         if eb:
             kwargs["extra_body"] = eb
+        if self._extra_request_headers:
+            kwargs["extra_headers"] = dict(self._extra_request_headers)
         return kwargs
 
     def _call_json_single_image(
@@ -1317,6 +1320,17 @@ class GrounderOnlyBackend(OpenAICompatibleGUIAgent):
             timeout=timeout,
         )
         self.grounder_max_retries = max(0, int(max_retries))
+        self._joint_base_url: Optional[str] = str(base_url or "")
+
+    def set_joint_grounder(self, base_url: str, episode_uid: str) -> None:
+        """Route single-view Grounder calls to the live RL AgentLoopWorkerTQ proxy for Phase B.1 joint GRPO."""
+        from openai import OpenAI  # type: ignore
+
+        clean_url = str(base_url).rstrip("/")
+        if clean_url and clean_url != (self._joint_base_url or "").rstrip("/"):
+            self.client = OpenAI(base_url=clean_url, api_key="EMPTY", timeout=self.timeout)
+            self._joint_base_url = clean_url
+        self._extra_request_headers = {"X-Wiggle-Episode-Uid": str(episode_uid)} if episode_uid else None
 
     def _call_json_single_image(
         self,

@@ -181,6 +181,10 @@ def launch_pear_stage(
         "WIGGLE_GROUNDER_URL": cfg["WIGGLE_GROUNDER_URL"],
         "WIGGLE_GROUNDER_MODEL": cfg["WIGGLE_GROUNDER_MODEL"],
         "WIGGLE_GROUNDER_TEMPERATURE": cfg.get("WIGGLE_GROUNDER_TEMPERATURE", "0.0"),
+        "WIGGLE_JOINT_GROUNDER": cfg.get("WIGGLE_JOINT_GROUNDER", "0"),
+        "WIGGLE_GROUNDER_ADV_SCALE": cfg.get("WIGGLE_GROUNDER_ADV_SCALE", "1.5"),
+        "WIGGLE_MAX_GROUNDER_SUBTRAJS": cfg.get("WIGGLE_MAX_GROUNDER_SUBTRAJS", "12"),
+        "ACTOR_LR": cfg.get("ACTOR_LR", "1e-6"),
         "WIGGLE_ADAPTIVE_SAMPLING": cfg.get("WIGGLE_ADAPTIVE_SAMPLING", "0"),
         "WIGGLE_ADAPTIVE_ALPHA": cfg.get("WIGGLE_ADAPTIVE_ALPHA", "0.5"),
         "WIGGLE_ADAPTIVE_BETA": cfg.get("WIGGLE_ADAPTIVE_BETA", "1.5"),
@@ -433,6 +437,12 @@ def main() -> int:
     ap.add_argument("--hybrid-gpu-mem-util", default="0.68")
     ap.add_argument("--ray-gpus", default="5,6,7")
     ap.add_argument("--grounder-temperature", default="0.0")
+    ap.add_argument("--joint-grounder", action="store_true")
+    ap.add_argument("--grounder-adv-scale", default="1.5")
+    ap.add_argument("--max-grounder-subtrajs", default="12")
+    ap.add_argument("--lr", default="1e-6")
+    ap.add_argument("--reset-optimizer", action="store_true")
+    ap.add_argument("--skip-grounder-health", action="store_true")
     ap.add_argument("--adaptive-sampling", action="store_true")
     ap.add_argument("--adaptive-alpha", default="0.5")
     ap.add_argument("--adaptive-beta", default="1.5")
@@ -461,6 +471,10 @@ def main() -> int:
         "WIGGLE_GROUNDER_URL": "http://127.0.0.1:18022/v1",
         "WIGGLE_GROUNDER_MODEL": "qwen35-9b",
         "WIGGLE_GROUNDER_TEMPERATURE": args.grounder_temperature,
+        "WIGGLE_JOINT_GROUNDER": "1" if args.joint_grounder else "0",
+        "WIGGLE_GROUNDER_ADV_SCALE": args.grounder_adv_scale,
+        "WIGGLE_MAX_GROUNDER_SUBTRAJS": args.max_grounder_subtrajs,
+        "ACTOR_LR": args.lr,
         "WIGGLE_ADAPTIVE_SAMPLING": "1" if args.adaptive_sampling else "0",
         "WIGGLE_ADAPTIVE_ALPHA": args.adaptive_alpha,
         "WIGGLE_ADAPTIVE_BETA": args.adaptive_beta,
@@ -488,10 +502,17 @@ def main() -> int:
     ep_stage1 = "/DATA/wxn/code/pear/pear/envs/wiggle_libero/configs/libero_gso_all.json"
     ep_stage2 = "/DATA/wxn/code/pear/pear/envs/wiggle_libero/configs/libero_4suite_all.json"
 
-    if not check_grounder_health(cfg["WIGGLE_GROUNDER_URL"]):
-        log(f"ERROR: Frozen Grounder is NOT healthy at {cfg['WIGGLE_GROUNDER_URL']}")
-        return 2
-    log(f"Frozen Grounder healthy at {cfg['WIGGLE_GROUNDER_URL']}.")
+    if args.joint_grounder or args.skip_grounder_health:
+        log(
+            f"Phase B.1 Joint Grounder enabled={args.joint_grounder} (adv_scale={args.grounder_adv_scale}, "
+            f"max_subtrajs={args.max_grounder_subtrajs}, T={args.grounder_temperature}, lr={args.lr}): "
+            "routing Grounder calls directly to live trained vLLM engines (no external Frozen Grounder needed)."
+        )
+    else:
+        if not check_grounder_health(cfg["WIGGLE_GROUNDER_URL"]):
+            log(f"ERROR: Frozen Grounder is NOT healthy at {cfg['WIGGLE_GROUNDER_URL']}")
+            return 2
+        log(f"Frozen Grounder healthy at {cfg['WIGGLE_GROUNDER_URL']}.")
 
     restart_ray_head(cfg, base_run)
     stage1_extra: list[str] = []
@@ -500,6 +521,8 @@ def main() -> int:
             "trainer.resume_mode=resume_path",
             f"trainer.resume_from_path={args.resume_from}",
         ]
+        if args.reset_optimizer:
+            stage1_extra.append("actor_rollout_ref.actor.checkpoint.load_contents=[model]")
     stage1_proc = launch_pear_stage(
         f"Stage 1 ({args.stage1_subdir}: spatial+object+goal)",
         stage1_dir,

@@ -86,7 +86,7 @@ class WiggleLiberoEnv(StatefulEnv):
     SERVER_RESOURCES = {"num_cpus": 1, "resources": {SLOT_RESOURCE: 1}}
     START_TIMEOUT_S = 300.0
     OPEN_TIMEOUT_S = 180.0
-    STEP_TIMEOUT_S = 180.0
+    STEP_TIMEOUT_S = 660.0
     CLOSE_TIMEOUT_S = 30.0
     REUSE_PROCESS = True
 
@@ -276,8 +276,9 @@ class WiggleLiberoEnv(StatefulEnv):
         """Validate polymorphic 5-primitive GUI JSON via `parse_gui_command`; raise `InvalidAction` on error."""
         if not isinstance(action, dict):
             raise InvalidAction("action must be a JSON object with an 'action' key")
+        clean_action = {k: v for k, v in action.items() if not str(k).startswith("_grounder_")}
         try:
-            cmd = parse_gui_command(json.dumps(action))
+            cmd = parse_gui_command(json.dumps(clean_action))
         except Exception as exc:
             raise InvalidAction(str(exc)) from None
 
@@ -411,6 +412,7 @@ class WiggleLiberoEnv(StatefulEnv):
         model = os.environ.get("WIGGLE_GROUNDER_MODEL", "qwen35-9b")
         api_key = os.environ.get("WIGGLE_GROUNDER_API_KEY", "EMPTY")
         grounder_temp = float(os.environ.get("WIGGLE_GROUNDER_TEMPERATURE", "0.0") or "0.0")
+        joint_mode = os.environ.get("WIGGLE_JOINT_GROUNDER", "0").strip().lower() in ("1", "true", "yes")
         return GrounderOnlyBackend(
             model=model,
             base_url=base_url,
@@ -418,7 +420,7 @@ class WiggleLiberoEnv(StatefulEnv):
             grounding_max_tokens=512,
             temperature=grounder_temp,
             prompt_mode="pure",
-            timeout=60.0,
+            timeout=600.0 if joint_mode else 60.0,
             max_retries=2,
         )
 
@@ -633,7 +635,13 @@ class WiggleLiberoEnv(StatefulEnv):
         """Execute one parsed 2D GUI command and return updated cursor-overlaid 3-view observation."""
         assert self.agent is not None and self.env is not None
 
-        cmd = parse_gui_command(json.dumps(action))
+        clean_action = dict(action)
+        proxy_url = clean_action.pop("_grounder_proxy_url", None)
+        proxy_ep_uid = clean_action.pop("_grounder_episode_uid", None)
+        if proxy_url and hasattr(self.agent.vlm, "set_joint_grounder"):
+            self.agent.vlm.set_joint_grounder(str(proxy_url), str(proxy_ep_uid or ""))
+
+        cmd = parse_gui_command(json.dumps(clean_action))
         # Reuse cached stationary frame from open() / previous step() so SAM 2.1 sees the EXACT 1-to-1
         # frame stream of v9.8.5b `run_episode()` with zero redundant stationary-frame updates!
         if self._last_batch is not None:
