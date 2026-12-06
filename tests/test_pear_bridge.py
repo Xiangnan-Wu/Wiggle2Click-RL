@@ -560,13 +560,13 @@ def test_pear_bridge_shell_scripts_syntax_and_patch_format():
     assert "WIGGLE_GROUNDER_EPI_GATING:-1" in b300_run_txt
     assert "WIGGLE_GROUNDER_FORMAT:-point_2d" in b300_run_txt
     assert "WIGGLE_GROUNDER_ADV_MEAN_CAP:-0.10" in b300_run_txt
-    assert "ACTOR_ENTROPY_COEFF:-0.002" in b300_run_txt
+    assert "ACTOR_ENTROPY_COEFF:-0.0002" in b300_run_txt
     assert "WIGGLE_GROUNDER_EPI_GATING:-1" in phase_a_txt
     assert "WIGGLE_GROUNDER_NEG_CONSISTENT_SCALE:-0.05" in phase_a_txt
     assert "WIGGLE_GROUNDER_EPI_PENALTY:-0.35" in phase_a_txt
     assert "WIGGLE_GROUNDER_ADV_MEAN_CAP:-0.10" in phase_a_txt
     assert "WIGGLE_GROUNDER_FORMAT:-point_2d" in phase_a_txt
-    assert "ACTOR_ENTROPY_COEFF:-0.002" in phase_a_txt
+    assert "ACTOR_ENTROPY_COEFF:-0.0002" in phase_a_txt
     assert (root / "docs/RL_SETUP_DEBUG_AND_8xB300.md").exists()
 
 

@@ -192,7 +192,7 @@ def launch_pear_stage(
         "WIGGLE_GROUNDER_EPI_TAU": cfg.get("WIGGLE_GROUNDER_EPI_TAU", "0.22"),
         "WIGGLE_GROUNDER_ADV_MEAN_CAP": cfg.get("WIGGLE_GROUNDER_ADV_MEAN_CAP", "0.10"),
         "ACTOR_LR": cfg.get("ACTOR_LR", "1e-6"),
-        "ACTOR_ENTROPY_COEFF": cfg.get("ACTOR_ENTROPY_COEFF", "0.002"),
+        "ACTOR_ENTROPY_COEFF": cfg.get("ACTOR_ENTROPY_COEFF", "0.0002"),
         "WIGGLE_ADAPTIVE_SAMPLING": cfg.get("WIGGLE_ADAPTIVE_SAMPLING", "0"),
         "WIGGLE_ADAPTIVE_ALPHA": cfg.get("WIGGLE_ADAPTIVE_ALPHA", "0.5"),
         "WIGGLE_ADAPTIVE_BETA": cfg.get("WIGGLE_ADAPTIVE_BETA", "1.5"),
@@ -458,7 +458,7 @@ def main() -> int:
     ap.add_argument("--grounder-epi-tau", default="0.22")
     ap.add_argument("--grounder-adv-mean-cap", default="0.10")
     ap.add_argument("--lr", default="1e-6")
-    ap.add_argument("--entropy-coeff", default="0.002")
+    ap.add_argument("--entropy-coeff", default="0.0002")
     ap.add_argument("--reset-optimizer", action="store_true")
     ap.add_argument("--skip-grounder-health", action="store_true")
     ap.add_argument("--adaptive-sampling", action="store_true")
