@@ -211,6 +211,7 @@ class WiggleLiberoEnv(StatefulEnv):
             "grounder_url": "WIGGLE_GROUNDER_URL",
             "grounder_model": "WIGGLE_GROUNDER_MODEL",
             "grounder_temperature": "WIGGLE_GROUNDER_TEMPERATURE",
+            "grounder_format": "WIGGLE_GROUNDER_FORMAT",
             "tracker_type": "WIGGLE_TRACKER_TYPE",
             "grounding_mode": "WIGGLE_GROUNDING_MODE",
             "max_turns": "WIGGLE_MAX_TURNS",
@@ -412,6 +413,7 @@ class WiggleLiberoEnv(StatefulEnv):
         model = os.environ.get("WIGGLE_GROUNDER_MODEL", "qwen35-9b")
         api_key = os.environ.get("WIGGLE_GROUNDER_API_KEY", "EMPTY")
         grounder_temp = float(os.environ.get("WIGGLE_GROUNDER_TEMPERATURE", "0.0") or "0.0")
+        grounder_format = os.environ.get("WIGGLE_GROUNDER_FORMAT", "point_2d").strip().lower() or "point_2d"
         joint_mode = os.environ.get("WIGGLE_JOINT_GROUNDER", "0").strip().lower() in ("1", "true", "yes")
         raw_dis_ov = os.environ.get("WIGGLE_DISABLE_EPIPOLAR_OVERLAY")
         disable_overlay = (
@@ -429,6 +431,7 @@ class WiggleLiberoEnv(StatefulEnv):
             timeout=1200.0 if joint_mode else 60.0,
             max_retries=2,
             disable_epipolar_overlay=disable_overlay,
+            grounder_format=grounder_format,
         )
 
     def _render_result_images(self, batch: CameraBatch) -> list[Image.Image]:

@@ -714,7 +714,7 @@ index 02f7323..48434f7 100644
 +
          return metrics
 diff --git a/pear/trainer/trainer.py b/pear/trainer/trainer.py
-index 3eef66a..1968aa2 100644
+index 3eef66a..31b3504 100644
 --- a/pear/trainer/trainer.py
 +++ b/pear/trainer/trainer.py
 @@ -1,15 +1,24 @@
@@ -833,33 +833,37 @@ index 3eef66a..1968aa2 100644
      @staticmethod
      def _take_tool_room(
          free_sessions_by_tool: dict[str, int], tool_selection: list[str] | None, session_n: int
-@@ -136,6 +202,25 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
+@@ -136,6 +202,29 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
          super().__init__(config)
          # restored in-flight prompt groups the refill sends first, under the session cap
          self._reissue_queue: list[RestoredGroup] = []
 +        self._adaptive_rng = random.Random(time.time_ns())
 +        self._adaptive_startup_offset_done = False
 +        self._joint_grounder_enabled = _env_flag("WIGGLE_JOINT_GROUNDER", False)
-+        self._grounder_adv_scale = float(os.environ.get("WIGGLE_GROUNDER_ADV_SCALE", "2.5") or "2.5")
++        self._grounder_adv_scale = float(os.environ.get("WIGGLE_GROUNDER_ADV_SCALE", "1.5") or "1.5")
 +        self._grounder_epi_gating = _env_flag("WIGGLE_GROUNDER_EPI_GATING", True)
 +        self._grounder_neg_consistent_scale = float(
-+            os.environ.get("WIGGLE_GROUNDER_NEG_CONSISTENT_SCALE", "0.0") or "0.0"
++            os.environ.get("WIGGLE_GROUNDER_NEG_CONSISTENT_SCALE", "0.05") or "0.05"
 +        )
 +        self._grounder_epi_penalty = float(os.environ.get("WIGGLE_GROUNDER_EPI_PENALTY", "0.35") or "0.35")
 +        self._grounder_epi_tau = float(os.environ.get("WIGGLE_GROUNDER_EPI_TAU", "0.22") or "0.22")
++        # Cap net-positive Grounder advantage mean to prevent shared-model entropy collapse / Planner CoT loops (XIA-41).
++        # Set < 0 to disable.
++        self._grounder_adv_mean_cap = float(os.environ.get("WIGGLE_GROUNDER_ADV_MEAN_CAP", "0.10") or "0.10")
 +        if self._joint_grounder_enabled:
 +            logger.info(
-+                "Phase B.1 Joint Planner+Grounder GRPO enabled (adv_scale=%.2f, epi_gating=%s, neg_consistent_scale=%.2f, epi_penalty=%.2f, tau=%.2f)",
++                "Phase B.1 Joint Planner+Grounder GRPO enabled (adv_scale=%.2f, epi_gating=%s, neg_consistent_scale=%.2f, epi_penalty=%.2f, tau=%.2f, adv_mean_cap=%.2f)",
 +                self._grounder_adv_scale,
 +                self._grounder_epi_gating,
 +                self._grounder_neg_consistent_scale,
 +                self._grounder_epi_penalty,
 +                self._grounder_epi_tau,
++                self._grounder_adv_mean_cap,
 +            )
  
      def _setup(self) -> None:
          # next to hybrid replicas the standalone ranks follow theirs, which the training worker group sets
-@@ -248,6 +333,73 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
+@@ -248,6 +337,73 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
          if self.replay_buffer.max_inflight_sessions is None:
              super()._add_batch_to_generate()
  
@@ -933,7 +937,7 @@ index 3eef66a..1968aa2 100644
      def _add_prompts_to_generate(self, num_prompts: int, free_sessions_by_tool: dict[str, int] | None = None) -> int:
          """Fill the room of num_prompts groups' sessions, the queued restored groups' sessions before fresh prompts; a
          group whose row selects a tool without room for its sessions (free_sessions_by_tool, by tool) stays out."""
-@@ -275,8 +427,20 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
+@@ -275,8 +431,20 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
          if free_session_n < rollout_n:
              return len(reissue_groups)
  
@@ -955,7 +959,7 @@ index 3eef66a..1968aa2 100644
              return len(reissue_groups) + self._submit_batch_to_rollout(batch)
  
          # fresh prompts one at a time (an async dataloader fetches single prompts): one whose tool has no room is
-@@ -311,3 +475,229 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
+@@ -311,3 +479,256 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
              tags = [{"is_prompt": True, "status": "pending", "global_steps": dispatch_step} for _ in uids]
              tq.kv_batch_put(keys=uids, partition_id=partition_id, tags=tags)
              self.agent_loop_manager.generate_sequences(batch)
@@ -1070,12 +1074,9 @@ index 3eef66a..1968aa2 100644
 +                            target_adv = self._grounder_neg_consistent_scale * ep_adv
 +                            neg_masked_consistent_subtrajs += 1
 +
-+                    new_adv = mask_f * float(target_adv)
 +                    grounder_keys.append(batch.keys[i])
-+                    scaled_advs.append(new_adv)
-+                    scaled_rets.append(new_adv.clone())
++                    scaled_advs.append((mask_f, float(target_adv), tok_n))
 +                    sum_grounder_adv += float(target_adv)
-+                    eff_g_tok_weight += abs(float(target_adv)) * float(tok_n)
 +                else:
 +                    if abs(self._grounder_adv_scale - 1.0) > 1e-6:
 +                        grounder_keys.append(batch.keys[i])
@@ -1088,6 +1089,32 @@ index 3eef66a..1968aa2 100644
 +                planner_trajs += 1
 +                planner_tokens += tok_n
 +                eff_p_tok_weight += abs(float(ep_adv)) * float(tok_n)
++
++        mean_g_adv_raw = (sum_grounder_adv / grounder_subtrajs) if grounder_subtrajs > 0 else 0.0
++        pos_cap_scale = 1.0
++        if self._grounder_epi_gating and grounder_keys:
++            # XIA-41: Softly scale ONLY positive Grounder advantages when batch mean exceeds adv_mean_cap.
++            # Never flips sign, never alters consistent-fail protection, never weakens epipolar penalties!
++            if self._grounder_adv_mean_cap >= 0.0 and mean_g_adv_raw > self._grounder_adv_mean_cap:
++                sum_pos = sum(ta for _, ta, _ in scaled_advs if ta > 0.0)
++                sum_nonpos = sum(ta for _, ta, _ in scaled_advs if ta <= 0.0)
++                if sum_pos > 1e-6:
++                    target_sum = self._grounder_adv_mean_cap * float(len(scaled_advs))
++                    pos_cap_scale = max(0.20, min(1.0, (target_sum - sum_nonpos) / sum_pos))
++
++            final_advs = []
++            final_rets = []
++            sum_grounder_adv = 0.0
++            eff_g_tok_weight = 0.0
++            for mask_f, ta, tok_n in scaled_advs:
++                eff_ta = (ta * pos_cap_scale) if ta > 0.0 else ta
++                new_adv = mask_f * float(eff_ta)
++                final_advs.append(new_adv)
++                final_rets.append(new_adv.clone())
++                sum_grounder_adv += float(eff_ta)
++                eff_g_tok_weight += abs(float(eff_ta)) * float(tok_n)
++            scaled_advs = final_advs
++            scaled_rets = final_rets
 +
 +        if grounder_keys:
 +            import torch
@@ -1119,14 +1146,17 @@ index 3eef66a..1968aa2 100644
 +        metrics["training/joint_grounder/pos_reinforced_subtrajs"] = float(pos_reinforced_subtrajs)
 +        metrics["training/joint_grounder/neg_masked_consistent_subtrajs"] = float(neg_masked_consistent_subtrajs)
 +        metrics["training/joint_grounder/epi_penalized_subtrajs"] = float(epi_penalized_subtrajs)
++        metrics["training/joint_grounder/mean_grounder_adv_raw"] = float(mean_g_adv_raw)
 +        metrics["training/joint_grounder/mean_grounder_adv"] = float(mean_g_adv)
++        metrics["training/joint_grounder/pos_cap_scale"] = float(pos_cap_scale)
 +        logger.info(
-+            "Phase B.1 P1 joint step batch: planner=%d trajs (%d tok) + grounder=%d subtrajs (%d tok, scale=%.2f, est_grad_share=%.1f%%) | epi_gating=%s tagged=%d/%d mean_epi=%.3f viol=%.1f%% pos=%d neg_masked=%d epi_pen=%d mean_adv=%.3f",
++            "Phase B.1 P1 joint step batch: planner=%d trajs (%d tok) + grounder=%d subtrajs (%d tok, scale=%.2f, pos_cap=%.2f, est_grad_share=%.1f%%) | epi_gating=%s tagged=%d/%d mean_epi=%.3f viol=%.1f%% pos=%d neg_masked=%d epi_pen=%d mean_adv=%.3f (raw=%.3f)",
 +            planner_trajs,
 +            planner_tokens,
 +            grounder_subtrajs,
 +            grounder_tokens,
 +            self._grounder_adv_scale,
++            pos_cap_scale,
 +            eff_share * 100.0,
 +            self._grounder_epi_gating,
 +            epi_tagged_subtrajs,
@@ -1137,6 +1167,7 @@ index 3eef66a..1968aa2 100644
 +            neg_masked_consistent_subtrajs,
 +            epi_penalized_subtrajs,
 +            mean_g_adv,
++            mean_g_adv_raw,
 +        )
 +        return batch
 +

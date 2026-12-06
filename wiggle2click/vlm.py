@@ -559,6 +559,77 @@ def _extract_bbox_from_parsed(parsed: Any) -> Optional[list[float]]:
     return [x1, y1, x2, y2]
 
 
+def _extract_point_from_parsed(parsed: Any) -> Optional[list[float]]:
+    """Extract a normalized [x, y] in [0..1000] from Qwen3.5 native `point_2d` JSON (falls back to bbox center)."""
+
+    def _valid_pt(v: Any) -> bool:
+        return isinstance(v, (list, tuple)) and len(v) == 2 and all(isinstance(x, (int, float)) for x in v)
+
+    raw_pt = None
+    if isinstance(parsed, dict):
+        for k in ("point_2d", "point", "pt", "coord", "xy"):
+            if _valid_pt(parsed.get(k)):
+                raw_pt = parsed[k]
+                break
+        if raw_pt is None:
+            for v in parsed.values():
+                if isinstance(v, (dict, list)):
+                    cand = _extract_point_from_parsed(v)
+                    if cand is not None:
+                        return cand
+    elif isinstance(parsed, list):
+        if _valid_pt(parsed):
+            raw_pt = parsed
+        else:
+            for item in parsed:
+                if isinstance(item, dict):
+                    cand = _extract_point_from_parsed(item)
+                    if cand is not None:
+                        return cand
+                elif _valid_pt(item):
+                    raw_pt = item
+                    break
+
+    if raw_pt is not None:
+        return [float(np.clip(float(raw_pt[0]), 0.0, 1000.0)), float(np.clip(float(raw_pt[1]), 0.0, 1000.0))]
+
+    # Graceful fallback if the model emits a bbox_2d instead of point_2d
+    bb = _extract_bbox_from_parsed(parsed)
+    if bb is not None:
+        return [0.5 * (bb[0] + bb[2]), 0.5 * (bb[1] + bb[3])]
+    return None
+
+
+def _extract_two_points_from_parsed(parsed: Any) -> Optional[tuple[list[float], list[float]]]:
+    """Extract TWO [x, y] points from either Qwen3.5 native `[{"point_2d": ...}, {"point_2d": ...}]` or `{"pt1": ..., "pt2": ...}`."""
+
+    def _valid_pt(v: Any) -> bool:
+        return isinstance(v, (list, tuple)) and len(v) == 2 and all(isinstance(x, (int, float)) for x in v)
+
+    if isinstance(parsed, list):
+        pts: list[list[float]] = []
+        for item in parsed:
+            p = _extract_point_from_parsed(item)
+            if p is not None:
+                pts.append(p)
+            if len(pts) >= 2:
+                return pts[0], pts[1]
+    elif isinstance(parsed, dict):
+        c_a = parsed.get("pt1") or parsed.get("L") or parsed.get("p1") or parsed.get("point1") or parsed.get("point_1")
+        c_b = parsed.get("pt2") or parsed.get("R") or parsed.get("p2") or parsed.get("point2") or parsed.get("point_2")
+        if _valid_pt(c_a) and _valid_pt(c_b):
+            return (
+                [float(np.clip(float(c_a[0]), 0.0, 1000.0)), float(np.clip(float(c_a[1]), 0.0, 1000.0))],
+                [float(np.clip(float(c_b[0]), 0.0, 1000.0)), float(np.clip(float(c_b[1]), 0.0, 1000.0))],
+            )
+        for k in ("points", "fingertips", "contacts"):
+            if isinstance(parsed.get(k), list):
+                res = _extract_two_points_from_parsed(parsed[k])
+                if res is not None:
+                    return res
+    return None
+
+
 class BaseGUIAgent(ABC):
     """Abstract interface for any Computer-Use Agent / VLM producing 2D GUICommands."""
 
@@ -599,6 +670,7 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         system_prompt: Optional[str] = None,
         prompt_mode: str = "pure",
         timeout: float = 180.0,
+        grounder_format: str = "point_2d",
     ):
         from openai import OpenAI  # type: ignore
 
@@ -621,6 +693,8 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         self._joint_base_url: Optional[str] = None
         self._extra_request_headers: Optional[dict[str, str]] = None
         self.disable_epipolar_overlay: bool = False
+        gf = str(grounder_format or "point_2d").strip().lower()
+        self.grounder_format: str = gf if gf in ("point_2d", "bbox_2d") else "point_2d"
         self.last_vlm_time_s: float = 0.0
         self.last_prompt_text: str = ""
         self.last_raw_reasoning: str = ""
@@ -726,11 +800,14 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         max_tokens: Optional[int] = None,
         extra_headers: Optional[dict[str, str]] = None,
     ) -> tuple[Any, str, float]:
-        """Wrapper around _call_json_single_image that stays compatible with 3-arg test mocks."""
+        """Wrapper around _call_json_single_image that stays compatible with 2-arg and 3-arg test mocks."""
         try:
             return self._call_json_single_image(img_rgb, prompt, max_tokens, extra_headers)
         except TypeError:
-            return self._call_json_single_image(img_rgb, prompt, max_tokens)
+            try:
+                return self._call_json_single_image(img_rgb, prompt, max_tokens)
+            except TypeError:
+                return self._call_json_single_image(img_rgb, prompt)
 
     def _call_json_single_image(
         self,
@@ -783,7 +860,24 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
                             except Exception:
                                 continue
 
-                # Last-resort regex fallback for native Qwen-VL bbox_2d formatting
+                # Last-resort regex fallback for native Qwen-VL point_2d / bbox_2d formatting
+                pt_m = re.findall(
+                    r'"point_2d"\s*:\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]',
+                    cleaned or last_txt,
+                )
+                if pt_m:
+                    if len(pt_m) >= 2:
+                        return (
+                            [{"point_2d": [float(a), float(b)]} for a, b in pt_m],
+                            (saved_reasoning or reasoning),
+                            (time.time() - t0),
+                        )
+                    a, b = pt_m[-1]
+                    return (
+                        {"point_2d": [float(a), float(b)]},
+                        (saved_reasoning or reasoning),
+                        (time.time() - t0),
+                    )
                 bbox_m = re.findall(
                     r'"bbox_2d"\s*:\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]',
                     cleaned or last_txt,
@@ -816,7 +910,13 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         duplicate objects), renders the green SVD epipolar line on clean View 2 and disambiguates.
         """
         q_clean = query.replace('"', "'").strip()
-        if self.prompt_mode == "pure":
+        use_point = str(getattr(self, "grounder_format", "bbox_2d")).strip().lower() == "point_2d"
+        if use_point:
+            p_single = (
+                f'Locate the exact 2D point [x, y] (integers 0..1000) of: "{q_clean}".\n'
+                'Output ONLY JSON: {"point_2d": [x, y]}'
+            )
+        elif self.prompt_mode == "pure":
             p_single = (
                 f'Locate the tight 2D bounding box [x1, y1, x2, y2] (integers 0..1000) of the exact region described by: "{q_clean}".\n'
                 'Output ONLY JSON: {"bbox_2d": [x1, y1, x2, y2]}'
@@ -852,15 +952,28 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
             d1, r1, _ = f1.result()
             d2, r2, _ = f2.result()
         t_pair = time.time() - t_par0
-        bbox1 = _extract_bbox_from_parsed(d1)
-        if bbox1 is None:
-            raise ValueError(f"View-1 grounding returned no valid bbox_2d for {query!r}: {d1!r}")
-        bbox2 = _extract_bbox_from_parsed(d2)
-        if bbox2 is None:
-            raise ValueError(f"View-2 grounding returned no valid bbox_2d for {query!r}: {d2!r}")
 
-        c1_px = norm1000_to_pixels([0.5 * (bbox1[0] + bbox1[2]), 0.5 * (bbox1[1] + bbox1[3])], batch.shape1)
-        c2_px = norm1000_to_pixels([0.5 * (bbox2[0] + bbox2[2]), 0.5 * (bbox2[1] + bbox2[3])], batch.shape2)
+        bbox1: Optional[list[float]] = None
+        bbox2: Optional[list[float]] = None
+        if use_point:
+            pt1 = _extract_point_from_parsed(d1)
+            if pt1 is None:
+                raise ValueError(f"View-1 grounding returned no valid point_2d for {query!r}: {d1!r}")
+            pt2 = _extract_point_from_parsed(d2)
+            if pt2 is None:
+                raise ValueError(f"View-2 grounding returned no valid point_2d for {query!r}: {d2!r}")
+            c1_px = norm1000_to_pixels(pt1, batch.shape1)
+            c2_px = norm1000_to_pixels(pt2, batch.shape2)
+        else:
+            bbox1 = _extract_bbox_from_parsed(d1)
+            if bbox1 is None:
+                raise ValueError(f"View-1 grounding returned no valid bbox_2d for {query!r}: {d1!r}")
+            bbox2 = _extract_bbox_from_parsed(d2)
+            if bbox2 is None:
+                raise ValueError(f"View-2 grounding returned no valid bbox_2d for {query!r}: {d2!r}")
+            c1_px = norm1000_to_pixels([0.5 * (bbox1[0] + bbox1[2]), 0.5 * (bbox1[1] + bbox1[3])], batch.shape1)
+            c2_px = norm1000_to_pixels([0.5 * (bbox2[0] + bbox2[2]), 0.5 * (bbox2[1] + bbox2[3])], batch.shape2)
+
         u0_tcp = state.tcp_pixels()
         epi = epipolar_consistency_check(J, np.concatenate([c1_px, c2_px]) - u0_tcp, tau_epi=tau_epi)
         # Report raw un-annotated dual-view SVD epipolar residual for P1 implicit epipolar-gated Grounder RL
@@ -875,39 +988,62 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
             if epi_seg is not None:
                 ann2 = batch.view2.copy()
                 cv2.line(ann2, epi_seg[0], epi_seg[1], (30, 255, 60), 2, cv2.LINE_AA)
-                p_epi = (
-                    f'The bright green line passes directly through the exact 3D target "{q_clean}" in this view.\n'
-                    f'There may be multiple similar objects; locate the tight 2D bounding box [x1, y1, x2, y2] (integers 0..1000) '
-                    f'of ONLY the "{q_clean}" that lies ON or closest to the green line.\n'
-                    'Output ONLY JSON: {"bbox_2d": [x1, y1, x2, y2]}'
-                )
+                if use_point:
+                    p_epi = (
+                        f'The bright green line passes directly through the exact 3D target "{q_clean}" in this view.\n'
+                        f'There may be multiple similar objects; locate the exact 2D point [x, y] (integers 0..1000) '
+                        f'of ONLY the "{q_clean}" that lies ON or closest to the green line.\n'
+                        'Output ONLY JSON: {"point_2d": [x, y]}'
+                    )
+                else:
+                    p_epi = (
+                        f'The bright green line passes directly through the exact 3D target "{q_clean}" in this view.\n'
+                        f'There may be multiple similar objects; locate the tight 2D bounding box [x1, y1, x2, y2] (integers 0..1000) '
+                        f'of ONLY the "{q_clean}" that lies ON or closest to the green line.\n'
+                        'Output ONLY JSON: {"bbox_2d": [x1, y1, x2, y2]}'
+                    )
                 try:
                     # Never record green-line overlay calls into clean single-image RL training trajectories!
                     d2_alt, r3, t3 = self._call_json_single_image_tagged(
                         ann2, p_epi, None, {"X-Wiggle-Record": "0"}
                     )
-                    bbox2_alt = _extract_bbox_from_parsed(d2_alt)
-                    if bbox2_alt is not None:
-                        c2_alt = norm1000_to_pixels(
-                            [0.5 * (bbox2_alt[0] + bbox2_alt[2]), 0.5 * (bbox2_alt[1] + bbox2_alt[3])],
-                            batch.shape2,
-                        )
-                        epi_alt = epipolar_consistency_check(
-                            J, np.concatenate([c1_px, c2_alt]) - u0_tcp, tau_epi=tau_epi
-                        )
-                        if epi_alt.residual < epi.residual:
-                            bbox2, c2_px, epi, disambig = bbox2_alt, c2_alt, epi_alt, True
+                    if use_point:
+                        pt2_alt = _extract_point_from_parsed(d2_alt)
+                        if pt2_alt is not None:
+                            c2_alt = norm1000_to_pixels(pt2_alt, batch.shape2)
+                            epi_alt = epipolar_consistency_check(
+                                J, np.concatenate([c1_px, c2_alt]) - u0_tcp, tau_epi=tau_epi
+                            )
+                            if epi_alt.residual < epi.residual:
+                                c2_px, epi, disambig = c2_alt, epi_alt, True
+                    else:
+                        bbox2_alt = _extract_bbox_from_parsed(d2_alt)
+                        if bbox2_alt is not None:
+                            c2_alt = norm1000_to_pixels(
+                                [0.5 * (bbox2_alt[0] + bbox2_alt[2]), 0.5 * (bbox2_alt[1] + bbox2_alt[3])],
+                                batch.shape2,
+                            )
+                            epi_alt = epipolar_consistency_check(
+                                J, np.concatenate([c1_px, c2_alt]) - u0_tcp, tau_epi=tau_epi
+                            )
+                            if epi_alt.residual < epi.residual:
+                                bbox2, c2_px, epi, disambig = bbox2_alt, c2_alt, epi_alt, True
                 except Exception:
                     pass
 
+        c1_n = [round(float(v), 1) for v in pixels_to_norm1000(c1_px, batch.shape1)]
+        c2_n = [round(float(v), 1) for v in pixels_to_norm1000(c2_px, batch.shape2)]
         return {
             "query": query,
-            "bbox_v1": [round(v, 1) for v in bbox1],
-            "bbox_v2": [round(v, 1) for v in bbox2],
+            "grounder_format": "point_2d" if use_point else "bbox_2d",
+            "bbox_v1": [round(v, 1) for v in bbox1] if bbox1 is not None else None,
+            "bbox_v2": [round(v, 1) for v in bbox2] if bbox2 is not None else None,
+            "point_v1": c1_n,
+            "point_v2": c2_n,
             "center_v1_px": c1_px,
             "center_v2_px": c2_px,
-            "center_v1_norm1000": [round(float(v), 1) for v in pixels_to_norm1000(c1_px, batch.shape1)],
-            "center_v2_norm1000": [round(float(v), 1) for v in pixels_to_norm1000(c2_px, batch.shape2)],
+            "center_v1_norm1000": c1_n,
+            "center_v2_norm1000": c2_n,
             "epipolar_residual": round(float(epi.residual), 4),
             "epipolar_consistent": bool(epi.is_consistent),
             "epipolar_disambiguated": bool(disambig),
@@ -971,12 +1107,27 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
 
         held_clean = (held_desc or "").replace('"', "'").strip()
         desc_hint = f' ("{held_clean}", ignoring any earlier table location in that name)' if held_clean else ""
-        p_held = (
-            f'This close-up is centered on the robot gripper fingertips, which are currently holding an object{desc_hint}.\n'
-            'Locate the tight 2D bounding box [x1, y1, x2, y2] (integers 0..1000 inside this close-up) of ONLY the held object itself — '
-            'strictly EXCLUDE the robot gripper body, wrist, and fingers.\n'
-            'Output ONLY JSON: {"bbox_2d": [x1, y1, x2, y2]}'
-        )
+        use_point = str(getattr(self, "grounder_format", "bbox_2d")).strip().lower() == "point_2d"
+        if use_point:
+            p_held = (
+                f'This close-up is centered on the robot gripper fingertips, which are currently holding an object{desc_hint}.\n'
+                'Locate the 2D center point [x, y] (integers 0..1000 inside this close-up) of ONLY the held object itself — '
+                'strictly EXCLUDE the robot gripper body, wrist, and fingers.\n'
+                'Output ONLY JSON: {"point_2d": [x, y]}'
+            )
+        else:
+            p_held = (
+                f'This close-up is centered on the robot gripper fingertips, which are currently holding an object{desc_hint}.\n'
+                'Locate the tight 2D bounding box [x1, y1, x2, y2] (integers 0..1000 inside this close-up) of ONLY the held object itself — '
+                'strictly EXCLUDE the robot gripper body, wrist, and fingers.\n'
+                'Output ONLY JSON: {"bbox_2d": [x1, y1, x2, y2]}'
+            )
+
+        def _crop_pt_to_full(pt_crop: list[float], x0: int, y0: int, side: int) -> np.ndarray:
+            fx = x0 + np.clip(float(pt_crop[0]), 0.0, 1000.0) * (side - 1) / 1000.0
+            fy = y0 + np.clip(float(pt_crop[1]), 0.0, 1000.0) * (side - 1) / 1000.0
+            return np.array([fx, fy], dtype=np.float64)
+
         import uuid as _uuid
 
         pair_id = _uuid.uuid4().hex[:12]
@@ -999,15 +1150,27 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
             d1, r1, _ = fh1.result()
             d2, r2, _ = fh2.result()
         t_hpair = time.time() - t_h0
-        bc1 = _extract_bbox_from_parsed(d1)
-        if bc1 is None:
-            raise ValueError(f"Held-object View-1 crop grounding failed: {d1!r}")
-        bc2 = _extract_bbox_from_parsed(d2)
-        if bc2 is None:
-            raise ValueError(f"Held-object View-2 crop grounding failed: {d2!r}")
 
-        bbox1, c1_px = _crop_bbox_to_full(bc1, x0_1, y0_1, side1, (h1, w1))
-        bbox2, c2_px = _crop_bbox_to_full(bc2, x0_2, y0_2, side2, (h2, w2))
+        bbox1: Optional[list[float]] = None
+        bbox2: Optional[list[float]] = None
+        if use_point:
+            pc1 = _extract_point_from_parsed(d1)
+            if pc1 is None:
+                raise ValueError(f"Held-object View-1 crop point grounding failed: {d1!r}")
+            pc2 = _extract_point_from_parsed(d2)
+            if pc2 is None:
+                raise ValueError(f"Held-object View-2 crop point grounding failed: {d2!r}")
+            c1_px = _crop_pt_to_full(pc1, x0_1, y0_1, side1)
+            c2_px = _crop_pt_to_full(pc2, x0_2, y0_2, side2)
+        else:
+            bc1 = _extract_bbox_from_parsed(d1)
+            if bc1 is None:
+                raise ValueError(f"Held-object View-1 crop grounding failed: {d1!r}")
+            bc2 = _extract_bbox_from_parsed(d2)
+            if bc2 is None:
+                raise ValueError(f"Held-object View-2 crop grounding failed: {d2!r}")
+            bbox1, c1_px = _crop_bbox_to_full(bc1, x0_1, y0_1, side1, (h1, w1))
+            bbox2, c2_px = _crop_bbox_to_full(bc2, x0_2, y0_2, side2, (h2, w2))
         epi = epipolar_consistency_check(J, np.concatenate([c1_px, c2_px]) - u0_tcp, tau_epi=tau_epi)
         self._report_epipolar_feedback(pair_id, float(epi.residual), bool(epi.is_consistent), float(tau_epi))
 
@@ -1015,11 +1178,8 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         t3 = 0.0
         r3 = ""
         if (not epi.is_consistent) and (not getattr(self, "disable_epipolar_overlay", False)):
-            # Bidirectional epipolar disambiguation on the TCP crops: evaluate BOTH hypotheses
-            # (trust V1 -> re-ground V2, AND trust V2 -> re-ground V1), then pick the epipolar-consistent
-            # pair physically closest to TCP u0_tcp (so a wrist/arm false positive can never beat the held object!).
             J_tcp = extract_tcp_jacobian_4x3(J)
-            cands: list[tuple[bool, float, float, list[float], np.ndarray, list[float], np.ndarray, Any, str]] = []
+            cands: list[tuple[bool, float, float, Optional[list[float]], np.ndarray, Optional[list[float]], np.ndarray, Any, str]] = []
 
             # Direction A: trust V1 -> draw green epipolar line on V2 crop
             seg2 = compute_epipolar_line_view2(u0_tcp, c1_px, epi.null_vector, (h2, w2))
@@ -1031,20 +1191,33 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
                 cv2.line(ann2, p0, p1, (30, 255, 60), 2, cv2.LINE_AA)
                 p_epi2 = (
                     f'The bright green line passes through the held object{desc_hint}.\n'
-                    'Locate the tight 2D bounding box [x1, y1, x2, y2] (0..1000) of ONLY the held object lying ON the green line '
-                    '(strictly EXCLUDE the robot gripper and fingers).\n'
-                    'Output ONLY JSON: {"bbox_2d": [x1, y1, x2, y2]}'
+                    + (
+                        'Locate the 2D center point [x, y] (0..1000) of ONLY the held object lying ON the green line '
+                        '(strictly EXCLUDE the robot gripper and fingers).\nOutput ONLY JSON: {"point_2d": [x, y]}'
+                        if use_point
+                        else 'Locate the tight 2D bounding box [x1, y1, x2, y2] (0..1000) of ONLY the held object lying ON the green line '
+                        '(strictly EXCLUDE the robot gripper and fingers).\nOutput ONLY JSON: {"bbox_2d": [x1, y1, x2, y2]}'
+                    )
                 )
                 try:
                     d2_alt, r_a, t_a = self._call_json_single_image_tagged(ann2, p_epi2, None, {"X-Wiggle-Record": "0"})
                     t3 += t_a
-                    bc2_alt = _extract_bbox_from_parsed(d2_alt)
-                    if bc2_alt is not None:
-                        b2_alt, c2_alt = _crop_bbox_to_full(bc2_alt, x0_2, y0_2, side2, (h2, w2))
-                        du_a = np.concatenate([c1_px, c2_alt]) - u0_tcp
-                        epi_a = epipolar_consistency_check(J, du_a, tau_epi=tau_epi)
-                        dist_a = float(np.linalg.norm(np.linalg.lstsq(J_tcp, du_a, rcond=None)[0]))
-                        cands.append((epi_a.is_consistent, dist_a, epi_a.residual, bbox1, c1_px, b2_alt, c2_alt, epi_a, r_a))
+                    if use_point:
+                        pc2_alt = _extract_point_from_parsed(d2_alt)
+                        if pc2_alt is not None:
+                            c2_alt = _crop_pt_to_full(pc2_alt, x0_2, y0_2, side2)
+                            du_a = np.concatenate([c1_px, c2_alt]) - u0_tcp
+                            epi_a = epipolar_consistency_check(J, du_a, tau_epi=tau_epi)
+                            dist_a = float(np.linalg.norm(np.linalg.lstsq(J_tcp, du_a, rcond=None)[0]))
+                            cands.append((epi_a.is_consistent, dist_a, epi_a.residual, None, c1_px, None, c2_alt, epi_a, r_a))
+                    else:
+                        bc2_alt = _extract_bbox_from_parsed(d2_alt)
+                        if bc2_alt is not None:
+                            b2_alt, c2_alt = _crop_bbox_to_full(bc2_alt, x0_2, y0_2, side2, (h2, w2))
+                            du_a = np.concatenate([c1_px, c2_alt]) - u0_tcp
+                            epi_a = epipolar_consistency_check(J, du_a, tau_epi=tau_epi)
+                            dist_a = float(np.linalg.norm(np.linalg.lstsq(J_tcp, du_a, rcond=None)[0]))
+                            cands.append((epi_a.is_consistent, dist_a, epi_a.residual, bbox1, c1_px, b2_alt, c2_alt, epi_a, r_a))
                 except Exception:
                     pass
 
@@ -1060,25 +1233,37 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
                 cv2.line(ann1, p0, p1, (30, 255, 60), 2, cv2.LINE_AA)
                 p_epi1 = (
                     f'The bright green line passes through the held object{desc_hint}.\n'
-                    'Locate the tight 2D bounding box [x1, y1, x2, y2] (0..1000) of ONLY the held object lying ON the green line '
-                    '(strictly EXCLUDE the robot gripper and fingers).\n'
-                    'Output ONLY JSON: {"bbox_2d": [x1, y1, x2, y2]}'
+                    + (
+                        'Locate the 2D center point [x, y] (0..1000) of ONLY the held object lying ON the green line '
+                        '(strictly EXCLUDE the robot gripper and fingers).\nOutput ONLY JSON: {"point_2d": [x, y]}'
+                        if use_point
+                        else 'Locate the tight 2D bounding box [x1, y1, x2, y2] (0..1000) of ONLY the held object lying ON the green line '
+                        '(strictly EXCLUDE the robot gripper and fingers).\nOutput ONLY JSON: {"bbox_2d": [x1, y1, x2, y2]}'
+                    )
                 )
                 try:
                     d1_alt, r_b, t_b = self._call_json_single_image_tagged(ann1, p_epi1, None, {"X-Wiggle-Record": "0"})
                     t3 += t_b
-                    bc1_alt = _extract_bbox_from_parsed(d1_alt)
-                    if bc1_alt is not None:
-                        b1_alt, c1_alt = _crop_bbox_to_full(bc1_alt, x0_1, y0_1, side1, (h1, w1))
-                        du_b = np.concatenate([c1_alt, c2_px]) - u0_tcp
-                        epi_b = epipolar_consistency_check(J, du_b, tau_epi=tau_epi)
-                        dist_b = float(np.linalg.norm(np.linalg.lstsq(J_tcp, du_b, rcond=None)[0]))
-                        cands.append((epi_b.is_consistent, dist_b, epi_b.residual, b1_alt, c1_alt, bbox2, c2_px, epi_b, r_b))
+                    if use_point:
+                        pc1_alt = _extract_point_from_parsed(d1_alt)
+                        if pc1_alt is not None:
+                            c1_alt = _crop_pt_to_full(pc1_alt, x0_1, y0_1, side1)
+                            du_b = np.concatenate([c1_alt, c2_px]) - u0_tcp
+                            epi_b = epipolar_consistency_check(J, du_b, tau_epi=tau_epi)
+                            dist_b = float(np.linalg.norm(np.linalg.lstsq(J_tcp, du_b, rcond=None)[0]))
+                            cands.append((epi_b.is_consistent, dist_b, epi_b.residual, None, c1_alt, None, c2_px, epi_b, r_b))
+                    else:
+                        bc1_alt = _extract_bbox_from_parsed(d1_alt)
+                        if bc1_alt is not None:
+                            b1_alt, c1_alt = _crop_bbox_to_full(bc1_alt, x0_1, y0_1, side1, (h1, w1))
+                            du_b = np.concatenate([c1_alt, c2_px]) - u0_tcp
+                            epi_b = epipolar_consistency_check(J, du_b, tau_epi=tau_epi)
+                            dist_b = float(np.linalg.norm(np.linalg.lstsq(J_tcp, du_b, rcond=None)[0]))
+                            cands.append((epi_b.is_consistent, dist_b, epi_b.residual, b1_alt, c1_alt, bbox2, c2_px, epi_b, r_b))
                 except Exception:
                     pass
 
             if cands:
-                # Prefer epipolar-consistent candidates; among consistent ones, prefer physically closest to TCP!
                 cands.sort(key=lambda c: (0 if c[0] else 1, c[1] if c[0] else c[2]))
                 best = cands[0]
                 if best[0] or best[2] < epi.residual:
@@ -1087,6 +1272,7 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
 
         return {
             "query": f"held_tcp_crop({held_clean or 'object'})",
+            "grounder_format": "point_2d" if use_point else "bbox_2d",
             "bbox_v1": bbox1,
             "bbox_v2": bbox2,
             "center_v1_px": c1_px,
@@ -1105,25 +1291,20 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
     def ground_pinch_contacts_closeup(
         self,
         query: str,
-        bbox_v1: list[float],
+        bbox_v1: Optional[list[float]],
         batch: CameraBatch,
         state: TrackingState,
         J: np.ndarray,
         gripper_width_m: Optional[float] = None,
+        center_v1_px: Optional[np.ndarray] = None,
     ) -> dict[str, Any]:
-        """Minimal Zero-Magic Free VLM Grounding: shows ONE tight 2x-bbox close-up with ONLY
-        the thin cyan target box + self-calibrated cyan `MAX JAW OPENING` ruler (from proprioception / J_tcp),
-        and lets the VLM freely output open fingertip positions `{"pt1": [x1, y1], "pt2": [x2, y2]}`.
+        """Zero-calibration 2-point fingertip grounding for tilted objects & wide rims.
+
+        Works seamlessly with EITHER a `bbox_v1` crop OR a pure `point_2d` `center_v1_px`
+        using a constant physical radius (±11 cm calibrated via probed `J_tcp`) and native
+        Qwen3.5 dual `point_2d` output (`[{"point_2d": [x1, y1]}, {"point_2d": [x2, y2]}]`).
         """
         h1, w1 = batch.shape1
-        bx1 = float(bbox_v1[0]) * (w1 - 1) / 1000.0
-        by1 = float(bbox_v1[1]) * (h1 - 1) / 1000.0
-        bx2 = float(bbox_v1[2]) * (w1 - 1) / 1000.0
-        by2 = float(bbox_v1[3]) * (h1 - 1) / 1000.0
-        c1_px = np.array([0.5 * (bx1 + bx2), 0.5 * (by1 + by2)], dtype=np.float64)
-        bw_px = max(bx2 - bx1, 12.0)
-        bh_px = max(by2 - by1, 12.0)
-
         J_tcp = extract_tcp_jacobian_4x3(J)
         L_f, _ = estimate_hand_lever_arms(J_tcp, state, gripper_width_m=gripper_width_m)
         jaw_m = 2.0 * L_f
@@ -1131,8 +1312,26 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
             float(np.linalg.norm(J_tcp[0:2, 0])) + float(np.linalg.norm(J_tcp[0:2, 1]))
         )
 
-        # Clean 2x-bbox square crop centered on target (leaves room around target for outer finger)
-        crop_r = int(np.clip(round(max(bw_px, bh_px)), 64, min(h1, w1) // 2 - 4))
+        has_bbox = bbox_v1 is not None and len(bbox_v1) == 4
+        if has_bbox:
+            assert bbox_v1 is not None
+            bx1 = float(bbox_v1[0]) * (w1 - 1) / 1000.0
+            by1 = float(bbox_v1[1]) * (h1 - 1) / 1000.0
+            bx2 = float(bbox_v1[2]) * (w1 - 1) / 1000.0
+            by2 = float(bbox_v1[3]) * (h1 - 1) / 1000.0
+            c1_px = np.array([0.5 * (bx1 + bx2), 0.5 * (by1 + by2)], dtype=np.float64)
+            bw_px = max(bx2 - bx1, 12.0)
+            bh_px = max(by2 - by1, 12.0)
+            crop_r = int(np.clip(round(max(bw_px, bh_px)), 64, min(h1, w1) // 2 - 4))
+        else:
+            if center_v1_px is None:
+                raise ValueError("ground_pinch_contacts_closeup requires either bbox_v1 or center_v1_px.")
+            c1_px = np.asarray(center_v1_px, dtype=np.float64).ravel()[:2]
+            bw_px = 0.0
+            bh_px = 0.0
+            # Constant Jacobian-calibrated ±11 cm physical field-of-view around the grounded point
+            crop_r = int(np.clip(round(0.11 * max(px_per_m_v1, 100.0)), 64, min(h1, w1) // 2 - 4))
+
         cx0 = int(np.clip(round(c1_px[0]) - crop_r, 0, w1 - 2 * crop_r))
         cy0 = int(np.clip(round(c1_px[1]) - crop_r, 0, h1 - 2 * crop_r))
         crop_side = 2 * crop_r
@@ -1143,16 +1342,22 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
             interpolation=cv2.INTER_CUBIC,
         )
 
-        # Highlight ONLY the grounded target bbox in thin cyan
         sc = float(crop_sz) / float(crop_side)
-        cv2.rectangle(
-            crop_hi,
-            (int(round((bx1 - cx0) * sc)), int(round((by1 - cy0) * sc))),
-            (int(round((bx2 - cx0) * sc)), int(round((by2 - cy0) * sc))),
-            (40, 220, 255),
-            2,
-            cv2.LINE_AA,
-        )
+        if has_bbox:
+            cv2.rectangle(
+                crop_hi,
+                (int(round((bx1 - cx0) * sc)), int(round((by1 - cy0) * sc))),
+                (int(round((bx2 - cx0) * sc)), int(round((by2 - cy0) * sc))),
+                (40, 220, 255),
+                2,
+                cv2.LINE_AA,
+            )
+        else:
+            tx = int(round((c1_px[0] - cx0) * sc))
+            ty = int(round((c1_px[1] - cy0) * sc))
+            cv2.circle(crop_hi, (tx, ty), 7, (40, 220, 255), 2, cv2.LINE_AA)
+            cv2.line(crop_hi, (tx - 11, ty), (tx + 11, ty), (40, 220, 255), 1, cv2.LINE_AA)
+            cv2.line(crop_hi, (tx, ty - 11), (tx, ty + 11), (40, 220, 255), 1, cv2.LINE_AA)
 
         # Self-calibrated physical max jaw opening ruler (purely from probed J_tcp & L_f)
         jaw_px_crop = int(np.clip(round(jaw_m * max(px_per_m_v1, 10.0) * sc), 18, 280))
@@ -1182,13 +1387,12 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         jz1 = J_tcp[0:2, 2]
         jz1_norm = float(np.linalg.norm(jz1))
         if jz1_norm > 1e-3:
-            # Measure lateral sensitivity orthogonal to world +z (immune to small depth singular value of J_xy)
             n_z = jz1 / jz1_norm
             t_h = np.array([-float(n_z[1]), float(n_z[0])], dtype=np.float64)
             sens_h = float(np.linalg.norm(t_h @ J_xy))
         else:
             sens_h = px_per_m_v1
-        if sens_h > 10.0:
+        if has_bbox and sens_h > 10.0:
             obj_w_cm = (bw_px / sens_h) * 100.0
             scale_line = (
                 f'Cyan bar at top-left = exact OPEN JAW WIDTH ({jaw_cm:.1f} cm ≈ {jaw_norm_crop} units in 0..1000); '
@@ -1199,9 +1403,25 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
             scale_line = (
                 f'Cyan bar at top-left = exact OPEN JAW WIDTH ({jaw_cm:.1f} cm ≈ {jaw_norm_crop} units in 0..1000).\n'
             )
-        if self.prompt_mode == "pure":
+        use_point = str(getattr(self, "grounder_format", "bbox_2d")).strip().lower() == "point_2d"
+        target_cue = (
+            f'This close-up shows the target "{q_clean}" inside the cyan box (ignore objects outside the cyan box).\n'
+            if has_bbox
+            else f'This close-up is centered on the target "{q_clean}" marked by the cyan crosshair.\n'
+        )
+        if use_point:
             p_free = (
-                f'This close-up shows the target "{q_clean}" inside the cyan box (ignore objects outside the cyan box).\n'
+                f'{target_cue}'
+                f'{scale_line}'
+                f'A parallel-jaw gripper can only clamp solid material narrower than the cyan bar with free space on both sides for the fingers: '
+                f'if the target fits within the cyan bar, place the two fingertip points on opposite outer sides across its narrowest graspable section; '
+                f'if the target is wider than the cyan bar, place them across ONE unobstructed solid wall, rim, or edge thinner than the cyan bar.\n'
+                f'Output the TWO open fingertip landing points (integers 0..1000 inside this close-up, spaced ~{jaw_norm_crop} units apart) as JSON:\n'
+                f'[{{"point_2d": [x1, y1], "label": "fingertip 1"}}, {{"point_2d": [x2, y2], "label": "fingertip 2"}}]'
+            )
+        elif self.prompt_mode == "pure":
+            p_free = (
+                f'{target_cue}'
                 f'{scale_line}'
                 f'A parallel-jaw gripper can only clamp solid material narrower than the cyan bar with free space on both sides for the fingers: '
                 f'if the target fits within the cyan bar, place "pt1" and "pt2" on opposite outer sides across its narrowest graspable section; '
@@ -1212,7 +1432,7 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
             )
         else:
             p_free = (
-                f'This close-up shows the target "{q_clean}" inside the cyan box (ignore objects outside the cyan box).\n'
+                f'{target_cue}'
                 f'{scale_line}'
                 f'First classify the cyan-boxed target into "shape":\n'
                 f'- "hollow_wide_rim": ONLY an open-top hollow container (bowl, pot, cup, basket) whose open rim diameter is wider than the cyan bar.\n'
@@ -1226,15 +1446,15 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
                 f'(midpoint at the center of the object).\n'
                 f'Output ONLY JSON: {{"shape": "hollow_wide_rim"|"solid_or_narrow", "pt1": [x1, y1], "pt2": [x2, y2]}}'
             )
-        d_crop, r_crop, t_crop = self._call_json_single_image(crop_hi, p_free)
+        # Never record annotated close-up ruler images into clean single-image RL training trajectories!
+        d_crop, r_crop, t_crop = self._call_json_single_image_tagged(
+            crop_hi, p_free, None, {"X-Wiggle-Record": "0"}
+        )
 
         pa, pb = [350.0, 500.0], [650.0, 500.0]
-        if isinstance(d_crop, dict):
-            c_a = d_crop.get("pt1") or d_crop.get("L") or d_crop.get("p1") or d_crop.get("point1")
-            c_b = d_crop.get("pt2") or d_crop.get("R") or d_crop.get("p2") or d_crop.get("point2")
-            if isinstance(c_a, (list, tuple)) and len(c_a) == 2 and isinstance(c_b, (list, tuple)) and len(c_b) == 2:
-                pa = [float(c_a[0]), float(c_a[1])]
-                pb = [float(c_b[0]), float(c_b[1])]
+        two_pts = _extract_two_points_from_parsed(d_crop)
+        if two_pts is not None:
+            pa, pb = two_pts
 
         p1_v1 = np.array([
             cx0 + np.clip(pa[0], 0.0, 1000.0) * (crop_side - 1) / 1000.0,
@@ -1246,7 +1466,7 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         ], dtype=np.float64)
 
         return {
-            "pinch_mode": "minimal_free",
+            "pinch_mode": "minimal_free_point_2d" if use_point else "minimal_free",
             "pt1_v1_px": p1_v1,
             "pt2_v1_px": p2_v1,
             "pt1_v1_norm1000": [round(float(v), 1) for v in pixels_to_norm1000(p1_v1, (h1, w1))],
@@ -1392,6 +1612,7 @@ class GrounderOnlyBackend(OpenAICompatibleGUIAgent):
         timeout: float = 60.0,
         max_retries: int = 2,
         disable_epipolar_overlay: bool = False,
+        grounder_format: str = "point_2d",
     ):
         eff_temp = float(temperature)
         super().__init__(
@@ -1409,6 +1630,7 @@ class GrounderOnlyBackend(OpenAICompatibleGUIAgent):
             grounding_enable_thinking=False,
             prompt_mode=prompt_mode,
             timeout=timeout,
+            grounder_format=grounder_format,
         )
         self.grounder_max_retries = max(0, int(max_retries))
         self._joint_base_url: Optional[str] = str(base_url or "")

@@ -317,8 +317,11 @@ class WiggleToClickAgent:
             return base_hover
         assert self.state is not None
         d_curr = np.linalg.lstsq(J_tcp, self.state.tcp_pixels() - u_target_raw, rcond=None)[0]
-        # Account for both the held object hanging below TCP and container rim sitting 0.5*dest_height above bbox center
-        clearance_z = max(base_hover, self._held_height_m + 0.5 * max(0.0, dest_height_m) + 0.03)
+        # Account for both the held object hanging below TCP and container rim sitting above target point.
+        # Keep a >=17 cm physical carry clearance floor (still clamped in-frame by _clamp_vertical_lift)
+        # so tall bottles & rim-grasped bowls clear basket/plate rims cleanly in both point_2d and bbox_2d modes.
+        min_held_clearance = max(base_hover, self.config.hover_meters + 0.06, 0.17)
+        clearance_z = max(min_held_clearance, self._held_height_m + 0.5 * max(0.0, dest_height_m) + 0.04)
         return float(max(clearance_z, float(d_curr[2])))
 
     def _measure_held_object_offset(
@@ -366,8 +369,15 @@ class WiggleToClickAgent:
         diam_m = self._estimate_bbox_diam_m(
             g_held.get("bbox_v1"), g_held.get("bbox_v2"), batch_live.shape1, batch_live.shape2, J_tcp
         )
-        # Rigid-body size conservation + circumradius invariant: grasp point lies on/inside object -> ||d|| <= D / 2
-        eff_diam_m = min(diam_m, self._held_diam_m) if self._held_diam_m > 1e-3 else diam_m
+        # Rigid-body size conservation + circumradius invariant: grasp point lies on/inside object -> ||d|| <= D / 2.
+        # In pure point_2d mode (no bbox returned), use a conservative 18 cm max tabletop object diameter (r <= 9 cm)
+        # so rim-grasped wide bowls still receive full Option A closed-loop visual offset alignment.
+        if diam_m > 1e-3:
+            eff_diam_m = min(diam_m, self._held_diam_m) if self._held_diam_m > 1e-3 else diam_m
+        elif self._held_diam_m > 1e-3:
+            eff_diam_m = self._held_diam_m
+        else:
+            eff_diam_m = 0.18
         r_bound_m = 0.5 * eff_diam_m
         accepted = eff_diam_m > 1e-3 and float(np.linalg.norm(d_held_3d)) <= r_bound_m
         meta = {
@@ -844,15 +854,18 @@ class WiggleToClickAgent:
                             g.get("bbox_v1"), g.get("bbox_v2"), batch.shape1, batch.shape2, J_tcp
                         )
                         self._last_pinch_desc = cmd.target
-                        b1_c = g.get("bbox_v1") or [0.0, 0.0, 0.0, 0.0]
-                        self._last_pinch_span_px = float(max(
-                            abs(float(b1_c[2]) - float(b1_c[0])) * (batch.shape1[1] - 1) / 1000.0,
-                            abs(float(b1_c[3]) - float(b1_c[1])) * (batch.shape1[0] - 1) / 1000.0,
-                        ))
+                        b1_c = g.get("bbox_v1")
+                        if b1_c is not None and len(b1_c) == 4:
+                            self._last_pinch_span_px = float(max(
+                                abs(float(b1_c[2]) - float(b1_c[0])) * (batch.shape1[1] - 1) / 1000.0,
+                                abs(float(b1_c[3]) - float(b1_c[1])) * (batch.shape1[0] - 1) / 1000.0,
+                            ))
+                        else:
+                            self._last_pinch_span_px = 0.0
                     cmd.view1 = [round(float(v), 1) for v in pixels_to_norm1000(u_target_raw[0:2], batch.shape1)]
                     cmd.view2 = [round(float(v), 1) for v in pixels_to_norm1000(u_target_raw[2:4], batch.shape2)]
                     cmd.grounding_info = {
-                        "mode": "dual_view_bbox",
+                        "mode": "dual_view_point" if g.get("grounder_format") == "point_2d" else "dual_view_bbox",
                         **_json_safe_ground(g),
                     }
                     epi_res_val = float(g["epipolar_residual"])
@@ -1143,10 +1156,18 @@ class WiggleToClickAgent:
             outcome.epipolar_residual = epi_res_val
             if outcome.contact_triggered:
                 if self._is_holding_object(env):
-                    outcome.message += (
-                        " HOLDING OBJECT contacted surface — if positioned over the destination, "
-                        "call gripper 'open' to release!"
-                    )
+                    if float(outcome.final_pixel_error) > 12.0:
+                        outcome.message += (
+                            f" HOLDING OBJECT contacted an obstacle/rim BEFORE reaching the target "
+                            f"(err={outcome.final_pixel_error:.1f}px) — DO NOT open gripper yet unless "
+                            "VIEW 1 & VIEW 2 clearly show the held object centered inside/on the destination; "
+                            "lift higher (click target='current' z_offset_cm=+8) or re-align over the center first!"
+                        )
+                    else:
+                        outcome.message += (
+                            " HOLDING OBJECT contacted surface near target — inspect VIEW 1 & VIEW 2 to confirm "
+                            "the held object itself is squarely centered on/inside the destination before calling gripper 'open'."
+                        )
                 else:
                     outcome.message += " If aligned with the target, call gripper 'close'."
             if grounded_note:
@@ -1232,7 +1253,13 @@ class WiggleToClickAgent:
                     )
                     jaw_w_m = self._open_jaw_width_m(env, J_tcp)
                     p_info = self.vlm.ground_pinch_contacts_closeup(
-                        cmd.target, g["bbox_v1"], batch, self.state, self.J, gripper_width_m=jaw_w_m
+                        cmd.target,
+                        g.get("bbox_v1"),
+                        batch,
+                        self.state,
+                        self.J,
+                        gripper_width_m=jaw_w_m,
+                        center_v1_px=g.get("center_v1_px"),
                     )
                     v_dir = np.asarray(p_info["pt2_v1_px"] - p_info["pt1_v1_px"], dtype=np.float64).ravel()[:2]
                     if float(np.linalg.norm(v_dir)) < 1e-3:
@@ -1547,7 +1574,17 @@ class WiggleToClickAgent:
             final_out.epipolar_residual = epi_res_val
             if final_out.contact_triggered:
                 if self._is_holding_object(env):
-                    final_out.message += " HOLDING OBJECT contacted surface — open gripper to release."
+                    if float(final_out.final_pixel_error) > 12.0:
+                        final_out.message += (
+                            f" HOLDING OBJECT contacted an obstacle/rim BEFORE reaching the target "
+                            f"(err={final_out.final_pixel_error:.1f}px) — verify alignment in VIEW 1 & VIEW 2 "
+                            "and lift/re-align before releasing."
+                        )
+                    else:
+                        final_out.message += (
+                            " HOLDING OBJECT contacted surface near target — confirm the held object is squarely "
+                            "centered on/inside the destination before opening gripper."
+                        )
                 else:
                     final_out.message += " If aligned with the object, call gripper 'close'."
             if grounded_note:

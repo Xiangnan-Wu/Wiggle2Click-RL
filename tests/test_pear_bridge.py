@@ -558,9 +558,15 @@ def test_pear_bridge_shell_scripts_syntax_and_patch_format():
     assert "WIGGLE_MAX_TURN_TOKENS:-8192" in b300_run_txt
     assert "WIGGLE_JOINT_GROUNDER:-1" in b300_run_txt
     assert "WIGGLE_GROUNDER_EPI_GATING:-1" in b300_run_txt
+    assert "WIGGLE_GROUNDER_FORMAT:-point_2d" in b300_run_txt
+    assert "WIGGLE_GROUNDER_ADV_MEAN_CAP:-0.10" in b300_run_txt
+    assert "ACTOR_ENTROPY_COEFF:-0.002" in b300_run_txt
     assert "WIGGLE_GROUNDER_EPI_GATING:-1" in phase_a_txt
-    assert "WIGGLE_GROUNDER_NEG_CONSISTENT_SCALE:-0.0" in phase_a_txt
+    assert "WIGGLE_GROUNDER_NEG_CONSISTENT_SCALE:-0.05" in phase_a_txt
     assert "WIGGLE_GROUNDER_EPI_PENALTY:-0.35" in phase_a_txt
+    assert "WIGGLE_GROUNDER_ADV_MEAN_CAP:-0.10" in phase_a_txt
+    assert "WIGGLE_GROUNDER_FORMAT:-point_2d" in phase_a_txt
+    assert "ACTOR_ENTROPY_COEFF:-0.002" in phase_a_txt
     assert (root / "docs/RL_SETUP_DEBUG_AND_8xB300.md").exists()
 
 
@@ -745,3 +751,82 @@ def test_p1_epipolar_overlay_disable_and_feedback(monkeypatch: pytest.MonkeyPatc
     assert len(calls_eval) == 3
     assert calls_eval[2]["headers"].get("X-Wiggle-Record") == "0"
     assert len(fb_eval) == 1 and fb_eval[0][2] is False
+
+
+def test_point2d_grounder_held_rotate_and_clearance(monkeypatch: pytest.MonkeyPatch):
+    """Verify native point_2d Grounder (single-view, held-crop, 2-point rotate closeup) and >=17cm held clearance."""
+    import types as _types
+    from wiggle2click.types import TrackingState
+    from wiggle2click.vlm import GrounderOnlyBackend
+
+    fake_openai = _types.ModuleType("openai")
+    fake_openai.OpenAI = lambda **kw: object()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "openai", fake_openai)
+
+    env = SyntheticTabletopEnv(TabletopConfig(seed=13))
+    env.reset(ee_pos=np.array([0.0, 0.0, 0.22]), obj_pos=np.array([0.04, -0.02, 0.04]))
+    batch = env.read_cameras()
+    tcp1, tcp2 = env.project_point_both_views(env.ee_pos)
+    state = TrackingState(pixels=np.concatenate([tcp1, tcp2]), visibility=np.ones(4, dtype=np.float64))
+    eps = 1e-3
+    J = np.zeros((4, 3), dtype=np.float64)
+    for k in range(3):
+        dp = np.zeros(3)
+        dp[k] = eps
+        p1p, p2p = env.project_point_both_views(env.ee_pos + dp)
+        p1m, p2m = env.project_point_both_views(env.ee_pos - dp)
+        J[0:2, k] = (p1p - p1m) / (2 * eps)
+        J[2:4, k] = (p2p - p2m) / (2 * eps)
+
+    # 1. GrounderOnlyBackend defaults to native point_2d and parses Qwen3.5 [{"point_2d": ..., "label": ...}]
+    g = GrounderOnlyBackend(
+        model="qwen35-9b",
+        base_url="http://127.0.0.1:18022/v1",
+        temperature=1.0,
+        disable_epipolar_overlay=True,
+    )
+    assert g.grounder_format == "point_2d"
+    p1_obj, p2_obj = env.project_point_both_views(env.obj_pos)
+    n1 = [p1_obj[0] * 1000.0 / (batch.shape1[1] - 1), p1_obj[1] * 1000.0 / (batch.shape1[0] - 1)]
+    n2 = [p2_obj[0] * 1000.0 / (batch.shape2[1] - 1), p2_obj[1] * 1000.0 / (batch.shape2[0] - 1)]
+    seen_calls: list[dict[str, Any]] = []
+
+    def _fake_pt_call(img_rgb, prompt, max_tokens=None, extra_headers=None):
+        hdr = dict(extra_headers or {})
+        seen_calls.append({"headers": hdr, "prompt": prompt})
+        if "fingertip 1" in prompt:
+            return [{"point_2d": [320, 480], "label": "fingertip 1"}, {"point_2d": [680, 520], "label": "fingertip 2"}], "", 0.05
+        if hdr.get("X-Wiggle-View") in ("v1", "v1_held"):
+            return [{"point_2d": n1 if hdr["X-Wiggle-View"] == "v1" else [520, 520], "label": "target"}], "", 0.05
+        return [{"point_2d": n2 if hdr.get("X-Wiggle-View") == "v2" else [515, 525], "label": "target"}], "", 0.05
+
+    monkeypatch.setattr(g, "_call_json_single_image", _fake_pt_call)
+    out = g.ground_target_dual_view("front rim edge of the black bowl", batch, state, J, tau_epi=0.22)
+    assert out["grounder_format"] == "point_2d"
+    assert out["bbox_v1"] is None and out["bbox_v2"] is None
+    assert out["epipolar_consistent"] is True
+    assert np.allclose(out["center_v1_px"], p1_obj, atol=1.0)
+    assert np.allclose(out["center_v2_px"], p2_obj, atol=1.0)
+
+    # 2. Rotate 2-point closeup works with bbox_v1=None, center_v1_px=..., native 2-point JSON, and X-Wiggle-Record=0
+    p_info = g.ground_pinch_contacts_closeup(
+        "tilted wooden block", None, batch, state, J, gripper_width_m=0.08, center_v1_px=out["center_v1_px"]
+    )
+    assert p_info["pinch_mode"] == "minimal_free_point_2d"
+    assert seen_calls[-1]["headers"].get("X-Wiggle-Record") == "0"
+    assert float(np.linalg.norm(p_info["pt2_v1_px"] - p_info["pt1_v1_px"])) > 10.0
+
+    # 3. _safe_hover_z keeps >=17cm carry clearance in point_2d mode (dest_height_m=0, _held_height_m=0)
+    tracker = GroundTruthNoisyTracker(env, mode="fingertips", sigma_pix=0.0)
+    agent = WiggleToClickAgent(vlm=g, tracker=tracker, config=WiggleToClickConfig(dof=4, mode="fingertips", enable_self_discovery=False))
+    agent.initialize(env)
+    agent._gripper_cmd_state = "close"
+    monkeypatch.setattr(agent, "_is_holding_object", lambda _e: True)
+    hz = agent._safe_hover_z(env, J, np.concatenate([p1_obj, p2_obj]), 0.0, dest_height_m=0.0)
+    assert hz >= 0.17, f"Expected >=17cm held clearance in point_2d mode, got {hz}"
+
+    # 4. Held-object offset measurement stays active in point_2d mode (bbox_v1=None fallback circumradius 9cm)
+    g_held = g.ground_held_object_dual_view("black bowl", batch, state, J, tau_epi=0.28)
+    assert g_held["grounder_format"] == "point_2d" and g_held["bbox_v1"] is None
+    d3, meta = agent._measure_held_object_offset(batch, J)
+    assert meta is not None and meta["r_bound_cm"] == 9.0
