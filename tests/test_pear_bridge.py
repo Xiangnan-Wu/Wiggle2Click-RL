@@ -548,24 +548,31 @@ def test_pear_bridge_shell_scripts_syntax_and_patch_format():
     assert "MAX_RESPONSE:-40960" in phase_a_txt
     assert "mujoco_noisy" not in phase_a_txt
 
-    # Verify 8xB300 high-speed scripts: no GPU model assertion, full B300 defaults, 8192 cap, 64 SAM2/EGL on GPUs 4-7
+    # Verify 8xB300 high-speed scripts: no GPU model assertion, Option 1 defaults, 8192 cap, 96 SAM2/EGL on GPUs 4-7
     b300_run_txt = (root / "pear_bridge/recipes/run_8xb300.sh").read_text()
     b300_ray_txt = (root / "pear_bridge/recipes/start_ray_8xb300.sh").read_text()
     assert "nvidia-smi" not in b300_run_txt and "nvidia-smi" not in b300_ray_txt
     assert "GPU:-b300_8gpu" in b300_run_txt
     assert "WIGGLE_SAM2_GPUS:-4,5,6,7" in b300_run_txt
-    assert "WIGGLE_SESSION_CAP:-64" in b300_run_txt
+    assert "WIGGLE_SESSION_CAP:-96" in b300_run_txt
+    assert "ROLLOUT_GPU_MEM_UTIL:-0.50" in b300_run_txt
     assert "WIGGLE_MAX_TURN_TOKENS:-8192" in b300_run_txt
     assert "WIGGLE_JOINT_GROUNDER:-1" in b300_run_txt
+    assert "WIGGLE_PURE_AIR_AVOIDANCE:-1" in b300_run_txt
     assert "WIGGLE_GROUNDER_EPI_GATING:-1" in b300_run_txt
-    assert "WIGGLE_GROUNDER_FORMAT:-point_2d" in b300_run_txt
+    assert "WIGGLE_GROUNDER_FORMAT:-hybrid" in b300_run_txt
+    assert "WIGGLE_GROUNDER_TEMPERATURE:-0.5" in b300_run_txt
+    assert "WIGGLE_GROUNDER_EPI_PENALTY:-0.65" in b300_run_txt
+    assert "WIGGLE_GROUNDER_ADV_SCALE:-2.5" in b300_run_txt
     assert "WIGGLE_GROUNDER_ADV_MEAN_CAP:-0.10" in b300_run_txt
+    assert "ACTOR_LR:-1e-6" in b300_run_txt
     assert "ACTOR_ENTROPY_COEFF:-0.0002" in b300_run_txt
     assert "WIGGLE_GROUNDER_EPI_GATING:-1" in phase_a_txt
     assert "WIGGLE_GROUNDER_NEG_CONSISTENT_SCALE:-0.05" in phase_a_txt
-    assert "WIGGLE_GROUNDER_EPI_PENALTY:-0.35" in phase_a_txt
+    assert "WIGGLE_GROUNDER_EPI_PENALTY:-0.65" in phase_a_txt
     assert "WIGGLE_GROUNDER_ADV_MEAN_CAP:-0.10" in phase_a_txt
-    assert "WIGGLE_GROUNDER_FORMAT:-point_2d" in phase_a_txt
+    assert "WIGGLE_GROUNDER_FORMAT:-hybrid" in phase_a_txt
+    assert "WIGGLE_PURE_AIR_AVOIDANCE:-1" in phase_a_txt
     assert "ACTOR_ENTROPY_COEFF:-0.0002" in phase_a_txt
     assert (root / "docs/RL_SETUP_DEBUG_AND_8xB300.md").exists()
 
@@ -778,12 +785,13 @@ def test_point2d_grounder_held_rotate_and_clearance(monkeypatch: pytest.MonkeyPa
         J[0:2, k] = (p1p - p1m) / (2 * eps)
         J[2:4, k] = (p2p - p2m) / (2 * eps)
 
-    # 1. GrounderOnlyBackend defaults to native point_2d and parses Qwen3.5 [{"point_2d": ..., "label": ...}]
+    # 1. Explicit native point_2d Grounder parses Qwen3.5 [{"point_2d": ..., "label": ...}]
     g = GrounderOnlyBackend(
         model="qwen35-9b",
         base_url="http://127.0.0.1:18022/v1",
         temperature=1.0,
         disable_epipolar_overlay=True,
+        grounder_format="point_2d",
     )
     assert g.grounder_format == "point_2d"
     p1_obj, p2_obj = env.project_point_both_views(env.obj_pos)
@@ -830,3 +838,121 @@ def test_point2d_grounder_held_rotate_and_clearance(monkeypatch: pytest.MonkeyPa
     assert g_held["grounder_format"] == "point_2d" and g_held["bbox_v1"] is None
     d3, meta = agent._measure_held_object_offset(batch, J)
     assert meta is not None and meta["r_bound_cm"] == 9.0
+
+
+def test_option1_hybrid_grounder_and_pure_air_avoidance(monkeypatch: pytest.MonkeyPatch):
+    """Verify Option 1: hybrid bbox_2d (entities) / point_2d (air waypoints), PURE_AIR_SYSTEM_PROMPT, and straight-line click."""
+    import types as _types
+    from wiggle2click.types import TrackingState
+    from wiggle2click.vlm import (
+        GrounderOnlyBackend,
+        PURE_AIR_SYSTEM_PROMPT,
+        PURE_SYSTEM_PROMPT,
+        is_air_space_query,
+        parse_gui_command,
+    )
+
+    # 1. Query routing & air_target parsing
+    assert is_air_space_query("empty air well above the opening of the woven basket") is True
+    assert is_air_space_query("empty air directly above the current gripper position") is True
+    assert is_air_space_query("the orange juice carton") is False
+    assert is_air_space_query("the black bowl between the plate and the ramekin") is False
+
+    cmd_air = parse_gui_command(
+        '```json\n{"thought": "lift over rim", "action": "click", "air_target": "empty air above the woven basket"}\n```'
+    )
+    assert cmd_air.action == "click"
+    assert cmd_air.target == "empty air above the woven basket"
+    assert cmd_air.grounder_mode == "point_2d"
+
+    cmd_air_via_target = parse_gui_command(
+        '```json\n{"thought": "lift", "action": "click", "target": "empty air well above the stove"}\n```'
+    )
+    assert cmd_air_via_target.grounder_mode == "point_2d"
+
+    cmd_ent = parse_gui_command(
+        '```json\n{"thought": "grasp bottle", "action": "click", "target": "the salad dressing bottle"}\n```'
+    )
+    assert cmd_ent.grounder_mode is None
+
+    # 2. Hybrid Grounder routes solid entities -> bbox_2d and air points -> point_2d
+    fake_openai = _types.ModuleType("openai")
+    fake_openai.OpenAI = lambda **kw: object()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "openai", fake_openai)
+
+    env = SyntheticTabletopEnv(TabletopConfig(seed=19))
+    env.reset(ee_pos=np.array([0.0, 0.0, 0.22]), obj_pos=np.array([0.04, -0.02, 0.04]))
+    batch = env.read_cameras()
+    tcp1, tcp2 = env.project_point_both_views(env.ee_pos)
+    state = TrackingState(pixels=np.concatenate([tcp1, tcp2]), visibility=np.ones(4, dtype=np.float64))
+    eps = 1e-3
+    J = np.zeros((4, 3), dtype=np.float64)
+    for k in range(3):
+        dp = np.zeros(3)
+        dp[k] = eps
+        p1p, p2p = env.project_point_both_views(env.ee_pos + dp)
+        p1m, p2m = env.project_point_both_views(env.ee_pos - dp)
+        J[0:2, k] = (p1p - p1m) / (2 * eps)
+        J[2:4, k] = (p2p - p2m) / (2 * eps)
+
+    g = GrounderOnlyBackend(
+        model="qwen35-9b",
+        base_url="http://127.0.0.1:18022/v1",
+        temperature=0.5,
+        disable_epipolar_overlay=True,
+    )
+    assert g.grounder_format == "hybrid"
+    p1_obj, p2_obj = env.project_point_both_views(env.obj_pos)
+    n1 = [p1_obj[0] * 1000.0 / (batch.shape1[1] - 1), p1_obj[1] * 1000.0 / (batch.shape1[0] - 1)]
+    n2 = [p2_obj[0] * 1000.0 / (batch.shape2[1] - 1), p2_obj[1] * 1000.0 / (batch.shape2[0] - 1)]
+
+    seen_prompts: list[str] = []
+
+    def _fake_hybrid_call(img_rgb, prompt, max_tokens=None, extra_headers=None):
+        seen_prompts.append(prompt)
+        hdr = extra_headers or {}
+        pt = n1 if hdr.get("X-Wiggle-View") == "v1" else n2
+        if "point_2d" in prompt:
+            return {"point_2d": pt}, "", 0.05
+        return {"bbox_2d": [pt[0] - 20, pt[1] - 20, pt[0] + 20, pt[1] + 20]}, "", 0.05
+
+    monkeypatch.setattr(g, "_call_json_single_image", _fake_hybrid_call)
+    out_ent = g.ground_target_dual_view("the salad dressing bottle", batch, state, J, tau_epi=0.22)
+    assert out_ent["grounder_format"] == "bbox_2d"
+    assert out_ent["bbox_v1"] is not None and out_ent["bbox_v2"] is not None
+
+    out_air = g.ground_target_dual_view(
+        "empty air well above the opening of the woven basket", batch, state, J, tau_epi=0.22
+    )
+    assert out_air["grounder_format"] == "point_2d"
+    assert out_air["bbox_v1"] is None and out_air["bbox_v2"] is None
+
+    # 3. WiggleLiberoEnv dynamically switches SYSTEM_PROMPT_TEMPLATE & validates air_target
+    _install_pear_shim(monkeypatch)
+    mod = _load_wiggle_libero_module()
+    WiggleLiberoEnv = mod.WiggleLiberoEnv
+
+    monkeypatch.setenv("WIGGLE_PURE_AIR_AVOIDANCE", "0")
+    assert WiggleLiberoEnv.SYSTEM_PROMPT_TEMPLATE == PURE_SYSTEM_PROMPT
+    monkeypatch.setenv("WIGGLE_PURE_AIR_AVOIDANCE", "1")
+    assert WiggleLiberoEnv.SYSTEM_PROMPT_TEMPLATE == PURE_AIR_SYSTEM_PROMPT
+    assert "air_target" in WiggleLiberoEnv.SYSTEM_PROMPT_TEMPLATE
+    WiggleLiberoEnv.validate_action({"action": "click", "air_target": "empty air well above the basket"})
+
+    # 4. Pure air avoidance enforces straight-line direct click (no hover arch, ignores z_offset_cm)
+    tracker = GroundTruthNoisyTracker(env, mode="fingertips", sigma_pix=0.0)
+    agent = WiggleToClickAgent(
+        vlm=g,
+        tracker=tracker,
+        config=WiggleToClickConfig(
+            dof=4, mode="fingertips", hover_meters=0.0, pure_air_avoidance=True, enable_self_discovery=False
+        ),
+    )
+    agent.initialize(env)
+    cmd_test = parse_gui_command(
+        '{"action": "click", "air_target": "empty air well above the basket", "approach": "top", "z_offset_cm": 12}'
+    )
+    outcome, _, _, _, _ = agent.step_turn(env, cmd_test, batch, turn_idx=0, max_turns=8)
+    assert cmd_test.approach == "direct"
+    assert cmd_test.z_offset_cm == 0.0
+    assert outcome.steps_taken > 0

@@ -48,11 +48,21 @@ from wiggle2click.types import CameraBatch, GUICommand
 from wiggle2click.vlm import (
     BaseGUIAgent,
     GrounderOnlyBackend,
+    PURE_AIR_SYSTEM_PROMPT,
     PURE_RL_DIRECT_COORDS_SYSTEM_PROMPT,
     PURE_SYSTEM_PROMPT,
     parse_gui_command,
     render_cursor_overlay_views,
 )
+
+
+class _WiggleSystemPromptDescriptor:
+    """Dynamically pick PURE_AIR_SYSTEM_PROMPT when WIGGLE_PURE_AIR_AVOIDANCE=1, else PURE_SYSTEM_PROMPT."""
+
+    def __get__(self, instance: Any, owner: Any = None) -> str:
+        if os.environ.get("WIGGLE_PURE_AIR_AVOIDANCE", "0").strip().lower() in ("1", "true", "yes"):
+            return PURE_AIR_SYSTEM_PROMPT
+        return PURE_SYSTEM_PROMPT
 
 logger = logging.getLogger(__name__)
 
@@ -99,7 +109,7 @@ class WiggleLiberoEnv(StatefulEnv):
         "Image 3 — WRIST VIEW (close-up eye-in-hand camera looking directly between the fingers):",
     )
     ENVIRONMENT_PROMPT = ""
-    SYSTEM_PROMPT_TEMPLATE = PURE_SYSTEM_PROMPT
+    SYSTEM_PROMPT_TEMPLATE = _WiggleSystemPromptDescriptor()
     GROUNDING_MODE = "frozen_grounder"
     LOG_KEYS = (
         "turn",
@@ -135,6 +145,14 @@ class WiggleLiberoEnv(StatefulEnv):
         self.grounding_mode = os.environ.get("WIGGLE_GROUNDING_MODE", self.GROUNDING_MODE).strip().lower()
         self.enable_wildcam = os.environ.get("WIGGLE_WILDCAM", "0").strip() in ("1", "true", "True")
         self.enable_camera_kick = os.environ.get("WIGGLE_CAMERA_KICK", "0").strip() in ("1", "true", "True")
+        self.pure_air_avoidance = os.environ.get("WIGGLE_PURE_AIR_AVOIDANCE", "0").strip().lower() in ("1", "true", "yes")
+        raw_shaped = os.environ.get("WIGGLE_SHAPED_SUCCESS_REWARD")
+        self.shaped_success_reward = (
+            self.pure_air_avoidance
+            if raw_shaped is None or raw_shaped.strip() == ""
+            else raw_shaped.strip().lower() in ("1", "true", "yes")
+        )
+        self._bad_collisions: int = 0
 
         self.raw_env: Any = None
         self._raw_env_pool_key: Optional[tuple[str, int, bool]] = None
@@ -212,6 +230,8 @@ class WiggleLiberoEnv(StatefulEnv):
             "grounder_model": "WIGGLE_GROUNDER_MODEL",
             "grounder_temperature": "WIGGLE_GROUNDER_TEMPERATURE",
             "grounder_format": "WIGGLE_GROUNDER_FORMAT",
+            "pure_air_avoidance": "WIGGLE_PURE_AIR_AVOIDANCE",
+            "shaped_success_reward": "WIGGLE_SHAPED_SUCCESS_REWARD",
             "tracker_type": "WIGGLE_TRACKER_TYPE",
             "grounding_mode": "WIGGLE_GROUNDING_MODE",
             "max_turns": "WIGGLE_MAX_TURNS",
@@ -413,7 +433,7 @@ class WiggleLiberoEnv(StatefulEnv):
         model = os.environ.get("WIGGLE_GROUNDER_MODEL", "qwen35-9b")
         api_key = os.environ.get("WIGGLE_GROUNDER_API_KEY", "EMPTY")
         grounder_temp = float(os.environ.get("WIGGLE_GROUNDER_TEMPERATURE", "0.0") or "0.0")
-        grounder_format = os.environ.get("WIGGLE_GROUNDER_FORMAT", "point_2d").strip().lower() or "point_2d"
+        grounder_format = os.environ.get("WIGGLE_GROUNDER_FORMAT", "hybrid").strip().lower() or "hybrid"
         joint_mode = os.environ.get("WIGGLE_JOINT_GROUNDER", "0").strip().lower() in ("1", "true", "yes")
         raw_dis_ov = os.environ.get("WIGGLE_DISABLE_EPIPOLAR_OVERLAY")
         disable_overlay = (
@@ -586,7 +606,8 @@ class WiggleLiberoEnv(StatefulEnv):
             mode="hand_keypoints",
             max_vlm_turns=self.max_turns,
             tau_epi=0.22,
-            hover_meters=0.11,
+            hover_meters=0.0 if self.pure_air_avoidance else 0.11,
+            pure_air_avoidance=self.pure_air_avoidance,
             pinch_pad_depth_m=0.012,
             unocclude_yaw_deg=35.0,
             enable_epipolar_check=True,
@@ -610,6 +631,7 @@ class WiggleLiberoEnv(StatefulEnv):
         self.agent.initialize(self.env)
 
         self.turn_idx = 0
+        self._bad_collisions = 0
         self.history = []
         self._epipolar_line_v2 = None
         self._last_click_v1 = None
@@ -683,10 +705,29 @@ class WiggleLiberoEnv(StatefulEnv):
             self.history.append(f"Turn {self.turn_idx} [{act_summary}]: {outcome.message}")
         if slip_alert:
             self.history.append(slip_alert)
+            self._bad_collisions += 1
+        if (
+            cmd.action == "click"
+            and bool(getattr(outcome, "contact_triggered", False))
+            and self.agent._is_holding_object(self.env)
+            and float(getattr(outcome, "final_pixel_error", 0.0)) > 15.0
+        ):
+            self._bad_collisions += 1
 
         success = bool(self.env.is_success())
         done = bool(ep_done or success or (self.turn_idx >= self.max_turns))
-        reward = 1.0 if (done and success) else 0.0
+        if done and success:
+            if self.shaped_success_reward:
+                # Zero-hack lexicographic reward: failed trajectories ALWAYS receive 0.0;
+                # successful trajectories earn [0.70, 1.0] (always > 0.5 so suite_success stays exact binary SR!)
+                # rewarding fast, collision-free obstacle avoidance and unlocking GRPO signal on all-success groups.
+                turn_pen = 0.15 * (float(self.turn_idx) / float(max(1, self.max_turns)))
+                coll_pen = 0.05 * float(self._bad_collisions)
+                reward = round(max(0.70, 1.0 - turn_pen - coll_pen), 4)
+            else:
+                reward = 1.0
+        else:
+            reward = 0.0
 
         resolved_cmd = self._resolved_cmd_summary(cmd)
         g_time_s = self._grounding_time_s(cmd)

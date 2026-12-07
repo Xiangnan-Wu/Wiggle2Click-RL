@@ -42,6 +42,7 @@ class WiggleToClickConfig:
     max_vlm_turns: int = 12
     tau_epi: float = 0.28                  # zero-calib SVD epipolar hallucination threshold
     hover_meters: float = 0.08             # camera-agnostic vertical pre-grasp offset via J[:, 2]
+    pure_air_avoidance: bool = False       # Option 1: zero rule-based hover/arch/z_offset; learned air-point obstacle avoidance
     pinch_pad_depth_m: float = 0.012       # generic finger-pad center-to-tip depth offset on grounded pinch
     unocclude_yaw_deg: float = 35.0        # wrist separation angle during hand_keypoints self-discovery
     enable_epipolar_check: bool = True
@@ -809,6 +810,12 @@ class WiggleToClickAgent:
             }
 
         if cmd.action == "click":
+            if self.config.pure_air_avoidance:
+                # Strictly disable all rule-based hover arches and manual z_offset_cm;
+                # obstacle avoidance is performed purely via learned free-space air waypoints.
+                cmd.approach = "direct"
+                cmd.z_offset_cm = 0.0
+                z_off_m = 0.0
             # Proactive tracker recovery BEFORE moving: hold-safe wiggle if holding, or open-jaw fingertip re-lock if open!
             if self.config.enable_self_discovery:
                 if self._is_holding_object(env) and float(np.sum(self.state.tcp_visibility())) < 0.1:
@@ -838,9 +845,24 @@ class WiggleToClickAgent:
                 else:
                     if not hasattr(self.vlm, "ground_target_dual_view"):
                         raise ValueError("VLM backend does not implement ground_target_dual_view for semantic target.")
-                    g = self.vlm.ground_target_dual_view(
-                        cmd.target, batch, self.state, self.J, tau_epi=self.config.tau_epi
-                    )
+                    if cmd.grounder_mode is not None:
+                        try:
+                            g = self.vlm.ground_target_dual_view(
+                                cmd.target,
+                                batch,
+                                self.state,
+                                self.J,
+                                tau_epi=self.config.tau_epi,
+                                grounder_format_override=cmd.grounder_mode,
+                            )
+                        except TypeError:
+                            g = self.vlm.ground_target_dual_view(
+                                cmd.target, batch, self.state, self.J, tau_epi=self.config.tau_epi
+                            )
+                    else:
+                        g = self.vlm.ground_target_dual_view(
+                            cmd.target, batch, self.state, self.J, tau_epi=self.config.tau_epi
+                        )
                     u1, u2 = g["center_v1_px"], g["center_v2_px"]
                     u_target_raw = np.concatenate([u1, u2])
                     dest_height_m = self._estimate_bbox_height_m(
@@ -907,18 +929,33 @@ class WiggleToClickAgent:
                         u_target_raw[0:2],
                     )
 
-            u_target_tcp = u_target_raw + z_off_m * J_tcp[:, 2]
-
             total_steps = 0
             total_reprobes = 0
             is_cur_tgt = (cmd.target or "").strip().lower() in ("current", "current_tcp", "here", "self")
+            from .vlm import is_air_space_query
+            is_air_waypoint = bool((cmd.grounder_mode == "point_2d") or is_air_space_query(cmd.target))
             did_hover = False
             moved_to_target = False
-            u_hover = u_target_tcp.copy()
             outcome: Optional[ServoOutcome] = None
 
             w_curr = self._current_wrist_axis_3d(J_tcp)
             tilted_mode = (float(w_curr[2]) < 0.70) and (not is_cur_tgt)
+
+            # In pure_air_avoidance mode (z_offset_cm=0), apply the generic robot finger-pad
+            # center-to-tip offset (-1.2 cm) on flat/thin solid objects (bbox height < 6 cm) when
+            # approaching top-down with open jaws so the finger pads wrap cleanly around flat boxes/rims.
+            if (
+                self.config.pure_air_avoidance
+                and (not self._is_holding_object(env))
+                and (not is_air_waypoint)
+                and (not is_cur_tgt)
+                and (float(w_curr[2]) >= 0.70)
+                and (0.0 < dest_height_m < 0.06)
+            ):
+                z_off_m = -float(self.config.pinch_pad_depth_m)
+
+            u_target_tcp = u_target_raw + z_off_m * J_tcp[:, 2]
+            u_hover = u_target_tcp.copy()
 
             if tilted_mode and cmd.approach == "top" and self.config.hover_meters > 0.0:
                 # Universal 6-DoF pre-approach along the live wrist axis +w_curr (generalizes top-down +z!):
@@ -1069,6 +1106,7 @@ class WiggleToClickAgent:
                 self._is_holding_object(env)
                 and cmd.target is not None
                 and not is_cur_tgt
+                and not is_air_waypoint
                 and hasattr(self.vlm, "ground_target_dual_view")
             ):
                 # If J_tcp drifted (e.g., after a large 90-deg pinch yaw rotation -> destination epi > tau_epi),
@@ -1157,11 +1195,17 @@ class WiggleToClickAgent:
             if outcome.contact_triggered:
                 if self._is_holding_object(env):
                     if float(outcome.final_pixel_error) > 12.0:
+                        lift_hint = (
+                            "lift higher via click(air_target='empty air well above the obstacle/destination') "
+                            if self.config.pure_air_avoidance
+                            else "lift higher (click target='current' z_offset_cm=+8) "
+                        )
                         outcome.message += (
                             f" HOLDING OBJECT contacted an obstacle/rim BEFORE reaching the target "
                             f"(err={outcome.final_pixel_error:.1f}px) — DO NOT open gripper yet unless "
                             "VIEW 1 & VIEW 2 clearly show the held object centered inside/on the destination; "
-                            "lift higher (click target='current' z_offset_cm=+8) or re-align over the center first!"
+                            + lift_hint
+                            + "or re-align over the center first!"
                         )
                     else:
                         outcome.message += (
@@ -1795,9 +1839,17 @@ class WiggleToClickAgent:
         act_summary = f"{cmd.action}"
         if cmd.action == "click":
             if cmd.target:
-                act_summary += f"(target='{cmd.target}', z={cmd.z_offset_cm:+.0f}cm)"
+                if cmd.grounder_mode == "point_2d":
+                    act_summary += f"(air_target='{cmd.target}')"
+                elif abs(float(cmd.z_offset_cm)) < 1e-3:
+                    act_summary += f"(target='{cmd.target}')"
+                else:
+                    act_summary += f"(target='{cmd.target}', z={cmd.z_offset_cm:+.0f}cm)"
             else:
-                act_summary += f"(v1={cmd.view1}, v2={cmd.view2}, z={cmd.z_offset_cm:+.0f}cm)"
+                if abs(float(cmd.z_offset_cm)) < 1e-3:
+                    act_summary += f"(v1={cmd.view1}, v2={cmd.view2})"
+                else:
+                    act_summary += f"(v1={cmd.view1}, v2={cmd.view2}, z={cmd.z_offset_cm:+.0f}cm)"
         elif cmd.action == "rotate":
             if cmd.wrist_direction_v1 is not None:
                 act_summary += f"(wrist_dir_v1={cmd.wrist_direction_v1})"

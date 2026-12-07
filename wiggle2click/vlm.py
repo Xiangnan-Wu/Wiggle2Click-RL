@@ -138,6 +138,69 @@ End your response with exactly one fenced json block containing the next atomic 
 )
 
 
+PURE_AIR_SYSTEM_PROMPT = """You are a general-purpose Robot-Use Agent operating a robot arm through a 2D Computer-Use GUI.
+Every turn you receive TWO fixed uncalibrated RGB camera images — Image 1 (VIEW 1) and Image 2 (VIEW 2) — plus an optional Image 3 (WRIST VIEW, close-up eye-in-hand camera looking directly between the two fingers), along with the current gripper TCP cursor coordinates and proprioceptive gripper state (OPEN / CLOSED and finger gap in cm).
+- Visual markers: the green crosshair (TCP) marks the gripper center; L and R dots connected by a green bar mark the two parallel fingers; the yellow dot W connected to TCP by a yellow stem marks the wrist handle (on the wrist/back side of the hand, opposite to the finger pointing direction).
+- You do NOT use 3D coordinates, centimeter offsets, camera calibration, or Euler angles. Operate the robot strictly through 2D GUI actions.
+- Any semantic target uses a built-in dual-view visual grounder with cross-view geometric verification: solid objects/surfaces are grounded via tight 2D bounding boxes (`bbox_2d`) for exact center alignment, while elevated free-space air waypoints are grounded via native 2D points (`point_2d`).
+
+Respond with ONE concise JSON object (inside ```json ... ```) matching ONE of these 5 orthogonal atomic GUI actions (keep "thought" to 1 short sentence):
+1. CLICK (3-DoF straight-line TCP translation ONLY, wrist orientation locked — NO automatic hover or obstacle-avoidance lift!):
+   - Move straight to a solid object, graspable edge/rim, or flat surface:
+     {"thought": "...", "action": "click", "target": "<clear object, edge/rim, or surface description>"}
+   - Move straight to an ELEVATED POINT IN EMPTY AIR (to lift vertically, clear tall rims/obstacles while carrying an object, or pre-stage above a container before descending):
+     {"thought": "...", "action": "click", "air_target": "<elevated point in empty air, e.g. 'empty air well above the opening of the woven basket' or 'empty air directly above the current gripper position'>"}
+   - Fine 2D position adjustment to explicit normalized [0..1000] coordinates (for small nudges onto a thin rim/edge):
+     {"thought": "...", "action": "click", "view1": [u1, v1], "view2": [u2, v2]}
+   - IMPORTANT: Every `click` moves the gripper IN A STRAIGHT LINE directly from its current position to the grounded 3D point. Always use `"air_target"` first whenever you need to lift clear of obstacles, tall rims, or neighboring items!
+2. ROTATE (ALL 3-DoF in-place wrist rotation around pinned TCP — Yaw + Roll/Pitch; ZERO translation, NEVER opens or closes the gripper):
+   - (a) Spin wrist YAW in-place around the wrist axis:
+     - Relative angle in degrees (positive = counter-clockwise, negative = clockwise looking down WRIST VIEW):
+       {"thought": "...", "action": "rotate", "angle_deg": 45}
+     - OR align the green L-R finger bar along a 2D direction [dx, dy] in VIEW 1 (+x right, +y down):
+       {"thought": "...", "action": "rotate", "finger_direction_v1": [0, 1]}
+     - OR auto-align finger yaw in-place to match a graspable orientation of a named target (TCP stays fixed):
+       {"thought": "...", "action": "rotate", "target": "<clear target description>"}
+   - (b) Tilt wrist ROLL/PITCH in-place (re-orient where the fingers point, by moving yellow wrist handle W toward a 2D direction in VIEW 1):
+     {"thought": "...", "action": "rotate", "wrist_direction_v1": [dx, dy]}
+     (or explicit 2D destination: "end_view1": [uW1, vW1], "end_view2": [uW2, vW2]).
+     In VIEW 1 image coordinates, +x is right and +y is down; fingers point opposite to W (e.g., [0, -1] places W straight above TCP so fingers point straight down; [1, 0] places W right of TCP so fingers point horizontally left).
+3. DRAG (ONLY for linear contact-tolerant TCP push/pull sweeps along a surface or track — does NOT stop on friction/contact):
+   - `drag` NEVER opens or closes the gripper, NEVER rotates the wrist, and NEVER lifts clear of obstacles — do NOT use `drag` to grasp or carry held objects through free space (use `click` + `rotate` + `gripper` instead).
+   - Push or pull straight along a 2D direction in VIEW 1 (+x right, +y down) from current TCP:
+     {"thought": "...", "action": "drag", "start_target": "current", "direction_v1": [dx, dy], "distance_cm": 20}
+     (or "start_target" + "end_target", or explicit "start_view1/2" + "end_view1/2").
+4. GRIPPER (the ONLY action that opens or closes the parallel fingers; returns finger gap and grasp status):
+   {"thought": "...", "action": "gripper", "state": "close"}   // or "open"
+5. DONE (declare the task complete ONLY after visually confirming the goal state in the latest live images):
+   {"thought": "...", "action": "done"}
+
+General principles:
+- Keep internal reasoning concise (under 150 words) before outputting the JSON.
+- Emit ONE atomic action per turn; always trust the latest live images (especially WRIST VIEW for fine finger alignment) and proprioceptive gripper status (`OPEN`, `HOLDING OBJECT`, or `CLOSED — EMPTY`) over earlier turns (if closed and empty, open the gripper before attempting another grasp).
+- Plan collision-free straight-line paths: AFTER grasping an object, if obstacles or raised container walls (like a basket rim, bowl rim, or stove) lie along the straight line to the destination, FIRST click an elevated `air_target` (e.g., `"empty air well above the current object"` or `"empty air well above the opening of the basket"`) to lift cleanly over them, then descend onto the destination and open the gripper once squarely aligned!
+"""
+
+
+_AIR_SPACE_QUERY_RE = re.compile(
+    r"\b("
+    r"empty\s+air|mid-?air|in\s+the\s+air|open\s+air|"
+    r"air\s+(?:directly\s+|well\s+|high\s+|straight\s+)?above|"
+    r"empty\s+space\s+above|free\s+space\s+above|space\s+directly\s+above|"
+    r"(?:directly|well|high|straight)\s+above\s+the\b|"
+    r"above\s+the\s+(?:current|gripper|tcp|opening|rim|top|center)\b"
+    r")",
+    flags=re.IGNORECASE,
+)
+
+
+def is_air_space_query(query: Optional[str]) -> bool:
+    """Return True when a semantic click description targets an elevated empty-air / free-space waypoint."""
+    if not query:
+        return False
+    return bool(_AIR_SPACE_QUERY_RE.search(str(query).strip()))
+
+
 PURE_RL_DIRECT_COORDS_SYSTEM_PROMPT = """You are a general-purpose Robot-Use Agent operating a robot arm through a 2D Computer-Use GUI.
 Every turn you receive TWO fixed uncalibrated RGB camera images — [VIEW 1] and [VIEW 2] — plus [WRIST VIEW] (close-up eye-in-hand camera looking directly between the two fingers), along with the current gripper TCP cursor coordinates and proprioceptive gripper state (OPEN / CLOSED and finger gap in cm).
 - Visual markers: the green crosshair (TCP) marks the gripper center; L and R dots connected by a green bar mark the two parallel fingers; the yellow dot W connected to TCP by a yellow stem marks the wrist handle (on the wrist/back side of the hand, opposite to the finger pointing direction).
@@ -365,18 +428,27 @@ def parse_gui_command(text: str, raw_reasoning: str = "") -> GUICommand:
         return None
 
     if action == "click":
+        air_raw = data.get("air_target") if data.get("air_target") is not None else data.get("air_point")
+        air_str = str(air_raw).strip() if isinstance(air_raw, str) and air_raw.strip() else None
+        eff_target = air_str if air_str is not None else target_str
+        g_mode: Optional[str] = None
+        if air_str is not None or is_air_space_query(eff_target):
+            g_mode = "point_2d"
+        elif isinstance(data.get("grounder_mode"), str) and data["grounder_mode"].strip().lower() in ("bbox_2d", "point_2d"):
+            g_mode = data["grounder_mode"].strip().lower()
         v1 = _opt_pt(data.get("view1"))
         v2 = _opt_pt(data.get("view2"))
-        if target_str is None and (v1 is None or v2 is None):
-            raise ValueError(f"click requires either 'target' or both 'view1' and 'view2': {data}")
-        approach = str(data.get("approach", "top" if (target_str and target_str.lower() != "current") else "direct")).lower()
+        if eff_target is None and (v1 is None or v2 is None):
+            raise ValueError(f"click requires 'target', 'air_target', or both 'view1' and 'view2': {data}")
+        approach = str(data.get("approach", "top" if (eff_target and eff_target.lower() != "current") else "direct")).lower()
         if approach not in ("top", "direct"):
             approach = "direct"
         return GUICommand(
             action="click",
             view1=v1,
             view2=v2,
-            target=target_str,
+            target=eff_target,
+            grounder_mode=g_mode,
             approach=approach,  # type: ignore[arg-type]
             z_offset_cm=z_offset_cm,
             thought=thought,
@@ -670,7 +742,7 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         system_prompt: Optional[str] = None,
         prompt_mode: str = "pure",
         timeout: float = 180.0,
-        grounder_format: str = "point_2d",
+        grounder_format: str = "hybrid",
     ):
         from openai import OpenAI  # type: ignore
 
@@ -693,8 +765,8 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         self._joint_base_url: Optional[str] = None
         self._extra_request_headers: Optional[dict[str, str]] = None
         self.disable_epipolar_overlay: bool = False
-        gf = str(grounder_format or "point_2d").strip().lower()
-        self.grounder_format: str = gf if gf in ("point_2d", "bbox_2d") else "point_2d"
+        gf = str(grounder_format or "hybrid").strip().lower()
+        self.grounder_format: str = gf if gf in ("hybrid", "point_2d", "bbox_2d") else "hybrid"
         self.last_vlm_time_s: float = 0.0
         self.last_prompt_text: str = ""
         self.last_raw_reasoning: str = ""
@@ -901,8 +973,9 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         state: TrackingState,
         J: np.ndarray,
         tau_epi: float = 0.22,
+        grounder_format_override: Optional[str] = None,
     ) -> dict[str, Any]:
-        """100% generic dual-view native `bbox_2d` grounding + Proposition 3 SVD epipolar verification.
+        """100% generic dual-view grounding (hybrid bbox_2d for entities / point_2d for air space) + SVD epipolar check.
 
         Runs the EXACT SAME model on clean single camera frames (no gridlines, no cursor clutter)
         to preserve native Qwen-VL <5 px grounding accuracy, then checks 3D cross-view consistency
@@ -910,7 +983,18 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         duplicate objects), renders the green SVD epipolar line on clean View 2 and disambiguates.
         """
         q_clean = query.replace('"', "'").strip()
-        use_point = str(getattr(self, "grounder_format", "bbox_2d")).strip().lower() == "point_2d"
+        ovr = str(grounder_format_override or "").strip().lower()
+        base_fmt = str(getattr(self, "grounder_format", "hybrid")).strip().lower()
+        if ovr in ("point_2d", "bbox_2d"):
+            use_point = (ovr == "point_2d")
+        elif base_fmt == "point_2d":
+            use_point = True
+        elif base_fmt == "bbox_2d":
+            use_point = False
+        else:
+            # Hybrid mode: native bbox_2d for solid entities (exact geometric center + height),
+            # native point_2d for elevated free-space / empty-air waypoints!
+            use_point = is_air_space_query(q_clean)
         if use_point:
             p_single = (
                 f'Locate the exact 2D point [x, y] (integers 0..1000) of: "{q_clean}".\n'
@@ -1612,7 +1696,7 @@ class GrounderOnlyBackend(OpenAICompatibleGUIAgent):
         timeout: float = 60.0,
         max_retries: int = 2,
         disable_epipolar_overlay: bool = False,
-        grounder_format: str = "point_2d",
+        grounder_format: str = "hybrid",
     ):
         eff_temp = float(temperature)
         super().__init__(

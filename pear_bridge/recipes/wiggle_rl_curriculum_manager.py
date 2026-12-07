@@ -181,14 +181,16 @@ def launch_pear_stage(
         "WIGGLE_GROUNDER_URL": cfg["WIGGLE_GROUNDER_URL"],
         "WIGGLE_GROUNDER_MODEL": cfg["WIGGLE_GROUNDER_MODEL"],
         "WIGGLE_GROUNDER_TEMPERATURE": cfg.get("WIGGLE_GROUNDER_TEMPERATURE", "0.0"),
-        "WIGGLE_GROUNDER_FORMAT": cfg.get("WIGGLE_GROUNDER_FORMAT", "point_2d"),
+        "WIGGLE_GROUNDER_FORMAT": cfg.get("WIGGLE_GROUNDER_FORMAT", "hybrid"),
+        "WIGGLE_PURE_AIR_AVOIDANCE": cfg.get("WIGGLE_PURE_AIR_AVOIDANCE", "1"),
+        "WIGGLE_SHAPED_SUCCESS_REWARD": cfg.get("WIGGLE_SHAPED_SUCCESS_REWARD", cfg.get("WIGGLE_PURE_AIR_AVOIDANCE", "1")),
         "WIGGLE_JOINT_GROUNDER": cfg.get("WIGGLE_JOINT_GROUNDER", "0"),
-        "WIGGLE_GROUNDER_ADV_SCALE": cfg.get("WIGGLE_GROUNDER_ADV_SCALE", "1.5"),
+        "WIGGLE_GROUNDER_ADV_SCALE": cfg.get("WIGGLE_GROUNDER_ADV_SCALE", "2.5"),
         "WIGGLE_MAX_GROUNDER_SUBTRAJS": cfg.get("WIGGLE_MAX_GROUNDER_SUBTRAJS", "12"),
         "WIGGLE_DISABLE_EPIPOLAR_OVERLAY": cfg.get("WIGGLE_DISABLE_EPIPOLAR_OVERLAY", "1" if cfg.get("WIGGLE_JOINT_GROUNDER", "0") == "1" else "0"),
         "WIGGLE_GROUNDER_EPI_GATING": cfg.get("WIGGLE_GROUNDER_EPI_GATING", "1"),
         "WIGGLE_GROUNDER_NEG_CONSISTENT_SCALE": cfg.get("WIGGLE_GROUNDER_NEG_CONSISTENT_SCALE", "0.05"),
-        "WIGGLE_GROUNDER_EPI_PENALTY": cfg.get("WIGGLE_GROUNDER_EPI_PENALTY", "0.35"),
+        "WIGGLE_GROUNDER_EPI_PENALTY": cfg.get("WIGGLE_GROUNDER_EPI_PENALTY", "0.65"),
         "WIGGLE_GROUNDER_EPI_TAU": cfg.get("WIGGLE_GROUNDER_EPI_TAU", "0.22"),
         "WIGGLE_GROUNDER_ADV_MEAN_CAP": cfg.get("WIGGLE_GROUNDER_ADV_MEAN_CAP", "0.10"),
         "ACTOR_LR": cfg.get("ACTOR_LR", "1e-6"),
@@ -444,17 +446,21 @@ def main() -> int:
     ap.add_argument("--hybrid-engine", action="store_true")
     ap.add_argument("--hybrid-gpu-mem-util", default="0.68")
     ap.add_argument("--ray-gpus", default="5,6,7")
-    ap.add_argument("--grounder-temperature", default="0.0")
-    ap.add_argument("--grounder-format", default="point_2d")
+    ap.add_argument("--grounder-temperature", default="0.5")
+    ap.add_argument("--grounder-format", default="hybrid")
+    ap.add_argument("--pure-air-avoidance", action="store_true", default=True)
+    ap.add_argument("--no-pure-air-avoidance", dest="pure_air_avoidance", action="store_false")
+    ap.add_argument("--shaped-success-reward", action="store_true", default=True)
+    ap.add_argument("--no-shaped-success-reward", dest="shaped_success_reward", action="store_false")
     ap.add_argument("--joint-grounder", action="store_true")
-    ap.add_argument("--grounder-adv-scale", default="1.5")
+    ap.add_argument("--grounder-adv-scale", default="2.5")
     ap.add_argument("--max-grounder-subtrajs", default="12")
     ap.add_argument("--disable-epipolar-overlay", action="store_true")
     ap.add_argument("--enable-epipolar-overlay", action="store_true")
     ap.add_argument("--grounder-epi-gating", action="store_true", default=True)
     ap.add_argument("--no-grounder-epi-gating", dest="grounder_epi_gating", action="store_false")
     ap.add_argument("--grounder-neg-consistent-scale", default="0.05")
-    ap.add_argument("--grounder-epi-penalty", default="0.35")
+    ap.add_argument("--grounder-epi-penalty", default="0.65")
     ap.add_argument("--grounder-epi-tau", default="0.22")
     ap.add_argument("--grounder-adv-mean-cap", default="0.10")
     ap.add_argument("--lr", default="1e-6")
@@ -490,6 +496,8 @@ def main() -> int:
         "WIGGLE_GROUNDER_MODEL": "qwen35-9b",
         "WIGGLE_GROUNDER_TEMPERATURE": args.grounder_temperature,
         "WIGGLE_GROUNDER_FORMAT": args.grounder_format,
+        "WIGGLE_PURE_AIR_AVOIDANCE": "1" if args.pure_air_avoidance else "0",
+        "WIGGLE_SHAPED_SUCCESS_REWARD": "1" if args.shaped_success_reward else "0",
         "WIGGLE_JOINT_GROUNDER": "1" if args.joint_grounder else "0",
         "WIGGLE_GROUNDER_ADV_SCALE": args.grounder_adv_scale,
         "WIGGLE_MAX_GROUNDER_SUBTRAJS": args.max_grounder_subtrajs,

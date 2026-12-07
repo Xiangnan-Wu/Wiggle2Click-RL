@@ -167,10 +167,12 @@ class GUICommand:
     angle_deg: Optional[float] = None
     distance_cm: float = 22.0
     hold: bool = True
-    # Optional semantic target descriptions (resolved via clean single-image native bbox_2d grounding)
+    # Optional semantic target descriptions (resolved via dual-view visual grounding)
     target: Optional[str] = None
     start_target: Optional[str] = None
     end_target: Optional[str] = None
+    # Optional per-command grounder format override ('bbox_2d' for solid entities, 'point_2d' for free-space air points)
+    grounder_mode: Optional[str] = None
     grounding_info: Optional[dict] = None
     approach: ApproachMode = "direct"
     z_offset_cm: float = 0.0
