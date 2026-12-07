@@ -395,7 +395,7 @@ echo "LAUNCHED_PID=$(cat "$RUN/launcher.pid") RUN=$RUN"
 ```
 
 默认生效的核心超参：
-- **模式（Option 1 零硬编码空气避障 + 双模原生 Grounder）**：`WIGGLE_PURE_AIR_AVOIDANCE=1`（彻底去掉 `hover_meters` / `17 cm` 地板 / `z_offset_cm`，所有 `click` 纯直线移动，靠 `air_target` 自主点空气避障）、`WIGGLE_SHAPED_SUCCESS_REWARD=1`（失败恒 `0.0`，成功 `[0.70, 1.0]` 按步数与坏碰撞分级）、`WIGGLE_JOINT_GROUNDER=1`（Phase B.1 P1 联合 Planner+Grounder GRPO）、`WIGGLE_GROUNDER_FORMAT=hybrid`（实体走 `bbox_2d` 保 0.9 cm 精度，半空避障点走 `point_2d`）、`WIGGLE_GROUNDER_TEMPERATURE=0.5`、`WIGGLE_GROUNDER_ADV_SCALE=2.5`、`WIGGLE_MAX_GROUNDER_SUBTRAJS=12`
+- **模式（双模原生 Grounder + 标准安全 Hover）**：`WIGGLE_PURE_AIR_AVOIDANCE=0`（默认保留 `hover_meters=0.11` 与 `PURE_SYSTEM_PROMPT` 避免零样本直线冷启动悬崖；可按需显式设为 `1` 开启实验性 `air_target` 直线避障）、`WIGGLE_JOINT_GROUNDER=1`（Phase B.1 P1 联合 Planner+Grounder GRPO）、`WIGGLE_GROUNDER_FORMAT=hybrid`（实体走 `bbox_2d` 保 0.9 cm 精度，半空避障点走 `point_2d`）、`WIGGLE_GROUNDER_TEMPERATURE=0.5`、`WIGGLE_GROUNDER_ADV_SCALE=2.5`、`WIGGLE_MAX_GROUNDER_SUBTRAJS=12`
 - **P1 极线门控与防熵坍缩（`XIA-39` + `XIA-41`）**：`WIGGLE_DISABLE_EPIPOLAR_OVERLAY=1`（训练期禁画绿线重查且硬隔离 `X-Wiggle-Record: 0`）、`WIGGLE_GROUNDER_EPI_GATING=1`、`WIGGLE_GROUNDER_NEG_CONSISTENT_SCALE=0.05`、`WIGGLE_GROUNDER_EPI_PENALTY=0.65`、`WIGGLE_GROUNDER_EPI_TAU=0.22`、`WIGGLE_GROUNDER_ADV_MEAN_CAP=0.10`（限制 Grounder 净正漂移）、`ACTOR_ENTROPY_COEFF=0.0002`（chunked + checkpointed 极轻熵正则防 Planner CoT 复读且避免高熵吹散 Grounder）
 - **优化**：`BATCH=32`、`N=8`、`ACTOR_LR=1e-6`、`SAVE_FREQ=5`、`MAX_ACTOR_CKPT_TO_KEEP=2`
 - **采样**：`WIGGLE_ADAPTIVE_SAMPLING=1`、`WIGGLE_ADAPTIVE_ALPHA=0.5`、`WIGGLE_ADAPTIVE_BETA=1.5`、`WIGGLE_ADAPTIVE_FLOOR=0.15`

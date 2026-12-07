@@ -182,8 +182,8 @@ def launch_pear_stage(
         "WIGGLE_GROUNDER_MODEL": cfg["WIGGLE_GROUNDER_MODEL"],
         "WIGGLE_GROUNDER_TEMPERATURE": cfg.get("WIGGLE_GROUNDER_TEMPERATURE", "0.0"),
         "WIGGLE_GROUNDER_FORMAT": cfg.get("WIGGLE_GROUNDER_FORMAT", "hybrid"),
-        "WIGGLE_PURE_AIR_AVOIDANCE": cfg.get("WIGGLE_PURE_AIR_AVOIDANCE", "1"),
-        "WIGGLE_SHAPED_SUCCESS_REWARD": cfg.get("WIGGLE_SHAPED_SUCCESS_REWARD", cfg.get("WIGGLE_PURE_AIR_AVOIDANCE", "1")),
+        "WIGGLE_PURE_AIR_AVOIDANCE": cfg.get("WIGGLE_PURE_AIR_AVOIDANCE", "0"),
+        "WIGGLE_SHAPED_SUCCESS_REWARD": cfg.get("WIGGLE_SHAPED_SUCCESS_REWARD", cfg.get("WIGGLE_PURE_AIR_AVOIDANCE", "0")),
         "WIGGLE_JOINT_GROUNDER": cfg.get("WIGGLE_JOINT_GROUNDER", "0"),
         "WIGGLE_GROUNDER_ADV_SCALE": cfg.get("WIGGLE_GROUNDER_ADV_SCALE", "2.5"),
         "WIGGLE_MAX_GROUNDER_SUBTRAJS": cfg.get("WIGGLE_MAX_GROUNDER_SUBTRAJS", "12"),
@@ -448,9 +448,9 @@ def main() -> int:
     ap.add_argument("--ray-gpus", default="5,6,7")
     ap.add_argument("--grounder-temperature", default="0.5")
     ap.add_argument("--grounder-format", default="hybrid")
-    ap.add_argument("--pure-air-avoidance", action="store_true", default=True)
+    ap.add_argument("--pure-air-avoidance", action="store_true", default=False)
     ap.add_argument("--no-pure-air-avoidance", dest="pure_air_avoidance", action="store_false")
-    ap.add_argument("--shaped-success-reward", action="store_true", default=True)
+    ap.add_argument("--shaped-success-reward", action="store_true", default=False)
     ap.add_argument("--no-shaped-success-reward", dest="shaped_success_reward", action="store_false")
     ap.add_argument("--joint-grounder", action="store_true")
     ap.add_argument("--grounder-adv-scale", default="2.5")

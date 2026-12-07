@@ -88,10 +88,11 @@ export ACTOR_LR=${ACTOR_LR:-1e-6}
 export ACTOR_ENTROPY_COEFF=${ACTOR_ENTROPY_COEFF:-0.0002}
 
 # Phase B.1 Joint Planner + Grounder GRPO defaults (set WIGGLE_JOINT_GROUNDER=0 for Phase A Frozen Grounder)
-# Option 1 (Zero-Rule-Based Learned Air-Point Avoidance + Hybrid Grounder):
-#   - WIGGLE_PURE_AIR_AVOIDANCE=1 removes hover_meters/17cm/z_offset_cm; click moves strictly in a straight line
+# Verified default:
+#   - WIGGLE_PURE_AIR_AVOIDANCE=0 keeps standard hover_meters=0.11 + PURE_SYSTEM_PROMPT (zero-shot 40% vs 0% cold-start cliff)
+#     (set WIGGLE_PURE_AIR_AVOIDANCE=1 explicitly to opt into experimental straight-line air_target avoidance)
 #   - WIGGLE_GROUNDER_FORMAT=hybrid uses native bbox_2d for solid entities (0.9cm accuracy) & point_2d for air points
-export WIGGLE_PURE_AIR_AVOIDANCE=${WIGGLE_PURE_AIR_AVOIDANCE:-1}
+export WIGGLE_PURE_AIR_AVOIDANCE=${WIGGLE_PURE_AIR_AVOIDANCE:-0}
 export WIGGLE_SHAPED_SUCCESS_REWARD=${WIGGLE_SHAPED_SUCCESS_REWARD:-$WIGGLE_PURE_AIR_AVOIDANCE}
 export WIGGLE_JOINT_GROUNDER=${WIGGLE_JOINT_GROUNDER:-1}
 if [ "$WIGGLE_JOINT_GROUNDER" = "1" ]; then

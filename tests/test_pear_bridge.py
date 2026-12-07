@@ -558,7 +558,7 @@ def test_pear_bridge_shell_scripts_syntax_and_patch_format():
     assert "ROLLOUT_GPU_MEM_UTIL:-0.50" in b300_run_txt
     assert "WIGGLE_MAX_TURN_TOKENS:-8192" in b300_run_txt
     assert "WIGGLE_JOINT_GROUNDER:-1" in b300_run_txt
-    assert "WIGGLE_PURE_AIR_AVOIDANCE:-1" in b300_run_txt
+    assert "WIGGLE_PURE_AIR_AVOIDANCE:-0" in b300_run_txt
     assert "WIGGLE_GROUNDER_EPI_GATING:-1" in b300_run_txt
     assert "WIGGLE_GROUNDER_FORMAT:-hybrid" in b300_run_txt
     assert "WIGGLE_GROUNDER_TEMPERATURE:-0.5" in b300_run_txt
@@ -572,7 +572,7 @@ def test_pear_bridge_shell_scripts_syntax_and_patch_format():
     assert "WIGGLE_GROUNDER_EPI_PENALTY:-0.65" in phase_a_txt
     assert "WIGGLE_GROUNDER_ADV_MEAN_CAP:-0.10" in phase_a_txt
     assert "WIGGLE_GROUNDER_FORMAT:-hybrid" in phase_a_txt
-    assert "WIGGLE_PURE_AIR_AVOIDANCE:-1" in phase_a_txt
+    assert "WIGGLE_PURE_AIR_AVOIDANCE:-0" in phase_a_txt
     assert "ACTOR_ENTROPY_COEFF:-0.0002" in phase_a_txt
     assert (root / "docs/RL_SETUP_DEBUG_AND_8xB300.md").exists()
 
