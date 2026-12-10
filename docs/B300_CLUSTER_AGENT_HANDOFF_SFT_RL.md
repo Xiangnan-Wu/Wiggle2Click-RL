@@ -24,6 +24,7 @@
 | **全量全参多源 SFT** | `scripts/sft_data/schedule.py`<br>`scripts/train_multisource_sft.py` | 新增 `--use-all-pool`（100% 吃满 6 个 bucket 全部 42,243 条样本/epoch，不截断 `vqa_distill`）、`--train-mode full`（`FP32MasterAdamW` 杜绝 `lr=1e-5` bf16 下溢，且无需安装 `peft`）、`--save-every-epochs 0.5`（精确保存 `epoch_0.5 / 1.0 / 1.5 / 2.0` 独立 bf16 HF 权重）、`--dry-run` 零卡计划校验 |
 | **补丁升级幂等化** | `scripts/install_pear_bridge.sh` | 默认 `REFRESH_PATCH=1`：检测到旧版 `pear_stateful_hooks.patch` 时自动仅重置 8 个补丁文件并打入最新版，绝不再因旧补丁冲突报错 |
 | **单脚本串联入口** | `pear_bridge/recipes/run_sft_then_rl_8xb300.sh` | 一键跑通 Stage 0（数据校验/拉取 + 补丁刷新）→ Stage 1（8×B300 全量全参 SFT 2 epoch）→ Stage 2（从 `epoch_2.0` 起最新 RL 300 step） |
+| **新版 LIBERO 全量评测** | `scripts/eval_pure_air_1000ep_pool.py`<br>`pear_bridge/recipes/eval_libero_full_8xb300.sh` | 完全去耦的 Pure-Air（`hover=0.0` + `hybrid` Grounder + 真实 SAM 2.1）多卡并发评测池 + 8×B300 全量评测脚本（默认 **4 套件 × 10 题 × 50 trials = 2,000 eps 全量 LIBERO**，支持 `N_TRIALS=25` 跑 1,000-ep、支持批量扫 SFT `epoch_0.5..2.0` 与自动合并导出 PEAR RL FSDP2 `global_step_K` 权重，自动生成跨权重对比总表 `LIBERO_FULL_COMPARISON.md`） |
 
 ---
 
@@ -232,3 +233,54 @@ sleep 3
 P3=$(pgrep -f "[p]ear\.sim\.process.*wiggle_libero" || true)
 [ -n "$P3" ] && kill -9 $P3 2>/dev/null || true
 ```
+
+---
+
+## 6. Stage 3：LIBERO 全量评测（2,000 eps 官方全量 / 1,000 eps 快速协议）
+
+训练完成后（或 SFT 完成后单独评估各 `epoch_0.5 / 1.0 / 1.5 / 2.0` 与最终 RL 权重），使用 **`pear_bridge/recipes/eval_libero_full_8xb300.sh`** 在 8×B300 上一键并发评测：
+
+- **默认全量协议**：`4 suites (libero_spatial, libero_object, libero_goal, libero_10) × 10 tasks × 50 official trials = 2,000 episodes`（严格 Pure-Air：`hover=0.0`、`PURE_AIR_SYSTEM_PROMPT`、`hybrid` Grounder、真实 SAM 2.1、`T=0.0`、`max_turns=24`、`max_tokens=4096`）。
+- **8×B300 并发架构**：每卡 1 路 TP=1 vLLM（`0.42` util ≈ `121 GB`）+ 10 路持久化真实 SAM 2.1 / EGL worker（80 worker 并行，全量 2,000 eps 约 **10–15 分钟/权重**），支持断点续评。
+- **自动兼容 SFT 与 RL 权重**：SFT 独立 HF 权重直接起 vLLM；PEAR RL FSDP2 权重（`ckpt/global_step_K`）自动调用 `verl.model_merger` 合并导出到 `$OUT_ROOT/_exported_hf/` 后再评测。
+
+### 6.1 一键评测全部 4 份 SFT 权重 + 最终 RL 权重（生成论文对比总表）
+
+```bash
+EVAL_OUT="${RUN_ROOT}/eval_libero_full_2000ep"
+mkdir -p "$EVAL_OUT"
+
+nohup env \
+  PEAR_ROOT="$PEAR_ROOT" \
+  WORK_DIR="$WORK_DIR" \
+  BASE_MODEL="$BASE_MODEL" \
+  LIBERO_PYTHON="$LIBERO_PYTHON" \
+  LIBERO_CONFIG_PATH="$LIBERO_CONFIG_PATH" \
+  SAM2_CHECKPOINT="$SAM2_CHECKPOINT" \
+  SFT_OUT_DIR="${RUN_ROOT}/sft_full_a3_2ep" \
+  MODELS="${RUN_ROOT}/rl_phase_b1_from_epoch_2.0_300steps/ckpt/global_step_300" \
+  OUT_ROOT="$EVAL_OUT" \
+  N_TRIALS=50 \
+  STOP_RAY=1 \
+  bash "$WIGGLE2CLICK_ROOT/pear_bridge/recipes/eval_libero_full_8xb300.sh" \
+  </dev/null >"$EVAL_OUT/launcher_stdout.log" 2>&1 &
+echo $! > "$EVAL_OUT/eval.pid"
+```
+
+### 6.2 单独评测某一份权重 / 切到 1,000-ep 快速协议
+
+```bash
+# 仅评单个权重（例如 epoch_2.0 或 global_step_300），N_TRIALS=25 为 1,000-ep 快速协议，N_TRIALS=50 为 2,000-ep 全量
+PEAR_ROOT="$PEAR_ROOT" WORK_DIR="$WORK_DIR" BASE_MODEL="$BASE_MODEL" \
+LIBERO_PYTHON="$LIBERO_PYTHON" SAM2_CHECKPOINT="$SAM2_CHECKPOINT" \
+MODEL="${RUN_ROOT}/sft_full_a3_2ep/epoch_2.0" \
+OUT_ROOT="${RUN_ROOT}/eval_ep2_1000ep" \
+N_TRIALS=25 \
+  bash "$WIGGLE2CLICK_ROOT/pear_bridge/recipes/eval_libero_full_8xb300.sh"
+```
+
+评测完成后直接查看跨权重论文总表与逐题明细：
+- 跨权重总表：`$EVAL_OUT/LIBERO_FULL_COMPARISON.md` & `LIBERO_FULL_COMPARISON.json`
+- 单权重 40 题明细：`$EVAL_OUT/<ckpt_label>/BENCHMARK_REPORT.md` & `summary_report.json`
+- 失败案例诊断视频（每题最多 2 个）：`$EVAL_OUT/<ckpt_label>/<suite>/tXX/fail_trial_YY.mp4`
+
