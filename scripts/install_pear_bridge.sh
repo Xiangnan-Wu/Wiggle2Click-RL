@@ -27,14 +27,36 @@ if [ ! -d "$PEAR_DIR/.git" ]; then
 fi
 PEAR_DIR=$(cd "$PEAR_DIR" && pwd -P)
 
-# 1. Apply minimal 5-file upstream PEAR rollout/stateful hooks patch idempotently
+# 1. Apply minimal 8-file upstream PEAR rollout/stateful hooks patch idempotently
+#    If an older version of pear_stateful_hooks.patch is already applied in $PEAR_DIR,
+#    REFRESH_PATCH=1 (default) cleanly resets only those 8 patch-owned files and re-applies the latest patch.
+REFRESH_PATCH=${REFRESH_PATCH:-1}
+PATCHED_TRACKED_FILES=(
+  "pear/agent_loop/agent_loop.py"
+  "pear/agent_loop/tool_parser.py"
+  "pear/envs/tool.py"
+  "pear/sim/env.py"
+  "pear/sim/server.py"
+  "pear/trainer/replay_buffer.py"
+  "pear/trainer/trainer.py"
+)
 echo "[install_pear_bridge] Checking upstream PEAR hooks patch..."
 if git -C "$PEAR_DIR" apply --reverse --check "$PATCH_FILE" 2>/dev/null; then
-  echo "[install_pear_bridge] Patch already applied cleanly."
-else
-  git -C "$PEAR_DIR" apply --check "$PATCH_FILE"
+  echo "[install_pear_bridge] Latest patch already applied cleanly."
+elif git -C "$PEAR_DIR" apply --check "$PATCH_FILE" 2>/dev/null; then
   git -C "$PEAR_DIR" apply "$PATCH_FILE"
   echo "[install_pear_bridge] Applied pear_stateful_hooks.patch cleanly."
+elif [ "$REFRESH_PATCH" = "1" ]; then
+  echo "[install_pear_bridge] Existing/older PEAR patch detected; refreshing the 8 patch-owned files cleanly..."
+  git -C "$PEAR_DIR" checkout -- "${PATCHED_TRACKED_FILES[@]}"
+  rm -f "$PEAR_DIR/pear/agent_loop/grounder_proxy.py"
+  git -C "$PEAR_DIR" apply --check "$PATCH_FILE"
+  git -C "$PEAR_DIR" apply "$PATCH_FILE"
+  echo "[install_pear_bridge] Refreshed and applied latest pear_stateful_hooks.patch cleanly."
+else
+  echo "[install_pear_bridge] ERROR: pear_stateful_hooks.patch does not apply cleanly (older patch present?)." >&2
+  echo "  Re-run with REFRESH_PATCH=1 to cleanly reset the 8 patch-owned PEAR files and re-apply." >&2
+  exit 1
 fi
 
 # 2. Symlink WiggleLiberoEnv + recipes into PEAR tree

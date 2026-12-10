@@ -561,19 +561,26 @@ def test_pear_bridge_shell_scripts_syntax_and_patch_format():
     assert "WIGGLE_PURE_AIR_AVOIDANCE:-0" in b300_run_txt
     assert "WIGGLE_GROUNDER_EPI_GATING:-1" in b300_run_txt
     assert "WIGGLE_GROUNDER_FORMAT:-hybrid" in b300_run_txt
-    assert "WIGGLE_GROUNDER_TEMPERATURE:-0.5" in b300_run_txt
+    assert "WIGGLE_GROUNDER_TEMPERATURE:-1.0" in b300_run_txt
     assert "WIGGLE_GROUNDER_EPI_PENALTY:-0.65" in b300_run_txt
+    assert "WIGGLE_GROUNDER_PARSE_PENALTY:-1.0" in b300_run_txt
     assert "WIGGLE_GROUNDER_ADV_SCALE:-2.5" in b300_run_txt
-    assert "WIGGLE_GROUNDER_ADV_MEAN_CAP:-0.10" in b300_run_txt
+    assert "WIGGLE_GROUNDER_ADV_MEAN_CAP:-0.0" in b300_run_txt
     assert "ACTOR_LR:-1e-6" in b300_run_txt
-    assert "ACTOR_ENTROPY_COEFF:-0.0002" in b300_run_txt
+    assert "ACTOR_ENTROPY_COEFF:-0.0" in b300_run_txt
+    assert "ACTOR_USE_KL_LOSS:-True" in b300_run_txt
+    assert "ACTOR_KL_LOSS_COEFF:-0.002" in b300_run_txt
+    assert "ACTOR_KL_LOSS_TYPE:-low_var_kl" in b300_run_txt
     assert "WIGGLE_GROUNDER_EPI_GATING:-1" in phase_a_txt
     assert "WIGGLE_GROUNDER_NEG_CONSISTENT_SCALE:-0.05" in phase_a_txt
     assert "WIGGLE_GROUNDER_EPI_PENALTY:-0.65" in phase_a_txt
-    assert "WIGGLE_GROUNDER_ADV_MEAN_CAP:-0.10" in phase_a_txt
+    assert "WIGGLE_GROUNDER_PARSE_PENALTY:-1.0" in phase_a_txt
+    assert "WIGGLE_GROUNDER_ADV_MEAN_CAP:-0.0" in phase_a_txt
     assert "WIGGLE_GROUNDER_FORMAT:-hybrid" in phase_a_txt
     assert "WIGGLE_PURE_AIR_AVOIDANCE:-0" in phase_a_txt
-    assert "ACTOR_ENTROPY_COEFF:-0.0002" in phase_a_txt
+    assert "ACTOR_ENTROPY_COEFF:-0.0" in phase_a_txt
+    assert "ACTOR_USE_KL_LOSS:-True" in phase_a_txt
+    assert "ACTOR_KL_LOSS_COEFF:-0.002" in phase_a_txt
     assert (root / "docs/RL_SETUP_DEBUG_AND_8xB300.md").exists()
 
 
@@ -747,6 +754,7 @@ def test_p1_epipolar_overlay_disable_and_feedback(monkeypatch: pytest.MonkeyPatc
     assert len(pair_ids) == 1
     assert {c["headers"]["X-Wiggle-View"] for c in calls_train} == {"v1", "v2"}
     assert all(c["headers"]["X-Wiggle-Record"] == "1" for c in calls_train)
+    assert all(c["headers"]["X-Wiggle-Expected-Format"] == "bbox_2d" for c in calls_train)
     assert out_train["epipolar_disambiguated"] is False
     assert out_train["epipolar_consistent"] is False
     assert len(fb_train) == 1
@@ -956,3 +964,265 @@ def test_option1_hybrid_grounder_and_pure_air_avoidance(monkeypatch: pytest.Monk
     assert cmd_test.approach == "direct"
     assert cmd_test.z_offset_cm == 0.0
     assert outcome.steps_taken > 0
+
+
+def test_grounder_parse_validation_and_has_epi_false_loophole_closed():
+    """Regression test for B300 Step 125-129 collapse:
+    1) Proxy validator rejects ```bbox_2d\\n[x1,y1,x2,y2]\\n``` shorthand and schema mismatches;
+    2) Trainer _compute_advantage penalizes parse_ok=False (-parse_penalty) even on winning episodes,
+       zero-masks innocent valid partner views (parse_ok=True, has_epi=False), and never lets
+       has_epi=False bypass epipolar penalties into 0.05x shielding or +2.5x positive reinforcement.
+    """
+    import logging as _logging
+    import re as _re
+    import types as _types
+    from types import SimpleNamespace
+
+    root = Path(__file__).resolve().parents[1]
+    patch_txt = (root / "pear_bridge/patches/pear_stateful_hooks.patch").read_text()
+
+    # 1. Extract and execute grounder_proxy.py helpers directly from the patch
+    m_gp = _re.search(
+        r"diff --git a/pear/agent_loop/grounder_proxy\.py b/pear/agent_loop/grounder_proxy\.py\n.*?@@ -0,0 \+1,\d+ @@\n(.*)",
+        patch_txt,
+        flags=_re.DOTALL,
+    )
+    assert m_gp is not None
+    gp_src = "\n".join(ln[1:] for ln in m_gp.group(1).splitlines() if ln.startswith("+"))
+    # Strip runtime-only pear/verl/aiohttp/PIL imports to test pure validation helpers without verl installed
+    helper_end = gp_src.index("def _decode_data_url_image")
+    helper_src = "\n".join(
+        ln
+        for ln in gp_src[:helper_end].splitlines()
+        if not ln.startswith(("from aiohttp", "from PIL", "from pear.", "from verl.", "logger ="))
+    )
+    gp_ns: dict[str, Any] = {}
+    exec(helper_src, gp_ns)
+    validate = gp_ns["_validate_grounder_response"]
+    infer_fmt = gp_ns["_infer_expected_format_from_messages"]
+
+    # Exact Step 125-129 mutant MUST fail validation
+    mutant = "```bbox_2d\n[437, 522, 573, 634]\n```"
+    assert validate(mutant, "bbox_2d") is False
+    assert validate(mutant, "") is False
+    assert validate("[437, 522, 573, 634]", "bbox_2d") is False
+    assert validate("", "bbox_2d") is False
+    # Wrong schema (point_2d returned when bbox_2d requested) MUST fail
+    assert validate('{"point_2d": [437, 522]}', "bbox_2d") is False
+    # Valid bbox_2d & point_2d JSON forms MUST pass
+    assert validate('{"bbox_2d": [437, 522, 573, 634]}', "bbox_2d") is True
+    assert validate('```json\n{"bbox_2d": [437, 522, 573, 634]}\n```', "bbox_2d") is True
+    assert validate('[{"bbox_2d": [437, 522, 573, 634], "label": "bowl"}]', "bbox_2d") is True
+    assert validate('{"point_2d": [437, 522]}', "point_2d") is True
+    assert validate('```json\n{"point_2d": [437, 522]}\n```', "point_2d") is True
+    # Prompt fallback format inference
+    assert infer_fmt([{"role": "user", "content": 'Output ONLY JSON: {"bbox_2d": [x1, y1, x2, y2]}'}]) == "bbox_2d"
+    assert infer_fmt([{"role": "user", "content": 'Output ONLY JSON: {"point_2d": [x, y]}'}]) == "point_2d"
+
+    # 2. Extract and execute PearTrainer._compute_advantage from trainer.py hunk in patch
+    m_tr = _re.search(
+        r"(\+    def _compute_advantage\(self, batch: KVBatchMeta, metrics: dict\) -> KVBatchMeta:.*?)\n\+    def _update_actor",
+        patch_txt,
+        flags=_re.DOTALL,
+    )
+    assert m_tr is not None
+    tr_method_src = "\n".join(ln[1:] for ln in m_tr.group(1).splitlines() if ln.startswith("+"))
+
+    # Minimal numpy-backed Tensor / TensorDict / TransferQueue shim so test runs without torch/verl
+    class _FakeTensor:
+        def __init__(self, arr: np.ndarray):
+            self.arr = np.asarray(arr, dtype=np.float32)
+            self.dtype = self.arr.dtype
+            self.device = "cpu"
+
+        def to(self, dtype=None, device=None):
+            return self
+
+        def sum(self):
+            return self
+
+        def item(self):
+            return float(self.arr.sum())
+
+        def clone(self):
+            return _FakeTensor(self.arr.copy())
+
+        def __mul__(self, other):
+            val = other.arr if isinstance(other, _FakeTensor) else float(other)
+            return _FakeTensor(self.arr * val)
+
+        def __rmul__(self, other):
+            return self.__mul__(other)
+
+    stored_put: dict[str, Any] = {}
+
+    class _FakeTQ:
+        def __init__(self, table: dict[str, dict[str, Any]]):
+            self.table = table
+
+        def kv_batch_get(self, keys, partition_id, select_fields):
+            return {f: [self.table[k][f] for k in keys] for f in select_fields}
+
+        def kv_batch_put(self, keys, partition_id, fields):
+            for k, adv in zip(keys, fields["advantages"]):
+                stored_put[k] = float(adv.arr.mean())
+
+    class _FakeTD(dict):
+        def __init__(self, data, batch_size=None):
+            super().__init__(data)
+
+    fake_torch = _types.ModuleType("torch")
+    fake_torch.nested = SimpleNamespace(as_nested_tensor=lambda xs, layout=None: list(xs))  # type: ignore[attr-defined]
+    fake_torch.jagged = "jagged"  # type: ignore[attr-defined]
+
+    # Build 2 sessions:
+    # - s_win (ep_adv=+1.0): g0 valid v1 partner (parse_ok=True, no epi), g1 mutant v2 (parse_ok=False, no epi),
+    #                        g2 consistent valid (parse_ok=True, epi=0.05), g3 epi-violating (parse_ok=True, epi=0.44),
+    #                        g4 planner (highest idx=4)
+    # - s_lose (ep_adv=-1.0): g0 mutant (parse_ok=False, no epi), g1 consistent valid (parse_ok=True, epi=0.04),
+    #                         g2 planner (highest idx=2)
+    def _row(adv_val: float, n_tok: int, ef: dict[str, Any]):
+        return {
+            "advantages": _FakeTensor(np.full(n_tok, adv_val)),
+            "returns": _FakeTensor(np.full(n_tok, adv_val)),
+            "response_mask": _FakeTensor(np.ones(n_tok)),
+            "extra_fields": ef,
+        }
+
+    table = {
+        "u1_s1_0": _row(+1.0, 20, {"parse_ok": True}),  # innocent v1 whose partner failed -> 0.0
+        "u1_s1_1": _row(+1.0, 20, {"parse_ok": False}),  # ```bbox_2d``` mutant in WINNING ep -> -1.0!
+        "u1_s1_2": _row(+1.0, 20, {"parse_ok": True, "epipolar_residual": 0.05, "epipolar_consistent": True, "tau_epi": 0.22}),
+        "u1_s1_3": _row(+1.0, 20, {"parse_ok": True, "epipolar_residual": 0.44, "epipolar_consistent": False, "tau_epi": 0.22}),
+        "u1_s1_4": _row(+1.0, 200, {"role": "planner"}),
+        "u1_s2_0": _row(-1.0, 20, {"parse_ok": False}),  # ```bbox_2d``` mutant in LOSING ep -> -1.0 (NOT -0.05!)
+        "u1_s2_1": _row(-1.0, 20, {"parse_ok": True, "epipolar_residual": 0.04, "epipolar_consistent": True, "tau_epi": 0.22}),
+        "u1_s2_2": _row(-1.0, 200, {"role": "planner"}),
+    }
+
+    class _BaseTrainer:
+        def _compute_advantage(self, batch, metrics):
+            return batch
+
+    tr_ns: dict[str, Any] = {
+        "Any": Any,
+        "KVBatchMeta": Any,
+        "TensorDict": _FakeTD,
+        "tq": _FakeTQ(table),
+        "logger": _logging.getLogger("test_trainer"),
+        "_BaseTrainer": _BaseTrainer,
+    }
+    cls_src = "class _PatchedTrainer(_BaseTrainer):\n" + tr_method_src + "\n"
+    exec(cls_src, tr_ns)
+
+    trainer = tr_ns["_PatchedTrainer"]()
+    trainer._joint_grounder_enabled = True
+    trainer._grounder_adv_scale = 2.5
+    trainer._grounder_epi_gating = True
+    trainer._grounder_neg_consistent_scale = 0.05
+    trainer._grounder_epi_penalty = 0.65
+    trainer._grounder_parse_penalty = 1.0
+    trainer._grounder_epi_tau = 0.22
+    trainer._grounder_adv_mean_cap = 0.0
+
+    batch_meta = SimpleNamespace(
+        keys=list(table.keys()),
+        tags=[{} for _ in table],
+        partition_id="train",
+    )
+    metrics: dict[str, float] = {}
+    orig_torch = sys.modules.get("torch")
+    sys.modules["torch"] = fake_torch
+    try:
+        trainer._compute_advantage(batch_meta, metrics)
+    finally:
+        if orig_torch is None:
+            sys.modules.pop("torch", None)
+        else:
+            sys.modules["torch"] = orig_torch
+
+    # 1. Mutant in WINNING episode MUST be penalized -1.0 (never +2.5!)
+    assert abs(stored_put["u1_s1_1"] - (-1.0)) < 1e-6
+    # 2. Mutant in LOSING episode MUST be penalized -1.0 (never -0.05 shielded!)
+    assert abs(stored_put["u1_s2_0"] - (-1.0)) < 1e-6
+    # 3. Innocent valid partner view (parse_ok=True, no epi) MUST be zero-masked 0.0
+    assert abs(stored_put["u1_s1_0"] - 0.0) < 1e-6
+    # 4. Consistent losing view still gets 0.05x protection
+    assert abs(stored_put["u1_s2_1"] - (-0.05)) < 1e-6
+    # 5. Epipolar-violating view in winning episode gets -p_epi = -0.65 * (0.22/0.22) = -0.65
+    assert abs(stored_put["u1_s1_3"] - (-0.65)) < 1e-6
+    # 6. Consistent winning view stays positive (+2.5, since mean raw adv = (-1-1-0.65-0.05+2.5)/6 = -0.033 <= 0.0)
+    assert abs(stored_put["u1_s1_2"] - 2.5) < 1e-6
+    # 7. Telemetry accurately counts parse failures and untagged valid views
+    assert metrics["training/joint_grounder/parse_failed_subtrajs"] == 2.0
+    assert metrics["training/joint_grounder/untagged_valid_subtrajs"] == 1.0
+    assert metrics["training/joint_grounder/epi_tagged_subtrajs"] == 3.0
+    assert abs(metrics["training/joint_grounder/parse_fail_rate"] - (2.0 / 6.0)) < 1e-6
+    assert abs(metrics["training/joint_grounder/epi_tagged_rate"] - 0.5) < 1e-6
+    assert metrics["training/joint_grounder/mean_grounder_adv"] <= 0.0
+
+    # 8. Also verify adv_mean_cap=0.0 actively damps positive Grounder advantages when batch raw mean > 0
+    stored_put.clear()
+    table_pos = {
+        "u2_s1_0": _row(+1.0, 20, {"parse_ok": True, "epipolar_residual": 0.04, "epipolar_consistent": True, "tau_epi": 0.22}),
+        "u2_s1_1": _row(+1.0, 20, {"parse_ok": True, "epipolar_residual": 0.05, "epipolar_consistent": True, "tau_epi": 0.22}),
+        "u2_s1_2": _row(+1.0, 20, {"parse_ok": False}),  # -1.0
+        "u2_s1_3": _row(+1.0, 200, {"role": "planner"}),
+    }
+    tr_ns["tq"].table = table_pos
+    bm2 = SimpleNamespace(keys=list(table_pos.keys()), tags=[{} for _ in table_pos], partition_id="train")
+    m2: dict[str, float] = {}
+    sys.modules["torch"] = fake_torch
+    try:
+        trainer._compute_advantage(bm2, m2)
+    finally:
+        if orig_torch is None:
+            sys.modules.pop("torch", None)
+        else:
+            sys.modules["torch"] = orig_torch
+    # sum_pos=5.0, sum_nonpos=-1.0 -> target_sum=0.0 -> pos_cap_scale = 1.0/5.0 = 0.20 -> pos advs = 0.50, mean_adv = 0.0
+    assert abs(m2["training/joint_grounder/pos_cap_scale"] - 0.20) < 1e-6
+    assert abs(stored_put["u2_s1_0"] - 0.50) < 1e-6
+    assert abs(stored_put["u2_s1_2"] - (-1.0)) < 1e-6
+    assert abs(m2["training/joint_grounder/mean_grounder_adv"] - 0.0) < 1e-6
+
+
+def test_unified_sft_then_rl_8xb300_script_wiring():
+    """Verify run_sft_then_rl_8xb300.sh & install_pear_bridge.sh syntax and critical SFT->RL handoff defaults."""
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parents[1]
+    sft_rl_script = repo_root / "pear_bridge" / "recipes" / "run_sft_then_rl_8xb300.sh"
+    install_script = repo_root / "scripts" / "install_pear_bridge.sh"
+    handoff_doc = repo_root / "docs" / "B300_CLUSTER_AGENT_HANDOFF_SFT_RL.md"
+
+    for sh in (sft_rl_script, install_script):
+        res = subprocess.run(["bash", "-n", str(sh)], capture_output=True, text=True)
+        assert res.returncode == 0, f"bash -n failed for {sh}: {res.stderr}"
+
+    text = sft_rl_script.read_text(encoding="utf-8")
+    # Stage 1: Full-Pool Full-Param SFT, 2 epochs, save every 0.5 epoch
+    assert "SFT_TRAIN_MODE=${SFT_TRAIN_MODE:-full}" in text
+    assert "SFT_USE_ALL_POOL=${SFT_USE_ALL_POOL:-1}" in text
+    assert "--use-all-pool" in text
+    assert "SFT_EPOCHS=${SFT_EPOCHS:-2}" in text
+    assert "SFT_SAVE_EVERY_EPOCHS=${SFT_SAVE_EVERY_EPOCHS:-0.5}" in text
+    assert "SFT_LR=${SFT_LR:-1e-5}" in text
+    # Stage 2: Latest fixed Phase B.1 Pure-Air RL from epoch_2.0 for 300 steps
+    assert "RL_INIT_TAG=${RL_INIT_TAG:-epoch_${SFT_EPOCHS}.0}" in text
+    assert "RL_STEPS=${RL_STEPS:-300}" in text
+    assert "libero_4suite_all.json" in text
+    assert "WIGGLE_PURE_AIR_AVOIDANCE=${WIGGLE_PURE_AIR_AVOIDANCE:-1}" in text
+    assert "WIGGLE_SHAPED_SUCCESS_REWARD=${WIGGLE_SHAPED_SUCCESS_REWARD:-1}" in text
+    assert "RL_ACTOR_ENTROPY_COEFF=${RL_ACTOR_ENTROPY_COEFF:-0.0}" in text
+    assert "RL_ACTOR_USE_KL_LOSS=${RL_ACTOR_USE_KL_LOSS:-True}" in text
+    assert "RL_ACTOR_KL_LOSS_COEFF=${RL_ACTOR_KL_LOSS_COEFF:-0.002}" in text
+    assert "WIGGLE_GROUNDER_PARSE_PENALTY=${WIGGLE_GROUNDER_PARSE_PENALTY:-1.0}" in text
+    assert "WIGGLE_GROUNDER_ADV_MEAN_CAP=${WIGGLE_GROUNDER_ADV_MEAN_CAP:-0.0}" in text
+    assert 'bash "$SCRIPT_DIR/run_8xb300.sh"' in text
+
+    # Handoff doc exists and documents all 4 SFT checkpoints + 300 RL steps
+    doc_txt = handoff_doc.read_text(encoding="utf-8")
+    for tok in ("epoch_0.5", "epoch_1.0", "epoch_1.5", "epoch_2.0", "300", "run_sft_then_rl_8xb300.sh", "parse_fail_rate"):
+        assert tok in doc_txt
+

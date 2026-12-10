@@ -191,10 +191,14 @@ def launch_pear_stage(
         "WIGGLE_GROUNDER_EPI_GATING": cfg.get("WIGGLE_GROUNDER_EPI_GATING", "1"),
         "WIGGLE_GROUNDER_NEG_CONSISTENT_SCALE": cfg.get("WIGGLE_GROUNDER_NEG_CONSISTENT_SCALE", "0.05"),
         "WIGGLE_GROUNDER_EPI_PENALTY": cfg.get("WIGGLE_GROUNDER_EPI_PENALTY", "0.65"),
+        "WIGGLE_GROUNDER_PARSE_PENALTY": cfg.get("WIGGLE_GROUNDER_PARSE_PENALTY", "1.0"),
         "WIGGLE_GROUNDER_EPI_TAU": cfg.get("WIGGLE_GROUNDER_EPI_TAU", "0.22"),
-        "WIGGLE_GROUNDER_ADV_MEAN_CAP": cfg.get("WIGGLE_GROUNDER_ADV_MEAN_CAP", "0.10"),
+        "WIGGLE_GROUNDER_ADV_MEAN_CAP": cfg.get("WIGGLE_GROUNDER_ADV_MEAN_CAP", "0.0"),
         "ACTOR_LR": cfg.get("ACTOR_LR", "1e-6"),
-        "ACTOR_ENTROPY_COEFF": cfg.get("ACTOR_ENTROPY_COEFF", "0.0002"),
+        "ACTOR_ENTROPY_COEFF": cfg.get("ACTOR_ENTROPY_COEFF", "0.0"),
+        "ACTOR_USE_KL_LOSS": cfg.get("ACTOR_USE_KL_LOSS", "True"),
+        "ACTOR_KL_LOSS_COEFF": cfg.get("ACTOR_KL_LOSS_COEFF", "0.002"),
+        "ACTOR_KL_LOSS_TYPE": cfg.get("ACTOR_KL_LOSS_TYPE", "low_var_kl"),
         "WIGGLE_ADAPTIVE_SAMPLING": cfg.get("WIGGLE_ADAPTIVE_SAMPLING", "0"),
         "WIGGLE_ADAPTIVE_ALPHA": cfg.get("WIGGLE_ADAPTIVE_ALPHA", "0.5"),
         "WIGGLE_ADAPTIVE_BETA": cfg.get("WIGGLE_ADAPTIVE_BETA", "1.5"),
@@ -446,7 +450,7 @@ def main() -> int:
     ap.add_argument("--hybrid-engine", action="store_true")
     ap.add_argument("--hybrid-gpu-mem-util", default="0.68")
     ap.add_argument("--ray-gpus", default="5,6,7")
-    ap.add_argument("--grounder-temperature", default="0.5")
+    ap.add_argument("--grounder-temperature", default="1.0")
     ap.add_argument("--grounder-format", default="hybrid")
     ap.add_argument("--pure-air-avoidance", action="store_true", default=False)
     ap.add_argument("--no-pure-air-avoidance", dest="pure_air_avoidance", action="store_false")
@@ -461,10 +465,14 @@ def main() -> int:
     ap.add_argument("--no-grounder-epi-gating", dest="grounder_epi_gating", action="store_false")
     ap.add_argument("--grounder-neg-consistent-scale", default="0.05")
     ap.add_argument("--grounder-epi-penalty", default="0.65")
+    ap.add_argument("--grounder-parse-penalty", default="1.0")
     ap.add_argument("--grounder-epi-tau", default="0.22")
-    ap.add_argument("--grounder-adv-mean-cap", default="0.10")
+    ap.add_argument("--grounder-adv-mean-cap", default="0.0")
     ap.add_argument("--lr", default="1e-6")
-    ap.add_argument("--entropy-coeff", default="0.0002")
+    ap.add_argument("--entropy-coeff", default="0.0")
+    ap.add_argument("--use-kl-loss", default="True")
+    ap.add_argument("--kl-loss-coeff", default="0.002")
+    ap.add_argument("--kl-loss-type", default="low_var_kl")
     ap.add_argument("--reset-optimizer", action="store_true")
     ap.add_argument("--skip-grounder-health", action="store_true")
     ap.add_argument("--adaptive-sampling", action="store_true")
@@ -509,10 +517,14 @@ def main() -> int:
         "WIGGLE_GROUNDER_EPI_GATING": "1" if args.grounder_epi_gating else "0",
         "WIGGLE_GROUNDER_NEG_CONSISTENT_SCALE": args.grounder_neg_consistent_scale,
         "WIGGLE_GROUNDER_EPI_PENALTY": args.grounder_epi_penalty,
+        "WIGGLE_GROUNDER_PARSE_PENALTY": args.grounder_parse_penalty,
         "WIGGLE_GROUNDER_EPI_TAU": args.grounder_epi_tau,
         "WIGGLE_GROUNDER_ADV_MEAN_CAP": args.grounder_adv_mean_cap,
         "ACTOR_LR": args.lr,
         "ACTOR_ENTROPY_COEFF": args.entropy_coeff,
+        "ACTOR_USE_KL_LOSS": args.use_kl_loss,
+        "ACTOR_KL_LOSS_COEFF": args.kl_loss_coeff,
+        "ACTOR_KL_LOSS_TYPE": args.kl_loss_type,
         "WIGGLE_ADAPTIVE_SAMPLING": "1" if args.adaptive_sampling else "0",
         "WIGGLE_ADAPTIVE_ALPHA": args.adaptive_alpha,
         "WIGGLE_ADAPTIVE_BETA": args.adaptive_beta,

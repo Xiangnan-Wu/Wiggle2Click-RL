@@ -429,7 +429,7 @@ class WiggleToClickAgent:
             return not (v1_ok and v2_ok)
         return float(np.sum(self.state.tcp_visibility())) < 0.25
 
-    def _reanchor_open_fingertips(self, env) -> bool:
+    def _reanchor_open_fingertips(self, env, hint_tcp_4: Optional[np.ndarray] = None) -> bool:
         """Orientation-agnostic in-place open-jaw fingertip re-lock (ZERO arm motion, ZERO top-down bias)."""
         if self._gripper_cmd_state != "open" or self._is_holding_object(env):
             return False
@@ -439,6 +439,8 @@ class WiggleToClickAgent:
             3 if (self.config.dof >= 6 or self.config.track_wrist_handle)
             else (1 if self.config.mode in ("tcp", "tool_tip") else 2)
         )
+        h1 = np.asarray(hint_tcp_4[0:2], dtype=np.float64) if hint_tcp_4 is not None else None
+        h2 = np.asarray(hint_tcp_4[2:4], dtype=np.float64) if hint_tcp_4 is not None else None
         k1, k2, b_restored, fg_masks, (ok1, ok2) = reanchor_open_fingertips_in_place(
             env,
             J_tcp=J_tcp_now,
@@ -446,18 +448,32 @@ class WiggleToClickAgent:
             num_kpts=num_kpts,
             wrist_offset_m=0.065,
             config=self.config.discovery,
+            hint_tcp_v1=h1,
+            hint_tcp_v2=h2,
         )
         if not (ok1 or ok2):
             return False
-        # If one view was self-occluded behind the wrist, keep its last known coords if valid
-        if (not ok2) and self.state.pixels.shape[0] in (8, 12):
-            v2_o = 4 if self.state.pixels.shape[0] == 8 else 6
-            k2 = self.state.pixels[v2_o:].reshape(-1, 2).copy()
-        if (not ok1) and self.state.pixels.shape[0] in (8, 12):
-            v2_o = 4 if self.state.pixels.shape[0] == 8 else 6
-            k1 = self.state.pixels[:v2_o].reshape(-1, 2).copy()
+        # If one view was self-occluded behind the tilted wrist, anchor it cleanly around the pinned
+        # pre-rotation TCP `hint_tcp_4` (if provided) rather than keeping a drifted post-tilt mask!
+        if not ok2:
+            if h2 is not None and np.all(np.isfinite(h2)):
+                # k2 already uses fallback_c = h2 and W = h2 + dw2 from reanchor_open_fingertips_in_place
+                pass
+            elif self.state.pixels.shape[0] in (8, 12):
+                v2_o = 4 if self.state.pixels.shape[0] == 8 else 6
+                k2 = self.state.pixels[v2_o:].reshape(-1, 2).copy()
+        if not ok1:
+            if h1 is not None and np.all(np.isfinite(h1)):
+                pass
+            elif self.state.pixels.shape[0] in (8, 12):
+                v2_o = 4 if self.state.pixels.shape[0] == 8 else 6
+                k1 = self.state.pixels[:v2_o].reshape(-1, 2).copy()
         if isinstance(self.tracker, SAM2HandMaskTracker):
-            self.state = self.tracker.initialize(b_restored, k1, k2, fg_masks=fg_masks)
+            fg_clean = (
+                fg_masks[0] if ok1 else None,
+                fg_masks[1] if ok2 else None,
+            )
+            self.state = self.tracker.initialize(b_restored, k1, k2, fg_masks=fg_clean)
         else:
             self.state = self.tracker.initialize(b_restored, k1, k2)
         self.J, self.state = self.prober.probe_translation(env, self.tracker, self.J)
@@ -555,6 +571,7 @@ class WiggleToClickAgent:
         if hasattr(target_adapter, "on_substep_callback") and isinstance(self.tracker, RigidHandFlowTracker):
             target_adapter.on_substep_callback = self.tracker.update
         self.J, self.state = self.prober.probe(env, self.tracker)
+        self._init_J_tcp = extract_tcp_jacobian_4x3(self.J).copy()
         gw0 = target_adapter.gripper_opening_m() if hasattr(target_adapter, "gripper_opening_m") else None
         self._max_open_jaw_m = float(gw0) if (gw0 is not None and float(gw0) > 0.01) else None
         self._init_visual_L_f, _ = estimate_hand_lever_arms(extract_tcp_jacobian_4x3(self.J), self.state)
@@ -594,13 +611,23 @@ class WiggleToClickAgent:
             dn = float(np.linalg.norm(d_v1))
             if dn > 1e-6:
                 d_u = d_v1 / dn
-                j1_z = J_tcp[0:2, 2]
+                # Use the clean open-air initial Jacobian for fixed-camera up/horizontal axes so
+                # contact-drag Broyden drift never corrupts `wrist_direction_v1` (e.g. [0, -1] over-tilting).
+                J_ref = getattr(self, "_init_J_tcp", None)
+                if J_ref is None or J_ref.shape != (4, 3):
+                    J_ref = J_tcp
+                j1_z = J_ref[0:2, 2]
                 jzn = float(np.linalg.norm(j1_z))
-                e_up = (j1_z / jzn) if jzn > 1e-5 else np.array([0.0, -1.0], dtype=np.float64)
+                e_up_raw = (j1_z / jzn) if jzn > 1e-5 else np.array([0.0, -1.0], dtype=np.float64)
+                # For standard upright cameras (world +z maps near image-up [0, -1]), snap canonical
+                # image-up/right so [0, -1] always maps to exact vertical [0, 0, +1] regardless of
+                # perspective tilt near image edges; sideways/inverted cameras keep raw e_up_raw.
+                e_up = np.array([0.0, -1.0], dtype=np.float64) if float(e_up_raw[1]) < -0.75 else e_up_raw
                 e_horiz = np.array([-e_up[1], e_up[0]], dtype=np.float64)
                 c_up = float(np.dot(d_u, e_up))
                 c_h = float(np.dot(d_u, e_horiz))
-                h_xy = np.linalg.lstsq(J_tcp[0:2, 0:2], e_horiz, rcond=1e-3)[0]
+                J_xy_use = J_ref[0:2, 0:2] if float(np.linalg.cond(J_tcp[0:2, 0:2])) > 25.0 else J_tcp[0:2, 0:2]
+                h_xy = np.linalg.lstsq(J_xy_use, e_horiz, rcond=1e-3)[0]
                 hn = float(np.linalg.norm(h_xy))
                 h_xy = (h_xy / hn) if hn > 1e-6 else np.array([0.0, 1.0], dtype=np.float64)
                 w_raw = np.array([c_h * h_xy[0], c_h * h_xy[1], c_up], dtype=np.float64)
@@ -689,10 +716,10 @@ class WiggleToClickAgent:
         if (
             self._gripper_cmd_state == "open"
             and (not self._is_holding_object(env))
-            and self._fingertips_lost()
+            and (self._fingertips_lost() or rot_rad > np.deg2rad(30.0))
         ):
             try:
-                relocked = self._reanchor_open_fingertips(env)
+                relocked = self._reanchor_open_fingertips(env, hint_tcp_4=u_tcp_now)
             except Exception:
                 relocked = False
         if not relocked:
@@ -735,6 +762,7 @@ class WiggleToClickAgent:
 
         if cmd.action == "gripper":
             assert cmd.gripper_state is not None
+            was_closed_before = (self._gripper_cmd_state == "close")
             was_holding_before = self._is_holding_object(env)
             self._emit_target(f"GRIPPER {cmd.gripper_state.upper()}", None, None)
             self._gripper_cmd_state = cmd.gripper_state
@@ -749,8 +777,8 @@ class WiggleToClickAgent:
                 self._held_target_desc = None
                 self._held_span_px = 0.0
                 # Clean post-release disengage: back off 6 cm straight along wrist axis +w_curr so open fingers
-                # cleanly clear the released object/rim and let it settle unobstructed for visual verification.
-                if was_holding_before:
+                # cleanly clear the released object/rim (including thin objects or dual-arm shared workspace).
+                if was_holding_before or was_closed_before:
                     J_tcp_rel = extract_tcp_jacobian_4x3(self.J)
                     w_rel = self._current_wrist_axis_3d(J_tcp_rel)
                     retract_m = 0.06

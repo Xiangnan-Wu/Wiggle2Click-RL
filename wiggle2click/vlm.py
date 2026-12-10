@@ -1017,6 +1017,7 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         import uuid as _uuid
 
         pair_id = _uuid.uuid4().hex[:12]
+        expected_fmt = "point_2d" if use_point else "bbox_2d"
         t_par0 = time.time()
         with ThreadPoolExecutor(max_workers=2) as pool:
             f1 = pool.submit(
@@ -1024,14 +1025,24 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
                 batch.view1,
                 p_single,
                 None,
-                {"X-Wiggle-Pair-Id": pair_id, "X-Wiggle-View": "v1", "X-Wiggle-Record": "1"},
+                {
+                    "X-Wiggle-Pair-Id": pair_id,
+                    "X-Wiggle-View": "v1",
+                    "X-Wiggle-Record": "1",
+                    "X-Wiggle-Expected-Format": expected_fmt,
+                },
             )
             f2 = pool.submit(
                 self._call_json_single_image_tagged,
                 batch.view2,
                 p_single,
                 None,
-                {"X-Wiggle-Pair-Id": pair_id, "X-Wiggle-View": "v2", "X-Wiggle-Record": "1"},
+                {
+                    "X-Wiggle-Pair-Id": pair_id,
+                    "X-Wiggle-View": "v2",
+                    "X-Wiggle-Record": "1",
+                    "X-Wiggle-Expected-Format": expected_fmt,
+                },
             )
             d1, r1, _ = f1.result()
             d2, r2, _ = f2.result()
@@ -1215,6 +1226,7 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         import uuid as _uuid
 
         pair_id = _uuid.uuid4().hex[:12]
+        expected_fmt = "point_2d" if use_point else "bbox_2d"
         t_h0 = time.time()
         with ThreadPoolExecutor(max_workers=2) as pool:
             fh1 = pool.submit(
@@ -1222,14 +1234,24 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
                 crop1,
                 p_held,
                 None,
-                {"X-Wiggle-Pair-Id": pair_id, "X-Wiggle-View": "v1_held", "X-Wiggle-Record": "1"},
+                {
+                    "X-Wiggle-Pair-Id": pair_id,
+                    "X-Wiggle-View": "v1_held",
+                    "X-Wiggle-Record": "1",
+                    "X-Wiggle-Expected-Format": expected_fmt,
+                },
             )
             fh2 = pool.submit(
                 self._call_json_single_image_tagged,
                 crop2,
                 p_held,
                 None,
-                {"X-Wiggle-Pair-Id": pair_id, "X-Wiggle-View": "v2_held", "X-Wiggle-Record": "1"},
+                {
+                    "X-Wiggle-Pair-Id": pair_id,
+                    "X-Wiggle-View": "v2_held",
+                    "X-Wiggle-Record": "1",
+                    "X-Wiggle-Expected-Format": expected_fmt,
+                },
             )
             d1, r1, _ = fh1.result()
             d2, r2, _ = fh2.result()

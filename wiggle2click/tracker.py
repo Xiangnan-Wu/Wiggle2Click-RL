@@ -1062,6 +1062,7 @@ def _get_triton_rope_kernel():
     try:
         import triton  # type: ignore
         import triton.language as tl  # type: ignore
+        globals()["tl"] = tl
 
         @triton.jit
         def _rope_2d_inplace_kernel(
@@ -3489,18 +3490,40 @@ class SAM2HandMaskTracker(BaseMultiViewTracker):
             self._dual_out_dict = None
             self._dual_frame_idx = 0
 
-        # Initialize each landmark at its clean segmented mask centroid (falls back to discovered point if tiny)
+        # Initialize each landmark at its clean segmented mask centroid (falls back to discovered point if tiny).
+        # If SAM2 floods onto a large uniform-color gripper palm/arm (area > 400px & centroid pulled > 8px
+        # away from the causally discovered distal fingertip), restrict centroid to a tight local pad window
+        # around the discovered fingertip so the TCP stays locked on the true pinch tips!
         c1, a1 = p1.copy(), np.zeros(self._n_kpts, dtype=np.float64)
         c2, a2 = p2.copy(), np.zeros(self._n_kpts, dtype=np.float64)
+        def _local_centroid(mask: np.ndarray, anchor: np.ndarray, rad: int = 18) -> tuple[Optional[np.ndarray], int]:
+            mh, mw = mask.shape[:2]
+            ax, ay = int(round(float(anchor[0]))), int(round(float(anchor[1])))
+            x0, x1 = max(0, ax - rad), min(mw, ax + rad + 1)
+            y0, y1 = max(0, ay - rad), min(mh, ay + rad + 1)
+            sub = mask[y0:y1, x0:x1]
+            ys_l, xs_l = np.nonzero(sub)
+            if len(xs_l) < 12:
+                return None, 0
+            return np.array([float(xs_l.mean() + x0), float(ys_l.mean() + y0)], dtype=np.float64), int(len(xs_l))
+
         for i in range(self._n_kpts):
             pt1, ar1 = self._largest_mask_centroid(m1[i])
             if pt1 is not None and ar1 >= 20:
-                c1[i], a1[i] = pt1, float(ar1)
+                if ar1 > 400 and float(np.linalg.norm(pt1 - p1[i])) > 8.0:
+                    lpt1, lar1 = _local_centroid(m1[i], p1[i])
+                    c1[i], a1[i] = (lpt1, float(lar1)) if lpt1 is not None else (p1[i].copy(), float(ar1))
+                else:
+                    c1[i], a1[i] = pt1, float(ar1)
             else:
                 a1[i] = 120.0
             pt2, ar2 = self._largest_mask_centroid(m2[i])
             if pt2 is not None and ar2 >= 20:
-                c2[i], a2[i] = pt2, float(ar2)
+                if ar2 > 400 and float(np.linalg.norm(pt2 - p2[i])) > 8.0:
+                    lpt2, lar2 = _local_centroid(m2[i], p2[i])
+                    c2[i], a2[i] = (lpt2, float(lar2)) if lpt2 is not None else (p2[i].copy(), float(ar2))
+                else:
+                    c2[i], a2[i] = pt2, float(ar2)
             else:
                 a2[i] = 120.0
 

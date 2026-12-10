@@ -395,8 +395,8 @@ echo "LAUNCHED_PID=$(cat "$RUN/launcher.pid") RUN=$RUN"
 ```
 
 默认生效的核心超参：
-- **模式（双模原生 Grounder + 标准安全 Hover）**：`WIGGLE_PURE_AIR_AVOIDANCE=0`（默认保留 `hover_meters=0.11` 与 `PURE_SYSTEM_PROMPT` 避免零样本直线冷启动悬崖；可按需显式设为 `1` 开启实验性 `air_target` 直线避障）、`WIGGLE_JOINT_GROUNDER=1`（Phase B.1 P1 联合 Planner+Grounder GRPO）、`WIGGLE_GROUNDER_FORMAT=hybrid`（实体走 `bbox_2d` 保 0.9 cm 精度，半空避障点走 `point_2d`）、`WIGGLE_GROUNDER_TEMPERATURE=0.5`、`WIGGLE_GROUNDER_ADV_SCALE=2.5`、`WIGGLE_MAX_GROUNDER_SUBTRAJS=12`
-- **P1 极线门控与防熵坍缩（`XIA-39` + `XIA-41`）**：`WIGGLE_DISABLE_EPIPOLAR_OVERLAY=1`（训练期禁画绿线重查且硬隔离 `X-Wiggle-Record: 0`）、`WIGGLE_GROUNDER_EPI_GATING=1`、`WIGGLE_GROUNDER_NEG_CONSISTENT_SCALE=0.05`、`WIGGLE_GROUNDER_EPI_PENALTY=0.65`、`WIGGLE_GROUNDER_EPI_TAU=0.22`、`WIGGLE_GROUNDER_ADV_MEAN_CAP=0.10`（限制 Grounder 净正漂移）、`ACTOR_ENTROPY_COEFF=0.0002`（chunked + checkpointed 极轻熵正则防 Planner CoT 复读且避免高熵吹散 Grounder）
+- **模式（双模原生 Grounder + 标准安全 Hover）**：`WIGGLE_PURE_AIR_AVOIDANCE=0`（默认保留 `hover_meters=0.11` 与 `PURE_SYSTEM_PROMPT` 避免零样本直线冷启动悬崖；可按需显式设为 `1` 开启实验性 `air_target` 直线避障）、`WIGGLE_JOINT_GROUNDER=1`（Phase B.1 P1 联合 Planner+Grounder GRPO）、`WIGGLE_GROUNDER_FORMAT=hybrid`（实体走 `bbox_2d` 保 0.9 cm 精度，半空避障点走 `point_2d`）、`WIGGLE_GROUNDER_TEMPERATURE=1.0`（与 Trainer `rollout.temperature=1.0` 严格对齐，消除 `score_centering` 温度失配）、`WIGGLE_GROUNDER_ADV_SCALE=2.5`、`WIGGLE_MAX_GROUNDER_SUBTRAJS=12`
+- **P1 极线门控、防格式逃税与双向控熵（`XIA-39` + `XIA-41` + Step 125 修复）**：`WIGGLE_DISABLE_EPIPOLAR_OVERLAY=1`（训练期禁画绿线重查且硬隔离 `X-Wiggle-Record: 0`）、`WIGGLE_GROUNDER_EPI_GATING=1`、`WIGGLE_GROUNDER_NEG_CONSISTENT_SCALE=0.05`、`WIGGLE_GROUNDER_EPI_PENALTY=0.65`、`WIGGLE_GROUNDER_PARSE_PENALTY=1.0`（Proxy 逐视角校验严格 JSON/schema，非法格式一律硬罚 `-1.0`，缺失极线反馈的合法单视角置 `0.0`，彻底封死 `has_epi=False` 逃税漏洞）、`WIGGLE_GROUNDER_EPI_TAU=0.22`、`WIGGLE_GROUNDER_ADV_MEAN_CAP=0.0`（Grounder 净优势均值归零防单边偏置）、`ACTOR_ENTROPY_COEFF=0.0`、`ACTOR_USE_KL_LOSS=True`、`ACTOR_KL_LOSS_COEFF=0.002`（`low_var_kl` 双向恒温锚定，同时防止低熵复读与高熵格式漂移）
 - **优化**：`BATCH=32`、`N=8`、`ACTOR_LR=1e-6`、`SAVE_FREQ=5`、`MAX_ACTOR_CKPT_TO_KEEP=2`
 - **采样**：`WIGGLE_ADAPTIVE_SAMPLING=1`、`WIGGLE_ADAPTIVE_ALPHA=0.5`、`WIGGLE_ADAPTIVE_BETA=1.5`、`WIGGLE_ADAPTIVE_FLOOR=0.15`
 - **拓扑**：`HYBRID_ENGINE=1`、`WIGGLE_SESSION_CAP=96`、`ROLLOUT_GPU_MEM_UTIL=0.50`（GPUs 4–7 每卡 24 SAM2 + vLLM ≈ 228/288 GB，零 OOM）、`WIGGLE_SAM2_GPUS=4,5,6,7`、`WIGGLE_MAX_TURN_TOKENS=8192`、`MAX_RESPONSE=40960`
@@ -435,6 +435,10 @@ echo $! > "$RUN/launcher.pid"
 | 跑 4 套件全量（加入 `libero_10` 共 40 题） | `EPISODES="$PEAR_ROOT/pear/envs/wiggle_libero/configs/libero_4suite_all.json"` |
 | 硬盘空间紧张（`< 260 GB`） | `MAX_ACTOR_CKPT_TO_KEEP=1` |
 | 在非 Blackwell 机器上复用本脚本冒烟 | `ATTN_IMPL='{text_config: flash_attention_3, vision_config: flash_attention_2}' USE_TRTLLM_ATTN=0 OPTIMIZER_OFFLOAD=True OPTIMIZER_OFFLOAD_STEP=True` |
+
+#### 场景 D：全量 6-Bucket 全参 SFT（2 Epoch，每 0.5 Epoch 存权重）→ 自动接最新 Phase B.1 Pure-Air RL（300 Step）
+
+若要从原始 `Qwen3.5-9B` 一键串联 **全量 42,243 条 6-Bucket 全参 SFT**（保存 `epoch_0.5` / `epoch_1.0` / `epoch_1.5` / `epoch_2.0`）并自动从 `epoch_2.0` 启动 **300-step Phase B.1 Pure-Air RL**，直接使用统一脚本 `pear_bridge/recipes/run_sft_then_rl_8xb300.sh`，完整集群交接步骤与监控指标见专项手册：[docs/B300_CLUSTER_AGENT_HANDOFF_SFT_RL.md](B300_CLUSTER_AGENT_HANDOFF_SFT_RL.md)。
 
 ---
 

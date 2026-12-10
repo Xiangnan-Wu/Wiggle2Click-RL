@@ -398,9 +398,15 @@ def self_discover_hand_keypoints(
         dn = np.linalg.norm(f0 - imn.astype(np.float32), axis=2)
         fg = np.minimum(dp, dn)
         thr = max(14.0, 0.12 * float(fg.max()))
-        mask = (fg >= thr).astype(np.uint8) * 255
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-        return mask > 0
+        mask = (fg >= thr).astype(np.uint8)
+        # Keep connected components with area >= 4 instead of 3x3 MORPH_OPEN so thin (2px wide)
+        # distal fingertips in zoomed-out views are NEVER erased while 1-3px specks are dropped!
+        num, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+        keep = np.zeros_like(mask, dtype=bool)
+        for cid in range(1, num):
+            if int(stats[cid, cv2.CC_STAT_AREA]) >= 4:
+                keep |= labels == cid
+        return keep
 
     # Quick Z-wiggle to isolate moving robot hand foreground mask & rough hand center for J_tcp probing
     b_pre = env.read_cameras()
@@ -474,25 +480,46 @@ def self_discover_hand_keypoints(
     distal2 = _distal_dir(J_tcp[2:4, 2])
 
     def _discover_two_tips_clean(
-        img_open: np.ndarray, img_closed: np.ndarray, fg_arm: np.ndarray, d_distal: np.ndarray
-    ) -> np.ndarray:
-        """Pure-RGB foreground-intersected anti-parallel flow clustering for solid fingertip pads."""
+        img_open: np.ndarray, img_closed: np.ndarray, img_open2: np.ndarray, fg_arm: np.ndarray, d_distal: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Pure-RGB foreground-gated anti-parallel flow clustering for solid fingertip pads."""
         h, w = img_open.shape[:2]
-        diff = np.linalg.norm(img_open.astype(np.float32) - img_closed.astype(np.float32), axis=2)
-        # STRICTLY intersect with exact un-dilated moving-arm foreground in `img_open`!
-        diff_fg = diff * fg_arm.astype(np.float32)
+        # Symmetric open->close->open min-diff cancels one-way arm sag and suppresses ray-tracing speckle!
+        d1 = np.linalg.norm(img_open.astype(np.float32) - img_closed.astype(np.float32), axis=2)
+        d2 = np.linalg.norm(img_open2.astype(np.float32) - img_closed.astype(np.float32), axis=2)
+        diff = np.minimum(d1, d2)
+        # Gate strictly by the DISTAL 35% of the moving arm along world -z (`d_distal`, from Z-wiggle J_tcp)
+        # BEFORE computing `dmax`, so high-contrast proximal forearm links/logos (e.g. white/black AGILE-X
+        # forearm) can NEVER inflate `dmax` and wipe out dark fingertips!
+        ay_arm, ax_arm = np.nonzero(fg_arm)
+        fg_distal_arm = fg_arm
+        if len(ax_arm) >= 40:
+            arm_proj = ax_arm.astype(np.float64) * d_distal[0] + ay_arm.astype(np.float64) * d_distal[1]
+            # Area-invariant distal tip band: within 0.14 * min(H, W) of the distal-most moving arm pixel
+            # along world -z (so a large visible white forearm can never push the percentile cut into the forearm!).
+            p_tip = float(np.percentile(arm_proj, 98.5))
+            p_cut_arm = p_tip - 0.14 * float(min(h, w))
+            fg_distal_arm = np.zeros_like(fg_arm, dtype=bool)
+            sel_arm = arm_proj >= p_cut_arm
+            fg_distal_arm[ay_arm[sel_arm], ax_arm[sel_arm]] = True
+        # Gate by a tight 7x7 dilated distal-arm zone so thin fingertips are kept without proximal forearm or far shadows
+        fg_zone = cv2.dilate(fg_distal_arm.astype(np.uint8) * 255, np.ones((7, 7), np.uint8)) > 0
+        diff_fg = diff * fg_zone.astype(np.float32)
         dmax = float(diff_fg.max())
-        if dmax < 15.0:
-            fg_dil = cv2.dilate(fg_arm.astype(np.uint8) * 255, np.ones((3, 3), np.uint8)) > 0
-            diff_fg = diff * fg_dil.astype(np.float32)
+        if dmax < 14.0:
+            fg_zone = cv2.dilate(fg_arm.astype(np.uint8) * 255, np.ones((11, 11), np.uint8)) > 0
+            diff_fg = diff * fg_zone.astype(np.float32)
             dmax = float(diff_fg.max())
-        if dmax < 15.0:
-            return _extract_two_fingertips(img_open, img_closed, cfg)
+        if dmax < 14.0:
+            return _extract_two_fingertips(img_open, img_closed, cfg), fg_arm
 
         mask = diff_fg > max(16.0, 0.25 * dmax)
         ys, xs = np.nonzero(mask)
         if len(xs) < 16:
-            return _extract_two_fingertips(img_open, img_closed, cfg)
+            return _extract_two_fingertips(img_open, img_closed, cfg), fg_arm
+
+        # Union thin moving fingertip pixels back into fg_arm so SAM2 & distanceTransform cover both tips
+        fg_aug = fg_arm | mask
 
         # Keep distal 60% of moving foreground finger pixels along world -z (camera-orientation-agnostic!)
         proj_all = xs.astype(np.float64) * d_distal[0] + ys.astype(np.float64) * d_distal[1]
@@ -514,9 +541,9 @@ def self_discover_hand_keypoints(
         _, labels, _ = cv2.kmeans(feats, 2, None, criteria, 10, cv2.KMEANS_PP_CENTERS)
         labels = labels.ravel()
 
-        # Prefer interior pixels of `fg_arm` (higher distance transform) so tracker query patches
-        # sit squarely on the solid moving finger rather than on a 1px silhouette boundary!
-        fg_dist = cv2.distanceTransform(fg_arm.astype(np.uint8) * 255, cv2.DIST_L2, 3)
+        # Prefer interior pixels of `fg_aug` (capped <= 3px) so centroids stay inside solid finger pads
+        # without letting a thick proximal wrist housing (fg_dist ~ 15px) outvote thin fingertips!
+        fg_dist = cv2.distanceTransform(fg_aug.astype(np.uint8) * 255, cv2.DIST_L2, 3)
 
         tips = []
         for k in (0, 1):
@@ -527,30 +554,30 @@ def self_discover_hand_keypoints(
                 cp = pts[idx]
                 cw = wts[idx]
                 cp_proj = cp[:, 0].astype(np.float64) * d_distal[0] + cp[:, 1].astype(np.float64) * d_distal[1]
-                sc = float(np.percentile(cp_proj, 45.0))
+                sc = float(np.percentile(cp_proj, 60.0))
                 sub = cp_proj >= sc
                 cand_pts = cp[sub] if np.sum(sub) >= 3 else cp
                 cand_w = cw[sub] if np.sum(sub) >= 3 else cw
-                # Weight by interior distance so centroid stays solidly inside the finger pad
                 ix = np.clip(cand_pts[:, 0].astype(int), 0, w - 1)
                 iy = np.clip(cand_pts[:, 1].astype(int), 0, h - 1)
                 interior = fg_dist[iy, ix].astype(np.float64)
-                eff_w = cand_w * (interior + 0.5)
+                eff_w = cand_w * (np.minimum(interior, 3.0) + 0.5)
                 cent = np.average(cand_pts, axis=0, weights=eff_w)
                 # Snap to actual interior foreground pixel closest to distal centroid
-                in_ok = interior >= max(1.0, float(np.percentile(interior, 50.0)))
+                in_ok = interior >= min(2.0, max(1.0, float(np.percentile(interior, 50.0))))
                 snap_pts = cand_pts[in_ok] if np.sum(in_ok) >= 1 else cand_pts
                 nearest = int(np.argmin(np.linalg.norm(snap_pts - cent, axis=1)))
                 tips.append(snap_pts[nearest].astype(np.float64))
         tips.sort(key=lambda p: (float(p[0]), float(p[1])))
-        return np.array(tips, dtype=np.float64)
+        return np.array(tips, dtype=np.float64), fg_aug
 
-    tips1 = _discover_two_tips_clean(b_open.view1, b_closed.view1, fg1, distal1)  # (2, 2)
-    tips2 = _discover_two_tips_clean(b_open.view2, b_closed.view2, fg2, distal2)  # (2, 2)
+    tips1, fg1 = _discover_two_tips_clean(b_open.view1, b_closed.view1, b_now.view1, fg1, distal1)  # (2, 2)
+    tips2, fg2 = _discover_two_tips_clean(b_open.view2, b_closed.view2, b_now.view2, fg2, distal2)  # (2, 2)
 
     def _find_coupled_pair(
         img_open: np.ndarray,
         img_closed: np.ndarray,
+        img_open2: np.ndarray,
         fg_arm: np.ndarray,
         d_pred: np.ndarray,
         d_distal: np.ndarray,
@@ -558,20 +585,29 @@ def self_discover_hand_keypoints(
         """Recover both solid foreground fingertip pads (p0, p1) in `fg_arm` whose separation matches `d_pred`
         (predicted purely from the other view via probed J_tcp, zero calibration!)."""
         h, w = img_open.shape[:2]
-        diff = np.linalg.norm(img_open.astype(np.float32) - img_closed.astype(np.float32), axis=2)
+        d1_c = np.linalg.norm(img_open.astype(np.float32) - img_closed.astype(np.float32), axis=2)
+        d2_c = np.linalg.norm(img_open2.astype(np.float32) - img_closed.astype(np.float32), axis=2)
+        diff = np.minimum(d1_c, d2_c)
+        # Restrict candidate pixels strictly to the area-invariant distal tip band along world -z so high-contrast
+        # proximal forearm links/logos can never outscore the actual fingertips!
+        ay_a, ax_a = np.nonzero(fg_arm)
+        fg_tip = fg_arm
+        if len(ax_a) >= 40:
+            ap = ax_a.astype(np.float64) * d_distal[0] + ay_a.astype(np.float64) * d_distal[1]
+            p_cut_t = float(np.percentile(ap, 98.5)) - 0.15 * float(min(h, w))
+            fg_tip = np.zeros_like(fg_arm, dtype=bool)
+            sa = ap >= p_cut_t
+            fg_tip[ay_a[sa], ax_a[sa]] = True
         fg_dist = cv2.distanceTransform(fg_arm.astype(np.uint8) * 255, cv2.DIST_L2, 3)
-        score = np.where(fg_arm & (diff >= 10.0), np.sqrt(diff) * (fg_dist + 0.5), 0.0).astype(np.float32)
+        score = np.where(fg_tip & (diff >= 10.0), diff * (np.minimum(fg_dist, 3.0) + 0.5), 0.0).astype(np.float32)
         ys, xs = np.nonzero(score > 0.0)
         if len(xs) < 4:
-            # Fallback to fg_arm interior even if gripper diff is faint over matching-color background
-            score = np.where(fg_arm, fg_dist + 0.5, 0.0).astype(np.float32)
+            # Fallback to fg_tip interior even if gripper diff is faint over matching-color background
+            score = np.where(fg_tip, np.minimum(fg_dist, 3.0) + 0.5, 0.0).astype(np.float32)
             ys, xs = np.nonzero(score > 0.0)
         if len(xs) < 4:
             return None
-        proj_c = xs.astype(np.float64) * d_distal[0] + ys.astype(np.float64) * d_distal[1]
-        s_cut = float(np.percentile(proj_c, 35.0))
-        sel = proj_c >= s_cut
-        xs_c, ys_c = (xs[sel], ys[sel]) if np.sum(sel) >= 4 else (xs, ys)
+        xs_c, ys_c = xs, ys
 
         dx, dy = float(d_pred[0]), float(d_pred[1])
         score_dil = cv2.dilate(score, np.ones((11, 11), np.uint8))
@@ -616,7 +652,7 @@ def self_discover_hand_keypoints(
                 float(np.linalg.norm(d2_vec + d2_pred)),
             )
             if err_dir > 0.22 * max(float(np.linalg.norm(d2_pred)), 1.0):
-                rec2 = _find_coupled_pair(b_open.view2, b_closed.view2, fg2, d2_pred, distal2)
+                rec2 = _find_coupled_pair(b_open.view2, b_closed.view2, b_now.view2, fg2, d2_pred, distal2)
                 if rec2 is not None:
                     tips2 = rec2
         else:
@@ -626,7 +662,7 @@ def self_discover_hand_keypoints(
                 float(np.linalg.norm(d1_vec + d1_pred)),
             )
             if err_dir > 0.22 * max(float(np.linalg.norm(d1_pred)), 1.0):
-                rec1 = _find_coupled_pair(b_open.view1, b_closed.view1, fg1, d1_pred, distal1)
+                rec1 = _find_coupled_pair(b_open.view1, b_closed.view1, b_now.view1, fg1, d1_pred, distal1)
                 if rec1 is not None:
                     tips1 = rec1
 
@@ -771,6 +807,10 @@ def reanchor_open_fingertips_in_place(
     num_kpts: int = 3,
     wrist_offset_m: float = 0.065,
     config: DiscoveryConfig | None = None,
+    hint_tcp_v1: np.ndarray | None = None,
+    hint_tcp_v2: np.ndarray | None = None,
+    roi_radius_m: float = 0.095,
+    max_jaw_span_m: float = 0.12,
 ) -> tuple[np.ndarray, np.ndarray, CameraBatch, tuple[np.ndarray, np.ndarray], tuple[bool, bool]]:
     """Orientation-agnostic in-place open-jaw fingertip re-anchor (ZERO arm motion, ZERO top-down heuristic!).
 
@@ -779,6 +819,10 @@ def reanchor_open_fingertips_in_place(
     (top-down, 45-deg, 85-deg horizontal, sideways, inverted), full-RGB frame differencing +
     anti-parallel optical-flow 2-means cleanly locks onto BOTH real fingertip pads `L` and `R`
     (never leaking onto the upper arm elbow!) and anchors `W` along `+wrist_offset_m * (J_tcp @ wrist_axis_3d)`.
+
+    When `hint_tcp_v1` / `hint_tcp_v2` (from the agent's own pre-rotation tracked TCP) are provided,
+    frame differencing is restricted to a Jacobian-scaled local disk (`roi_radius_m`) around the
+    pinned TCP so minor PD recoil on the distant upper arm/shoulder cannot hijack 2-means clustering.
     """
     cfg = config or DiscoveryConfig()
     b_open = env.read_cameras()
@@ -787,14 +831,48 @@ def reanchor_open_fingertips_in_place(
     env.set_gripper("open")
     b_restored = env.read_cameras()
 
-    def _find_two_moving_pads(img_open: np.ndarray, img_closed: np.ndarray) -> tuple[np.ndarray, np.ndarray, bool]:
+    def _view_px_per_m(J_sub: np.ndarray | None) -> float:
+        if J_sub is not None and J_sub.shape == (2, 3):
+            try:
+                smax = float(np.linalg.svd(J_sub, compute_uv=False)[0])
+                if 80.0 <= smax <= 4000.0:
+                    return smax
+            except Exception:
+                pass
+        return 650.0
+
+    px_m1 = _view_px_per_m(J_tcp[0:2] if (J_tcp is not None and J_tcp.shape == (4, 3)) else None)
+    px_m2 = _view_px_per_m(J_tcp[2:4] if (J_tcp is not None and J_tcp.shape == (4, 3)) else None)
+    r1_px = float(np.clip(float(roi_radius_m) * px_m1, 52.0, 115.0))
+    r2_px = float(np.clip(float(roi_radius_m) * px_m2, 52.0, 115.0))
+    max_span1_px = float(np.clip(float(max_jaw_span_m) * px_m1, 60.0, 160.0))
+    max_span2_px = float(np.clip(float(max_jaw_span_m) * px_m2, 60.0, 160.0))
+
+    def _find_two_moving_pads(
+        img_open: np.ndarray,
+        img_closed: np.ndarray,
+        hint_tcp: np.ndarray | None,
+        roi_r_px: float,
+        max_span_px: float,
+    ) -> tuple[np.ndarray, np.ndarray, bool]:
         h_img, w_img = img_open.shape[:2]
         diff = np.linalg.norm(img_open.astype(np.float32) - img_closed.astype(np.float32), axis=2)
         diff_s = cv2.GaussianBlur(diff, (3, 3), 0)
+        if hint_tcp is not None:
+            hc = np.asarray(hint_tcp, dtype=np.float64).ravel()[:2]
+            if np.all(np.isfinite(hc)):
+                yy, xx = np.ogrid[:h_img, :w_img]
+                roi_mask = ((xx - hc[0]) ** 2 + (yy - hc[1]) ** 2) <= (roi_r_px ** 2)
+                diff_s = np.where(roi_mask, diff_s, 0.0).astype(np.float32)
+
         dmax = float(diff_s.max())
+        fallback_c = (
+            np.asarray(hint_tcp, dtype=np.float64).ravel()[:2].copy()
+            if (hint_tcp is not None and np.all(np.isfinite(hint_tcp)))
+            else np.array([0.5 * w_img, 0.5 * h_img], dtype=np.float64)
+        )
         if dmax < 14.0:
-            c = np.array([0.5 * w_img, 0.5 * h_img], dtype=np.float64)
-            return np.stack([c - [6.0, 0.0], c + [6.0, 0.0]], axis=0), np.zeros((h_img, w_img), dtype=np.uint8), False
+            return np.stack([fallback_c - [6.0, 0.0], fallback_c + [6.0, 0.0]], axis=0), np.zeros((h_img, w_img), dtype=np.uint8), False
 
         thr = max(14.0, 0.24 * dmax)
         fg = (diff_s >= thr).astype(np.uint8) * 255
@@ -804,8 +882,7 @@ def reanchor_open_fingertips_in_place(
             fg = (diff_s >= max(10.0, 0.16 * dmax)).astype(np.uint8) * 255
             ys, xs = np.nonzero(fg)
         if len(xs) < 8:
-            c = np.array([0.5 * w_img, 0.5 * h_img], dtype=np.float64)
-            return np.stack([c - [6.0, 0.0], c + [6.0, 0.0]], axis=0), fg, False
+            return np.stack([fallback_c - [6.0, 0.0], fallback_c + [6.0, 0.0]], axis=0), fg, False
 
         flow, _, _ = _forward_flow_and_corners(img_open, img_closed, cfg)
         pts = np.stack([xs, ys], axis=1).astype(np.float32)
@@ -830,13 +907,16 @@ def reanchor_open_fingertips_in_place(
             else:
                 tips.append(np.average(pts[idx], axis=0, weights=weights[idx]))
         tips_arr = np.asarray(tips, dtype=np.float64)
+        # Reject physically implausible pad splits (e.g. fingertip + upper-arm edge > max jaw span)
+        if float(np.linalg.norm(tips_arr[1] - tips_arr[0])) > max_span_px:
+            return np.stack([fallback_c - [6.0, 0.0], fallback_c + [6.0, 0.0]], axis=0), np.zeros((h_img, w_img), dtype=np.uint8), False
         # Keep deterministic ordering by (u, v) before cross-view epipolar pairing
         if (tips_arr[0, 0] > tips_arr[1, 0]) or (abs(tips_arr[0, 0] - tips_arr[1, 0]) < 1.0 and tips_arr[0, 1] > tips_arr[1, 1]):
             tips_arr = tips_arr[::-1].copy()
         return tips_arr, fg, True
 
-    p1, m1, ok1 = _find_two_moving_pads(b_open.view1, b_closed.view1)
-    p2, m2, ok2 = _find_two_moving_pads(b_open.view2, b_closed.view2)
+    p1, m1, ok1 = _find_two_moving_pads(b_open.view1, b_closed.view1, hint_tcp_v1, r1_px, max_span1_px)
+    p2, m2, ok2 = _find_two_moving_pads(b_open.view2, b_closed.view2, hint_tcp_v2, r2_px, max_span2_px)
 
     # Cross-view L/R epipolar pairing via J_tcp SVD left-nullvector (zero calibration!)
     if ok1 and ok2 and J_tcp is not None and J_tcp.shape == (4, 3):
