@@ -80,8 +80,19 @@ EPOCHS=${EPOCHS:-100}
 BATCH=${BATCH:-32}
 N=${N:-8}
 MAX_PROMPT=${MAX_PROMPT:-4096}
-# 16 turns x (512+512+256 = 576 img tok + text + up to 2048 CoT/JSON) -> 40960 budget
-MAX_RESPONSE=${MAX_RESPONSE:-40960}
+# Stateless single-turn Planner (Option 1): each Planner turn sees ONLY [system, latest 3 views + Execution history],
+# 100% matching single-turn SFT & Eval (zero 30-48 image multi-turn context drift, ~3.7x vLLM KV capacity, 24 turns safe!)
+export WIGGLE_STATELESS_PLANNER=${WIGGLE_STATELESS_PLANNER:-1}
+if [ "$WIGGLE_STATELESS_PLANNER" = "1" ]; then
+  MAX_RESPONSE=${MAX_RESPONSE:-8192}
+  export WIGGLE_MAX_TURNS=${WIGGLE_MAX_TURNS:-24}
+  LIMIT_IMAGES=${LIMIT_IMAGES:-16}
+else
+  # Legacy full multi-turn: 16 turns x (512+512+256 = 576 img tok + text + up to 2048 CoT/JSON) -> 40960 budget
+  MAX_RESPONSE=${MAX_RESPONSE:-40960}
+  export WIGGLE_MAX_TURNS=${WIGGLE_MAX_TURNS:-16}
+  LIMIT_IMAGES=${LIMIT_IMAGES:-64}
+fi
 SAVE_FREQ=${SAVE_FREQ:-5}
 MAX_ACTOR_CKPT_TO_KEEP=${MAX_ACTOR_CKPT_TO_KEEP:-2}
 export ACTOR_LR=${ACTOR_LR:-1e-6}
@@ -89,6 +100,8 @@ export ACTOR_ENTROPY_COEFF=${ACTOR_ENTROPY_COEFF:-0.0}
 export ACTOR_USE_KL_LOSS=${ACTOR_USE_KL_LOSS:-True}
 export ACTOR_KL_LOSS_COEFF=${ACTOR_KL_LOSS_COEFF:-0.002}
 export ACTOR_KL_LOSS_TYPE=${ACTOR_KL_LOSS_TYPE:-low_var_kl}
+# Unified rollout temperature shared by Planner vLLM, Joint Grounder proxy, AND Trainer IS/score-centering!
+export ROLLOUT_TEMP=${ROLLOUT_TEMP:-1.0}
 
 # Phase B.1 Joint Planner + Grounder GRPO defaults (set WIGGLE_JOINT_GROUNDER=0 for Phase A Frozen Grounder)
 # Verified default:
@@ -100,7 +113,7 @@ export WIGGLE_PURE_AIR_AVOIDANCE=${WIGGLE_PURE_AIR_AVOIDANCE:-0}
 export WIGGLE_SHAPED_SUCCESS_REWARD=${WIGGLE_SHAPED_SUCCESS_REWARD:-$WIGGLE_PURE_AIR_AVOIDANCE}
 export WIGGLE_JOINT_GROUNDER=${WIGGLE_JOINT_GROUNDER:-1}
 if [ "$WIGGLE_JOINT_GROUNDER" = "1" ]; then
-  export WIGGLE_GROUNDER_TEMPERATURE=${WIGGLE_GROUNDER_TEMPERATURE:-1.0}
+  export WIGGLE_GROUNDER_TEMPERATURE=${WIGGLE_GROUNDER_TEMPERATURE:-$ROLLOUT_TEMP}
   export START_GROUNDER=${START_GROUNDER:-0}
 else
   export WIGGLE_GROUNDER_TEMPERATURE=${WIGGLE_GROUNDER_TEMPERATURE:-0.0}
@@ -129,7 +142,6 @@ export WIGGLE_ADAPTIVE_WARMUP_GROUPS=${WIGGLE_ADAPTIVE_WARMUP_GROUPS:-2}
 export WIGGLE_ADAPTIVE_INIT_STATS=${WIGGLE_ADAPTIVE_INIT_STATS:-}
 
 # Wiggle-to-Click env parameters (100% v9.8.5b train-eval identical, real SAM 2.1 + hardware EGL on GPUs 4-7)
-export WIGGLE_MAX_TURNS=${WIGGLE_MAX_TURNS:-16}
 # NEVER lower below 8192 (Thinking CoT + JSON action requires full 8192 headroom)
 export WIGGLE_MAX_TURN_TOKENS=${WIGGLE_MAX_TURN_TOKENS:-8192}
 export WIGGLE_RENDER_SIZE=${WIGGLE_RENDER_SIZE:-512}
@@ -173,7 +185,6 @@ MAX_MODEL_LEN=$((MAX_PROMPT + MAX_RESPONSE))
 # shellcheck source=./qwen3_5_9b.sh
 source "$SCRIPT_DIR/qwen3_5_9b.sh"
 
-LIMIT_IMAGES=${LIMIT_IMAGES:-64}
 VERL_SRC=$ROOT/3rdparty/verl/src
 RUN_DIR=$(readlink -m "$RUN")
 PEAR_LOG_DIR=$RUN_DIR/sim
@@ -241,6 +252,7 @@ ROLLOUT_ARGS=(
   actor_rollout_ref.rollout.nnodes="$ROLLOUT_NNODES"
   actor_rollout_ref.rollout.n_gpus_per_node="$ROLLOUT_GPUS_PER_NODE"
   actor_rollout_ref.rollout.n="$N"
+  actor_rollout_ref.rollout.temperature="$ROLLOUT_TEMP"
   actor_rollout_ref.rollout.max_model_len="$MAX_MODEL_LEN"
   +actor_rollout_ref.rollout.limit_images="$LIMIT_IMAGES"
   actor_rollout_ref.rollout.multi_turn.tool_config_path="$TOOL_CONFIG"
@@ -315,6 +327,7 @@ RAY_ARGS=(
   "$ENV_VAR.WIGGLE_PURE_AIR_AVOIDANCE='$WIGGLE_PURE_AIR_AVOIDANCE'"
   "$ENV_VAR.WIGGLE_SHAPED_SUCCESS_REWARD='$WIGGLE_SHAPED_SUCCESS_REWARD'"
   "$ENV_VAR.WIGGLE_JOINT_GROUNDER='$WIGGLE_JOINT_GROUNDER'"
+  "$ENV_VAR.WIGGLE_STATELESS_PLANNER='$WIGGLE_STATELESS_PLANNER'"
   "$ENV_VAR.WIGGLE_GROUNDER_ADV_SCALE='$WIGGLE_GROUNDER_ADV_SCALE'"
   "$ENV_VAR.WIGGLE_MAX_GROUNDER_SUBTRAJS='$WIGGLE_MAX_GROUNDER_SUBTRAJS'"
   "$ENV_VAR.WIGGLE_DISABLE_EPIPOLAR_OVERLAY='$WIGGLE_DISABLE_EPIPOLAR_OVERLAY'"
@@ -370,7 +383,7 @@ export VERL_USE_EXTERNAL_MODULES=$EXTERNAL_MODULES
 export PYTHONPATH=$ROOT/pear/utils/sitecustomize:$ROOT:$VERL_SRC:$WIGGLE2CLICK_ROOT${PYTHONPATH:+:$PYTHONPATH}
 
 echo "[run_8xb300] Launching Wiggle-to-Click x PEAR on 8xB300 profile ($GPU)" | tee -a "$RUN_DIR/train.log"
-echo "[run_8xb300]   hybrid=${HYBRID_ENGINE} joint_grounder=${WIGGLE_JOINT_GROUNDER} batch=${BATCH} n=${N} lr=${ACTOR_LR} session_cap=${WIGGLE_SESSION_CAP} sam2_gpus=${WIGGLE_SAM2_GPUS}" | tee -a "$RUN_DIR/train.log"
+echo "[run_8xb300]   hybrid=${HYBRID_ENGINE} joint_grounder=${WIGGLE_JOINT_GROUNDER} stateless_planner=${WIGGLE_STATELESS_PLANNER} pure_air=${WIGGLE_PURE_AIR_AVOIDANCE} max_turns=${WIGGLE_MAX_TURNS} temp=${ROLLOUT_TEMP}/${WIGGLE_GROUNDER_TEMPERATURE} batch=${BATCH} n=${N} lr=${ACTOR_LR} session_cap=${WIGGLE_SESSION_CAP} sam2_gpus=${WIGGLE_SAM2_GPUS}" | tee -a "$RUN_DIR/train.log"
 
 bash "$ROOT/3rdparty/verl/scripts/checkout_verl.sh" --check | tee -a "$RUN_DIR/train.log"
 

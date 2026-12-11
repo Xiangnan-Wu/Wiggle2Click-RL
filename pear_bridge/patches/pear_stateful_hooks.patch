@@ -1,25 +1,40 @@
 diff --git a/pear/agent_loop/agent_loop.py b/pear/agent_loop/agent_loop.py
-index eef623b..c3f917b 100644
+index eef623b..b9d8e21 100644
 --- a/pear/agent_loop/agent_loop.py
 +++ b/pear/agent_loop/agent_loop.py
-@@ -6,6 +6,7 @@ import time
+@@ -5,14 +5,17 @@ import os
+ import time
  from typing import Any
  
++import numpy as np
++
  from pear.agent_loop.episode import EndReason, Episode
 +from pear.agent_loop.grounder_proxy import JointGrounderProxy, _env_flag
  from pear.agent_loop.protocol import InvalidAction
  from pear.agent_loop.tool_parser import NoToolCall
  from pear.monitor.progress_tracker import ProgressTracker
-@@ -37,6 +38,8 @@ class PearAgentLoop(ToolAgentLoop):
+ from pear.sim.env import EpisodeLost
+ from pear.utils.file_utils import append_line
+ from pear.utils.logging_utils import get_logger
+-from verl.experimental.agent_loop.agent_loop import AgentLoopOutput
++from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics, AgentLoopOutput
+ from verl.experimental.agent_loop.tool_agent_loop import AgentData, AgentState, ToolAgentLoop
+ from verl.utils.profiler import simple_timer
+ 
+@@ -37,6 +40,12 @@ class PearAgentLoop(ToolAgentLoop):
          self.response_budget: int | None = None  # the trajectory's response tokens (run): its tool's, else the run's
          self.episode: Episode | None = None  # created when a run of the trajectory starts (run)
          self.end_reason: EndReason | None = None  # how the episode ended, once it has
 +        self._joint_grounder_enabled: bool = _env_flag("WIGGLE_JOINT_GROUNDER", False)
++        self._stateless_planner_enabled: bool = _env_flag("WIGGLE_STATELESS_PLANNER", False)
 +        self._grounder_proxy: JointGrounderProxy | None = None
++        self._system_prompt: str = ""
++        self._base_request_id: str = ""
++        self._planner_turn_outputs: list[AgentLoopOutput] = []
  
      async def run(self, sampling_params: dict[str, Any], **kwargs) -> AgentLoopOutput:
          # the row's tool (EpisodeDataset), the only one verl's run then parses the answers for
-@@ -47,12 +50,25 @@ class PearAgentLoop(ToolAgentLoop):
+@@ -47,12 +56,28 @@ class PearAgentLoop(ToolAgentLoop):
          # each run of the trajectory is an episode of its own, from the row's env args (EpisodeDataset), which the
          # tool closes however the run ends; a run whose episode was lost (a stateful one) cannot go on: the
          # trajectory starts over in a new episode, the lost run discarded
@@ -29,11 +44,14 @@ index eef623b..c3f917b 100644
 +            )
 +
 +        grounder_outputs: list[AgentLoopOutput] = []
-+        record_grounder = bool(sampling_params.get("topk_log_probs", 0) > 0 or not self.rollout_config.topk_log_probs)
++        record_subtrajs = bool(sampling_params.get("topk_log_probs", 0) > 0 or not self.rollout_config.topk_log_probs)
          for restart in range(self.MAX_RESTARTS + 1):
              self.episode, self.end_reason = Episode(json.loads(kwargs["extra_info"]["env"])), None
++            self._system_prompt = ""
++            self._base_request_id = ""
++            self._planner_turn_outputs = []
 +            if self._grounder_proxy is not None:
-+                self._grounder_proxy.register_episode(self.episode.uid, record=record_grounder)
++                self._grounder_proxy.register_episode(self.episode.uid, record=record_subtrajs)
              try:
                  output = await super().run(sampling_params, **kwargs)
 +                if self._grounder_proxy is not None:
@@ -45,7 +63,7 @@ index eef623b..c3f917b 100644
                  if restart == self.MAX_RESTARTS:
                      raise
                  logger.warning(
-@@ -62,6 +78,10 @@ class PearAgentLoop(ToolAgentLoop):
+@@ -62,6 +87,10 @@ class PearAgentLoop(ToolAgentLoop):
                      restart + 1,
                      exc,
                  )
@@ -56,34 +74,61 @@ index eef623b..c3f917b 100644
              finally:
                  await self.tool.close(self.episode)
  
-@@ -90,9 +110,16 @@ class PearAgentLoop(ToolAgentLoop):
+@@ -90,9 +119,27 @@ class PearAgentLoop(ToolAgentLoop):
              "uid": kwargs["uid"],
              "step": int(kwargs["global_steps"]),
          }
++        if self._joint_grounder_enabled or self._stateless_planner_enabled:
++            output.extra_fields["role"] = "planner"
 +        if self._joint_grounder_enabled:
 +            record["grounder_subtrajs"] = len(grounder_outputs)
-+            output.extra_fields["role"] = "planner"
++        if self._stateless_planner_enabled:
++            output.extra_fields["planner_turn"] = len(self._planner_turn_outputs) + 1
++            record["planner_subtrajs"] = len(self._planner_turn_outputs) + 1
          logger.warning("EPISODE_END %s", record)
          ProgressTracker.report_trajectory(record)
  
-+        if self._joint_grounder_enabled and grounder_outputs:
-+            # Grounder sub-trajectories come BEFORE planner output so verl's final_output = outputs[-1]
-+            # and compute_advantage_for_multi_trajectories use planner's session reward & broadcast to all!
-+            return [*grounder_outputs, output]
++        sub_outputs: list[AgentLoopOutput] = []
++        if record_subtrajs:
++            if self._joint_grounder_enabled and grounder_outputs:
++                sub_outputs.extend(grounder_outputs)
++            if self._stateless_planner_enabled and self._planner_turn_outputs:
++                sub_outputs.extend(self._planner_turn_outputs)
++        if sub_outputs:
++            # Grounder & earlier stateless Planner turns come BEFORE the final Planner turn so verl's
++            # final_output = outputs[-1] and compute_advantage_for_multi_trajectories broadcast exact
++            # episode GRPO advantage to every Planner turn and Grounder sub-trajectory!
++            return [*sub_outputs, output]
          return output
  
      async def _handle_pending_state(self, agent_data: AgentData, sampling_params: dict[str, Any]) -> AgentState:
-@@ -128,6 +155,9 @@ class PearAgentLoop(ToolAgentLoop):
+@@ -105,10 +152,12 @@ class PearAgentLoop(ToolAgentLoop):
+         # the initial observation: the task instruction and the first frames
+         content, result = await self.tool.open(self.episode)
+ 
++        self._system_prompt = self.tool.system_prompt(result)
++        self._base_request_id = str(agent_data.request_id)
+         agent_data.image_data = []
+         self._add_messages(
+             agent_data,
+-            {"role": "system", "content": self.tool.system_prompt(result)},
++            {"role": "system", "content": self._system_prompt},
+             {"role": "user", "content": content},
+         )
+ 
+@@ -128,6 +177,11 @@ class PearAgentLoop(ToolAgentLoop):
          # generated, 0 for injected); _resume_generating left room in it, so the turn gets at least one token. A turn
          # may use all of the episode's remaining budget: there is no cap per turn
          max_tokens = self.response_budget - len(agent_data.response_mask)
 +        max_turn_tokens = self.tool.config.get("max_turn_tokens")
 +        if max_turn_tokens is not None:
 +            max_tokens = min(max_tokens, int(max_turn_tokens))
++        if self._stateless_planner_enabled:
++            max_tokens = min(max_tokens, int(self.response_length))
          await super()._handle_generating_state(
              agent_data, {**sampling_params, "max_tokens": max_tokens}, ignore_termination
          )
-@@ -156,6 +186,10 @@ class PearAgentLoop(ToolAgentLoop):
+@@ -156,6 +210,10 @@ class PearAgentLoop(ToolAgentLoop):
      async def _handle_processing_tools_state(self, agent_data: AgentData) -> AgentState:
          with simple_timer("tool_calls", agent_data.metrics):
              action = json.loads(agent_data.tool_calls[0].arguments)
@@ -94,6 +139,109 @@ index eef623b..c3f917b 100644
              try:
                  content, result = await self.tool.step(self.episode, action)
              except InvalidAction as exc:  # the block is not a valid action: the tool's reason
+@@ -195,9 +253,100 @@ class PearAgentLoop(ToolAgentLoop):
+         except Exception as exc:
+             logger.warning("turn log failed: %r", exc)
+ 
++    def _snapshot_stateless_turn(self, agent_data: AgentData) -> AgentLoopOutput | None:
++        """Snapshot the just-completed single Planner turn as an independent AgentLoopOutput."""
++        n_resp = len(agent_data.response_mask)
++        if n_resp <= 0 or n_resp > len(agent_data.prompt_ids):
++            return None
++        turn_resp_ids = list(agent_data.prompt_ids[-n_resp:])[: self.response_length]
++        turn_prompt_ids = list(agent_data.prompt_ids[: len(agent_data.prompt_ids) - n_resp])
++        turn_mask = list(agent_data.response_mask)[: self.response_length]
++        turn_logprobs = (
++            list(agent_data.response_logprobs)[: self.response_length] if agent_data.response_logprobs else None
++        )
++        multi_modal_data: dict[str, Any] = {}
++        if agent_data.image_data is not None:
++            multi_modal_data["images"] = list(agent_data.image_data)
++        if agent_data.video_data:
++            multi_modal_data["videos"] = list(agent_data.video_data)
++        if agent_data.audio_data:
++            multi_modal_data["audios"] = list(agent_data.audio_data)
++        turn_extra = dict(agent_data.extra_fields)
++        gs = turn_extra.get("global_steps")
++        if gs is not None:
++            turn_extra.setdefault("min_global_steps", gs)
++            turn_extra.setdefault("max_global_steps", gs)
++        turn_extra["role"] = "planner"
++        turn_extra["planner_turn"] = len(self._planner_turn_outputs) + 1
++        turn_extra["turn_scores"] = []
++        turn_extra["tool_rewards"] = []
++        if agent_data.response_topk_ids is not None:
++            if len(agent_data.response_topk_ids) != n_resp:
++                raise RuntimeError(
++                    f"{len(agent_data.response_topk_ids)} sampler top-k heads for {n_resp} response tokens"
++                )
++            turn_extra["response_topk_ids"] = agent_data.response_topk_ids[: self.response_length].copy()
++            turn_extra["response_topk_log_probs"] = agent_data.response_topk_log_probs[: self.response_length].copy()
++        return AgentLoopOutput(
++            prompt_ids=turn_prompt_ids,
++            response_ids=turn_resp_ids,
++            response_mask=turn_mask,
++            multi_modal_data=multi_modal_data,
++            mm_processor_kwargs=agent_data.mm_processor_kwargs,
++            mm_processor_output=agent_data.mm_processor_output,
++            response_logprobs=turn_logprobs,
++            num_turns=2,
++            metrics=AgentLoopMetrics(),
++            routed_experts=(
++                agent_data.routed_experts[: len(turn_prompt_ids) + len(turn_resp_ids)]
++                if agent_data.routed_experts is not None
++                else None
++            ),
++            extra_fields=turn_extra,
++        )
++
+     async def _resume_generating(self, agent_data: AgentData, message: dict) -> AgentState:
+-        """Returns to GENERATING with one more user message (tokenized incrementally, mask 0), or ends the episode when
+-        the message does not fit the budget, keeping nothing of it."""
++        """Returns to GENERATING with one more user message (tokenized incrementally, mask 0), or in stateless
++        single-turn Planner mode snapshots the finished turn and resets to a clean [system, latest_user] prompt."""
++        if self._stateless_planner_enabled:
++            snap = self._snapshot_stateless_turn(agent_data)
++            if snap is not None:
++                self._planner_turn_outputs.append(snap)
++            next_turn_num = len(self._planner_turn_outputs) + 1
++            agent_data.messages = []
++            agent_data.image_data = []
++            agent_data.video_data = []
++            agent_data.audio_data = None
++            self._add_messages(
++                agent_data,
++                {"role": "system", "content": self._system_prompt},
++                message,
++            )
++            mm_inputs: dict[str, Any] = {}
++            prompt_ids = await self.ct_build_initial_tokens(
++                agent_data.messages,
++                tools=[],
++                images=agent_data.image_data,
++                videos=agent_data.video_data,
++                audios=agent_data.audio_data,
++                mm_inputs_out=mm_inputs,
++            )
++            agent_data.prompt_ids = prompt_ids
++            agent_data.mm_processor_output = self.build_sglang_video_payload(agent_data.video_data, mm_inputs)
++            agent_data.response_ids = []
++            agent_data.response_mask = []
++            agent_data.response_logprobs = []
++            if agent_data.response_topk_ids is not None:
++                topk = int(agent_data.response_topk_ids.shape[1])
++                agent_data.response_topk_ids = np.zeros((0, topk), dtype=np.int32)
++                agent_data.response_topk_log_probs = np.zeros((0, topk), dtype=np.float32)
++            agent_data.extra_fields = {}
++            agent_data.tool_calls = []
++            agent_data.routed_experts = None
++            agent_data.request_id = f"{self._base_request_id}_t{next_turn_num}"
++            agent_data.user_turns += 1
++            return AgentState.GENERATING
++
+         merge_result, response_mask, response_logprobs = await self.ct_merge_context_msg(
+             agent_data.messages,
+             agent_data.messages + [message],
 diff --git a/pear/agent_loop/tool_parser.py b/pear/agent_loop/tool_parser.py
 index f7c7ffa..351a038 100644
 --- a/pear/agent_loop/tool_parser.py
@@ -714,7 +862,7 @@ index 02f7323..48434f7 100644
 +
          return metrics
 diff --git a/pear/trainer/trainer.py b/pear/trainer/trainer.py
-index 3eef66a..31b3504 100644
+index 3eef66a..485ef4d 100644
 --- a/pear/trainer/trainer.py
 +++ b/pear/trainer/trainer.py
 @@ -1,15 +1,24 @@
@@ -833,13 +981,14 @@ index 3eef66a..31b3504 100644
      @staticmethod
      def _take_tool_room(
          free_sessions_by_tool: dict[str, int], tool_selection: list[str] | None, session_n: int
-@@ -136,6 +202,31 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
+@@ -136,6 +202,34 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
          super().__init__(config)
          # restored in-flight prompt groups the refill sends first, under the session cap
          self._reissue_queue: list[RestoredGroup] = []
 +        self._adaptive_rng = random.Random(time.time_ns())
 +        self._adaptive_startup_offset_done = False
 +        self._joint_grounder_enabled = _env_flag("WIGGLE_JOINT_GROUNDER", False)
++        self._stateless_planner_enabled = _env_flag("WIGGLE_STATELESS_PLANNER", False)
 +        self._grounder_adv_scale = float(os.environ.get("WIGGLE_GROUNDER_ADV_SCALE", "1.5") or "1.5")
 +        self._grounder_epi_gating = _env_flag("WIGGLE_GROUNDER_EPI_GATING", True)
 +        self._grounder_neg_consistent_scale = float(
@@ -851,9 +1000,11 @@ index 3eef66a..31b3504 100644
 +        # Cap net-positive Grounder advantage mean to prevent shared-model entropy collapse / Planner CoT loops (XIA-41).
 +        # Default 0.0 keeps batch-mean Grounder advantage zero-centered; set < 0 to disable.
 +        self._grounder_adv_mean_cap = float(os.environ.get("WIGGLE_GROUNDER_ADV_MEAN_CAP", "0.0") or "0.0")
-+        if self._joint_grounder_enabled:
++        if self._joint_grounder_enabled or self._stateless_planner_enabled:
 +            logger.info(
-+                "Phase B.1 Joint Planner+Grounder GRPO enabled (adv_scale=%.2f, epi_gating=%s, neg_consistent_scale=%.2f, epi_penalty=%.2f, parse_penalty=%.2f, tau=%.2f, adv_mean_cap=%.2f)",
++                "Multi-subtrajectory GRPO enabled (joint_grounder=%s, stateless_planner=%s, adv_scale=%.2f, epi_gating=%s, neg_consistent_scale=%.2f, epi_penalty=%.2f, parse_penalty=%.2f, tau=%.2f, adv_mean_cap=%.2f)",
++                self._joint_grounder_enabled,
++                self._stateless_planner_enabled,
 +                self._grounder_adv_scale,
 +                self._grounder_epi_gating,
 +                self._grounder_neg_consistent_scale,
@@ -865,7 +1016,7 @@ index 3eef66a..31b3504 100644
  
      def _setup(self) -> None:
          # next to hybrid replicas the standalone ranks follow theirs, which the training worker group sets
-@@ -248,6 +339,73 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
+@@ -248,6 +342,73 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
          if self.replay_buffer.max_inflight_sessions is None:
              super()._add_batch_to_generate()
  
@@ -939,7 +1090,7 @@ index 3eef66a..31b3504 100644
      def _add_prompts_to_generate(self, num_prompts: int, free_sessions_by_tool: dict[str, int] | None = None) -> int:
          """Fill the room of num_prompts groups' sessions, the queued restored groups' sessions before fresh prompts; a
          group whose row selects a tool without room for its sessions (free_sessions_by_tool, by tool) stays out."""
-@@ -275,8 +433,20 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
+@@ -275,8 +436,20 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
          if free_session_n < rollout_n:
              return len(reissue_groups)
  
@@ -961,19 +1112,19 @@ index 3eef66a..31b3504 100644
              return len(reissue_groups) + self._submit_batch_to_rollout(batch)
  
          # fresh prompts one at a time (an async dataloader fetches single prompts): one whose tool has no room is
-@@ -311,3 +481,280 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
+@@ -311,3 +484,283 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
              tags = [{"is_prompt": True, "status": "pending", "global_steps": dispatch_step} for _ in uids]
              tq.kv_batch_put(keys=uids, partition_id=partition_id, tags=tags)
              self.agent_loop_manager.generate_sequences(batch)
 +
 +    def _get_required_batch_multiple(self, dp_size: int) -> int:
-+        if self._joint_grounder_enabled and not self.use_critic:
++        if (self._joint_grounder_enabled or getattr(self, "_stateless_planner_enabled", False)) and not self.use_critic:
 +            return dp_size
 +        return super()._get_required_batch_multiple(dp_size)
 +
 +    def _compute_advantage(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
 +        batch = super()._compute_advantage(batch, metrics)
-+        if not self._joint_grounder_enabled:
++        if not (self._joint_grounder_enabled or getattr(self, "_stateless_planner_enabled", False)):
 +            return batch
 +
 +        # Identify planner (highest index per {uid}_{session_id}) vs grounder sub-trajectories
@@ -994,9 +1145,7 @@ index 3eef66a..31b3504 100644
 +                parsed_rows.append((False, key, 0))
 +                max_idx_by_session[key] = 0
 +
-+        select_cols = ["advantages", "returns", "response_mask"]
-+        if self._grounder_epi_gating:
-+            select_cols.append("extra_fields")
++        select_cols = ["advantages", "returns", "response_mask", "extra_fields"]
 +        data = tq.kv_batch_get(
 +            keys=batch.keys, partition_id=batch.partition_id, select_fields=select_cols
 +        )
@@ -1035,17 +1184,22 @@ index 3eef66a..31b3504 100644
 +            tok_n = int(masks[i].sum().item())
 +            ep_adv = float((adv_i * mask_f).sum().item()) / max(1.0, float(tok_n))
 +
-+            if idx < max_idx_by_session[sess]:
++            ef: dict[str, Any] = {}
++            if extra_fields_col is not None:
++                raw_ef = extra_fields_col[i]
++                raw_ef = getattr(raw_ef, "data", raw_ef)
++                if isinstance(raw_ef, dict):
++                    ef = raw_ef
++            role = ef.get("role")
++            is_grounder = self._joint_grounder_enabled and (
++                role == "grounder" or (role is None and idx < max_idx_by_session[sess])
++            )
++
++            if is_grounder:
 +                grounder_subtrajs += 1
 +                grounder_tokens += tok_n
 +
 +                if self._grounder_epi_gating:
-+                    ef: dict[str, Any] = {}
-+                    if extra_fields_col is not None:
-+                        raw_ef = extra_fields_col[i]
-+                        raw_ef = getattr(raw_ef, "data", raw_ef)
-+                        if isinstance(raw_ef, dict):
-+                            ef = raw_ef
 +
 +                    parse_ok_raw = ef.get("parse_ok")
 +                    parse_ok = True if parse_ok_raw is None else bool(parse_ok_raw)
@@ -1198,7 +1352,7 @@ index 3eef66a..31b3504 100644
 +        return batch
 +
 +    def _update_actor(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
-+        if not self._joint_grounder_enabled:
++        if not (self._joint_grounder_enabled or getattr(self, "_stateless_planner_enabled", False)):
 +            return super()._update_actor(batch, metrics)
 +
 +        # Run ALL planner + grounder sub-trajectories in ONE exact joint FSDP2 gradient step
@@ -1244,7 +1398,7 @@ index 3eef66a..31b3504 100644
 +        return batch
 diff --git a/pear/agent_loop/grounder_proxy.py b/pear/agent_loop/grounder_proxy.py
 new file mode 100644
-index 0000000..7d7d8c5
+index 0000000..3461e17
 --- /dev/null
 +++ b/pear/agent_loop/grounder_proxy.py
 @@ -0,0 +1,474 @@

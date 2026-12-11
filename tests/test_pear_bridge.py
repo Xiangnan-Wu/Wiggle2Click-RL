@@ -558,10 +558,14 @@ def test_pear_bridge_shell_scripts_syntax_and_patch_format():
     assert "ROLLOUT_GPU_MEM_UTIL:-0.50" in b300_run_txt
     assert "WIGGLE_MAX_TURN_TOKENS:-8192" in b300_run_txt
     assert "WIGGLE_JOINT_GROUNDER:-1" in b300_run_txt
+    assert "WIGGLE_STATELESS_PLANNER:-1" in b300_run_txt
+    assert "WIGGLE_MAX_TURNS:-24" in b300_run_txt
     assert "WIGGLE_PURE_AIR_AVOIDANCE:-0" in b300_run_txt
     assert "WIGGLE_GROUNDER_EPI_GATING:-1" in b300_run_txt
     assert "WIGGLE_GROUNDER_FORMAT:-hybrid" in b300_run_txt
-    assert "WIGGLE_GROUNDER_TEMPERATURE:-1.0" in b300_run_txt
+    assert "ROLLOUT_TEMP:-1.0" in b300_run_txt
+    assert "WIGGLE_GROUNDER_TEMPERATURE:-$ROLLOUT_TEMP" in b300_run_txt
+    assert 'actor_rollout_ref.rollout.temperature="$ROLLOUT_TEMP"' in b300_run_txt
     assert "WIGGLE_GROUNDER_EPI_PENALTY:-0.65" in b300_run_txt
     assert "WIGGLE_GROUNDER_PARSE_PENALTY:-1.0" in b300_run_txt
     assert "WIGGLE_GROUNDER_ADV_SCALE:-2.5" in b300_run_txt
@@ -977,6 +981,7 @@ def test_grounder_parse_validation_and_has_epi_false_loophole_closed():
     import re as _re
     import types as _types
     from types import SimpleNamespace
+    from types import SimpleNamespace
 
     root = Path(__file__).resolve().parents[1]
     patch_txt = (root / "pear_bridge/patches/pear_stateful_hooks.patch").read_text()
@@ -1214,6 +1219,9 @@ def test_unified_sft_then_rl_8xb300_script_wiring():
     assert "libero_4suite_all.json" in text
     assert "WIGGLE_PURE_AIR_AVOIDANCE=${WIGGLE_PURE_AIR_AVOIDANCE:-1}" in text
     assert "WIGGLE_SHAPED_SUCCESS_REWARD=${WIGGLE_SHAPED_SUCCESS_REWARD:-1}" in text
+    assert "WIGGLE_STATELESS_PLANNER=${WIGGLE_STATELESS_PLANNER:-1}" in text
+    assert "WIGGLE_MAX_TURNS=${WIGGLE_MAX_TURNS:-24}" in text
+    assert "ROLLOUT_TEMP=${ROLLOUT_TEMP:-1.0}" in text
     assert "RL_ACTOR_ENTROPY_COEFF=${RL_ACTOR_ENTROPY_COEFF:-0.0}" in text
     assert "RL_ACTOR_USE_KL_LOSS=${RL_ACTOR_USE_KL_LOSS:-True}" in text
     assert "RL_ACTOR_KL_LOSS_COEFF=${RL_ACTOR_KL_LOSS_COEFF:-0.002}" in text
@@ -1225,4 +1233,145 @@ def test_unified_sft_then_rl_8xb300_script_wiring():
     doc_txt = handoff_doc.read_text(encoding="utf-8")
     for tok in ("epoch_0.5", "epoch_1.0", "epoch_1.5", "epoch_2.0", "300", "run_sft_then_rl_8xb300.sh", "parse_fail_rate"):
         assert tok in doc_txt
+
+
+def test_stateless_planner_patch_hooks_and_role_routing():
+    """Verify Option 1 (WIGGLE_STATELESS_PLANNER=1) patch hooks keep Planner turns single-turn,
+    guard validation against multi-output double-counting, and execute patched _compute_advantage
+    to prove earlier stateless Planner turns keep raw GRPO advantage untouched."""
+    import logging as _logging
+    import re as _re
+    import types as _types
+    from types import SimpleNamespace
+
+    root = Path(__file__).resolve().parents[1]
+    patch_txt = (root / "pear_bridge/patches/pear_stateful_hooks.patch").read_text()
+
+    # 1. AgentLoop stateless single-turn hooks
+    assert "WIGGLE_STATELESS_PLANNER" in patch_txt
+    assert "def _snapshot_stateless_turn(" in patch_txt
+    assert "self._planner_turn_outputs" in patch_txt
+    assert 'record["planner_subtrajs"]' in patch_txt
+    assert "np.zeros((0, topk), dtype=np.int32)" in patch_txt
+    assert "if record_subtrajs:" in patch_txt
+    assert "return [*sub_outputs, output]" in patch_txt
+
+    # 2. PearTrainer role-based classification alongside 57f2741 4-quadrant parse_ok gating
+    assert 'getattr(self, "_stateless_planner_enabled", False)' in patch_txt
+    assert 'select_cols = ["advantages", "returns", "response_mask", "extra_fields"]' in patch_txt
+    assert 'role == "grounder" or (role is None and idx < max_idx_by_session[sess])' in patch_txt
+    assert "parse_ok = True if parse_ok_raw is None else bool(parse_ok_raw)" in patch_txt
+
+    # 3. Execute ACTUAL patched _compute_advantage with 2 Grounder subtrajs + 3 Stateless Planner turns in ONE session!
+    m = _re.search(
+        r"(\+    def _compute_advantage\(self, batch: KVBatchMeta, metrics: dict\) -> KVBatchMeta:.*?)\n\+    def _update_actor\(",
+        patch_txt,
+        flags=_re.DOTALL,
+    )
+    assert m is not None
+    tr_method_src = "\n".join(ln[1:] for ln in m.group(1).splitlines() if ln.startswith("+"))
+
+    class _FakeTensor:
+        def __init__(self, arr):
+            self.arr = np.asarray(arr, dtype=np.float64)
+            self.dtype = "float64"
+            self.device = "cpu"
+
+        def to(self, **kw):
+            return self
+
+        def sum(self):
+            return SimpleNamespace(item=lambda: float(self.arr.sum()))
+
+        def clone(self):
+            return _FakeTensor(self.arr.copy())
+
+        def __mul__(self, other):
+            return _FakeTensor(self.arr * (other.arr if isinstance(other, _FakeTensor) else float(other)))
+
+        __rmul__ = __mul__
+
+    stored_put: dict[str, float] = {}
+
+    class _FakeTQ:
+        def __init__(self, tbl):
+            self.table = tbl
+
+        def kv_batch_get(self, keys, partition_id, select_fields):
+            return {f: [self.table[k][f] for k in keys] for f in select_fields}
+
+        def kv_batch_put(self, keys, partition_id, fields):
+            for k, adv in zip(keys, fields["advantages"]):
+                stored_put[k] = float(adv.arr.mean())
+
+    class _FakeTD(dict):
+        def __init__(self, data, batch_size=None):
+            super().__init__(data)
+
+    fake_torch = _types.ModuleType("torch")
+    fake_torch.nested = SimpleNamespace(as_nested_tensor=lambda xs, layout=None: list(xs))  # type: ignore[attr-defined]
+    fake_torch.jagged = "jagged"  # type: ignore[attr-defined]
+
+    def _row(adv_val: float, n_tok: int, ef: dict[str, Any]):
+        return {
+            "advantages": _FakeTensor(np.full(n_tok, adv_val)),
+            "returns": _FakeTensor(np.full(n_tok, adv_val)),
+            "response_mask": _FakeTensor(np.ones(n_tok)),
+            "extra_fields": ef,
+        }
+
+    # Session u1_s1: 2 grounders (idx 0,1) + 3 stateless planner turns (idx 2,3,4)!
+    table = {
+        "u1_s1_0": _row(+1.0, 20, {"role": "grounder", "parse_ok": True, "epipolar_residual": 0.05, "epipolar_consistent": True, "tau_epi": 0.22}),
+        "u1_s1_1": _row(+1.0, 20, {"role": "grounder", "parse_ok": False}),
+        "u1_s1_2": _row(+1.0, 120, {"role": "planner", "planner_turn": 1}),
+        "u1_s1_3": _row(+1.0, 130, {"role": "planner", "planner_turn": 2}),
+        "u1_s1_4": _row(+1.0, 140, {"role": "planner", "planner_turn": 3}),
+    }
+
+    class _BaseTrainer:
+        def _compute_advantage(self, batch, metrics):
+            return batch
+
+    tr_ns: dict[str, Any] = {
+        "Any": Any,
+        "KVBatchMeta": Any,
+        "TensorDict": _FakeTD,
+        "tq": _FakeTQ(table),
+        "logger": _logging.getLogger("test_stateless_trainer"),
+        "_BaseTrainer": _BaseTrainer,
+    }
+    exec("class _PatchedTrainer(_BaseTrainer):\n" + tr_method_src + "\n", tr_ns)
+
+    trainer = tr_ns["_PatchedTrainer"]()
+    trainer._joint_grounder_enabled = True
+    trainer._stateless_planner_enabled = True
+    trainer._grounder_adv_scale = 2.5
+    trainer._grounder_epi_gating = True
+    trainer._grounder_neg_consistent_scale = 0.05
+    trainer._grounder_epi_penalty = 0.65
+    trainer._grounder_parse_penalty = 1.0
+    trainer._grounder_epi_tau = 0.22
+    trainer._grounder_adv_mean_cap = 0.0
+
+    batch_meta = SimpleNamespace(keys=list(table.keys()), tags=[{} for _ in table], partition_id="train")
+    metrics: dict[str, float] = {}
+    orig_torch = sys.modules.get("torch")
+    sys.modules["torch"] = fake_torch
+    try:
+        trainer._compute_advantage(batch_meta, metrics)
+    finally:
+        if orig_torch is None:
+            sys.modules.pop("torch", None)
+        else:
+            sys.modules["torch"] = orig_torch
+
+    # ONLY the 2 grounder subtrajs are modified; ALL 3 stateless Planner turns (idx 2, 3, 4) are untouched!
+    assert set(stored_put.keys()) == {"u1_s1_0", "u1_s1_1"}
+    assert stored_put["u1_s1_1"] == pytest.approx(-1.0)
+    assert metrics["training/joint_grounder/planner_trajs"] == 3.0
+    assert metrics["training/joint_grounder/planner_tokens"] == 390.0
+    assert metrics["training/joint_grounder/grounder_subtrajs"] == 2.0
+
+
 
