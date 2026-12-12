@@ -7,7 +7,7 @@
 #   - GPUs 4-7 (4 GPUs): 4x Always-On Standalone TP=1 vLLM Rollout (0.62 util ~= 178 GB/GPU)
 #                        + 64x Warm SAM 2.1 Hiera-Large + Hardware MuJoCo EGL Workers (16/GPU ~= 56 GB/GPU)
 #   - Default RL Mode:   Phase B.1 Joint Planner + Grounder GRPO (WIGGLE_JOINT_GROUNDER=1, T=1.0, adv_scale=2.5)
-#                        with Online Adaptive Difficulty Sampling (floor=0.15), BATCH=32, N=8, LR=2e-6, KL=0.002.
+#                        with uniform task sampling (WIGGLE_ADAPTIVE_SAMPLING=0; DAPO filter_groups on), BATCH=32, N=8, LR=2e-6, KL=0.002.
 #   - Optional Modes:
 #       * Phase A (Frozen Grounder):  WIGGLE_JOINT_GROUNDER=0 WIGGLE_GROUNDER_TEMPERATURE=0.0 START_GROUNDER=1
 #       * Pure Separate-Async (4+4):  HYBRID_ENGINE=0
@@ -132,8 +132,9 @@ export WIGGLE_GROUNDER_ADV_MEAN_CAP=${WIGGLE_GROUNDER_ADV_MEAN_CAP:-0.0}
 export WIGGLE_GROUNDER_URL=${WIGGLE_GROUNDER_URL:-http://127.0.0.1:18100/v1}
 export WIGGLE_GROUNDER_MODEL=${WIGGLE_GROUNDER_MODEL:-qwen35-9b}
 
-# Online Adaptive Difficulty Sampling (Beta-shaped focus on learnable tasks + 0.15 floor to prevent forgetting)
-export WIGGLE_ADAPTIVE_SAMPLING=${WIGGLE_ADAPTIVE_SAMPLING:-1}
+# Online Adaptive Difficulty Sampling: OFF by default for clean uniform task sampling & unskewed training curves
+# (DAPO zero-variance filter_groups stays enabled; opt in later with WIGGLE_ADAPTIVE_SAMPLING=1 if easy tasks saturate)
+export WIGGLE_ADAPTIVE_SAMPLING=${WIGGLE_ADAPTIVE_SAMPLING:-0}
 export WIGGLE_ADAPTIVE_ALPHA=${WIGGLE_ADAPTIVE_ALPHA:-0.5}
 export WIGGLE_ADAPTIVE_BETA=${WIGGLE_ADAPTIVE_BETA:-1.5}
 export WIGGLE_ADAPTIVE_FLOOR=${WIGGLE_ADAPTIVE_FLOOR:-0.15}
@@ -383,7 +384,7 @@ export VERL_USE_EXTERNAL_MODULES=$EXTERNAL_MODULES
 export PYTHONPATH=$ROOT/pear/utils/sitecustomize:$ROOT:$VERL_SRC:$WIGGLE2CLICK_ROOT${PYTHONPATH:+:$PYTHONPATH}
 
 echo "[run_8xb300] Launching Wiggle-to-Click x PEAR on 8xB300 profile ($GPU)" | tee -a "$RUN_DIR/train.log"
-echo "[run_8xb300]   hybrid=${HYBRID_ENGINE} joint_grounder=${WIGGLE_JOINT_GROUNDER} stateless_planner=${WIGGLE_STATELESS_PLANNER} pure_air=${WIGGLE_PURE_AIR_AVOIDANCE} max_turns=${WIGGLE_MAX_TURNS} temp=${ROLLOUT_TEMP}/${WIGGLE_GROUNDER_TEMPERATURE} batch=${BATCH} n=${N} lr=${ACTOR_LR} session_cap=${WIGGLE_SESSION_CAP} sam2_gpus=${WIGGLE_SAM2_GPUS}" | tee -a "$RUN_DIR/train.log"
+echo "[run_8xb300]   hybrid=${HYBRID_ENGINE} joint_grounder=${WIGGLE_JOINT_GROUNDER} stateless_planner=${WIGGLE_STATELESS_PLANNER} adaptive_sampling=${WIGGLE_ADAPTIVE_SAMPLING} pure_air=${WIGGLE_PURE_AIR_AVOIDANCE} max_turns=${WIGGLE_MAX_TURNS} temp=${ROLLOUT_TEMP}/${WIGGLE_GROUNDER_TEMPERATURE} batch=${BATCH} n=${N} lr=${ACTOR_LR} session_cap=${WIGGLE_SESSION_CAP} sam2_gpus=${WIGGLE_SAM2_GPUS}" | tee -a "$RUN_DIR/train.log"
 
 bash "$ROOT/3rdparty/verl/scripts/checkout_verl.sh" --check | tee -a "$RUN_DIR/train.log"
 

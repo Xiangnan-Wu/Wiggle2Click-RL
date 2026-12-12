@@ -571,6 +571,7 @@ def test_pear_bridge_shell_scripts_syntax_and_patch_format():
     assert "WIGGLE_GROUNDER_ADV_SCALE:-2.5" in b300_run_txt
     assert "WIGGLE_GROUNDER_ADV_MEAN_CAP:-0.0" in b300_run_txt
     assert "BATCH:-32" in b300_run_txt
+    assert "WIGGLE_ADAPTIVE_SAMPLING:-0" in b300_run_txt
     assert "ACTOR_LR:-2e-6" in b300_run_txt
     assert "ACTOR_ENTROPY_COEFF:-0.0" in b300_run_txt
     assert "ACTOR_USE_KL_LOSS:-True" in b300_run_txt
@@ -586,6 +587,7 @@ def test_pear_bridge_shell_scripts_syntax_and_patch_format():
     assert "ACTOR_ENTROPY_COEFF:-0.0" in phase_a_txt
     assert "ACTOR_USE_KL_LOSS:-True" in phase_a_txt
     assert "ACTOR_KL_LOSS_COEFF:-0.002" in phase_a_txt
+    assert "WIGGLE_ADAPTIVE_SAMPLING:-0" in phase_a_txt
     assert (root / "docs/RL_SETUP_DEBUG_AND_8xB300.md").exists()
 
 
@@ -1223,6 +1225,7 @@ def test_unified_sft_then_rl_8xb300_script_wiring():
     assert "WIGGLE_PURE_AIR_AVOIDANCE=${WIGGLE_PURE_AIR_AVOIDANCE:-1}" in text
     assert "WIGGLE_SHAPED_SUCCESS_REWARD=${WIGGLE_SHAPED_SUCCESS_REWARD:-1}" in text
     assert "WIGGLE_STATELESS_PLANNER=${WIGGLE_STATELESS_PLANNER:-1}" in text
+    assert "WIGGLE_ADAPTIVE_SAMPLING=${WIGGLE_ADAPTIVE_SAMPLING:-0}" in text
     assert "WIGGLE_MAX_TURNS=${WIGGLE_MAX_TURNS:-24}" in text
     assert "ROLLOUT_TEMP=${ROLLOUT_TEMP:-1.0}" in text
     assert "RL_ACTOR_ENTROPY_COEFF=${RL_ACTOR_ENTROPY_COEFF:-0.0}" in text
