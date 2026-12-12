@@ -570,7 +570,8 @@ def test_pear_bridge_shell_scripts_syntax_and_patch_format():
     assert "WIGGLE_GROUNDER_PARSE_PENALTY:-1.0" in b300_run_txt
     assert "WIGGLE_GROUNDER_ADV_SCALE:-2.5" in b300_run_txt
     assert "WIGGLE_GROUNDER_ADV_MEAN_CAP:-0.0" in b300_run_txt
-    assert "ACTOR_LR:-1e-6" in b300_run_txt
+    assert "BATCH:-32" in b300_run_txt
+    assert "ACTOR_LR:-2e-6" in b300_run_txt
     assert "ACTOR_ENTROPY_COEFF:-0.0" in b300_run_txt
     assert "ACTOR_USE_KL_LOSS:-True" in b300_run_txt
     assert "ACTOR_KL_LOSS_COEFF:-0.002" in b300_run_txt
@@ -1216,6 +1217,8 @@ def test_unified_sft_then_rl_8xb300_script_wiring():
     # Stage 2: Latest fixed Phase B.1 Pure-Air RL from epoch_2.0 for 300 steps
     assert "RL_INIT_TAG=${RL_INIT_TAG:-epoch_${SFT_EPOCHS}.0}" in text
     assert "RL_STEPS=${RL_STEPS:-300}" in text
+    assert "RL_BATCH=${RL_BATCH:-32}" in text
+    assert "RL_ACTOR_LR=${RL_ACTOR_LR:-2e-6}" in text
     assert "libero_4suite_all.json" in text
     assert "WIGGLE_PURE_AIR_AVOIDANCE=${WIGGLE_PURE_AIR_AVOIDANCE:-1}" in text
     assert "WIGGLE_SHAPED_SUCCESS_REWARD=${WIGGLE_SHAPED_SUCCESS_REWARD:-1}" in text
@@ -1228,6 +1231,12 @@ def test_unified_sft_then_rl_8xb300_script_wiring():
     assert "WIGGLE_GROUNDER_PARSE_PENALTY=${WIGGLE_GROUNDER_PARSE_PENALTY:-1.0}" in text
     assert "WIGGLE_GROUNDER_ADV_MEAN_CAP=${WIGGLE_GROUNDER_ADV_MEAN_CAP:-0.0}" in text
     assert 'bash "$SCRIPT_DIR/run_8xb300.sh"' in text
+
+    b300_txt = (repo_root / "pear_bridge" / "recipes" / "run_8xb300.sh").read_text(encoding="utf-8")
+    assert "BATCH=${BATCH:-32}" in b300_txt
+    assert "export ACTOR_LR=${ACTOR_LR:-2e-6}" in b300_txt
+    assert "export ACTOR_USE_KL_LOSS=${ACTOR_USE_KL_LOSS:-True}" in b300_txt
+    assert "export ACTOR_KL_LOSS_COEFF=${ACTOR_KL_LOSS_COEFF:-0.002}" in b300_txt
 
     # Handoff doc exists and documents all 4 SFT checkpoints + 300 RL steps
     doc_txt = handoff_doc.read_text(encoding="utf-8")
@@ -1372,6 +1381,160 @@ def test_stateless_planner_patch_hooks_and_role_routing():
     assert metrics["training/joint_grounder/planner_trajs"] == 3.0
     assert metrics["training/joint_grounder/planner_tokens"] == 390.0
     assert metrics["training/joint_grounder/grounder_subtrajs"] == 2.0
+
+
+def test_fast_grpo_advantage_single_pass_and_parity():
+    """Verify fast single-pass vectorized jagged GRPO advantage matches fallback + GRPO math identically
+    while performing only 1 kv_batch_get (4 fields) + 1 kv_batch_put and zero jagged[i] indexing."""
+    import logging as _logging
+    import re as _re
+    from types import SimpleNamespace
+
+    torch = pytest.importorskip("torch")
+    if not hasattr(torch.nested, "nested_tensor_from_jagged"):
+        pytest.skip("PyTorch jagged nested tensor support not available")
+
+    root = Path(__file__).resolve().parents[1]
+    patch_txt = (root / "pear_bridge" / "patches" / "pear_stateful_hooks.patch").read_text(encoding="utf-8")
+    assert "def _compute_advantage_fast_grpo(" in patch_txt
+    assert "def _can_use_fast_grpo_adv(" in patch_txt
+    assert "torch.nested.nested_tensor_from_jagged(" in patch_txt
+
+    m = _re.search(
+        r"(\+    def _compute_advantage\(self, batch: KVBatchMeta, metrics: dict\) -> KVBatchMeta:.*?)\n\+    def _update_actor\(",
+        patch_txt,
+        flags=_re.DOTALL,
+    )
+    assert m is not None
+    tr_method_src = "\n".join(ln[1:] for ln in m.group(1).splitlines() if ln.startswith("+"))
+
+    class _MockTD(dict):
+        def __init__(self, data, batch_size=None):
+            super().__init__(data)
+            self.batch_size = batch_size
+
+    rows = [
+        ("u1_s0_0", "u1", [1] * 18, 0.0, {"role": "grounder", "parse_ok": True, "epipolar_residual": 0.05, "epipolar_consistent": True, "tau_epi": 0.22}, False),
+        ("u1_s0_1", "u1", [1] * 20, 0.0, {"role": "grounder", "parse_ok": False}, False),
+        ("u1_s0_2", "u1", [1] * 16, 0.0, {"parse_ok": True}, False),
+        ("u1_s0_3", "u1", [1] * 22, 0.0, {"role": "grounder", "parse_ok": True, "epipolar_residual": 0.44, "epipolar_consistent": False, "tau_epi": 0.22}, False),
+        ("u1_s0_4", "u1", [1, 1, 0, 1, 1], 0.0, {"role": "planner", "planner_turn": 1}, False),
+        ("u1_s0_5", "u1", [1] * 40, 1.0, {"role": "planner", "planner_turn": 2}, False),
+        ("u1_s1_0", "u1", [1] * 15, 0.0, {"role": "grounder", "parse_ok": True, "epipolar_residual": 0.04, "epipolar_consistent": True, "tau_epi": 0.22}, False),
+        ("u1_s1_1", "u1", [1] * 30, 0.0, {"role": "planner", "planner_turn": 1}, False),
+        ("u2_s0_0", "u2", [1] * 12, 0.75, {"role": "planner", "planner_turn": 1}, False),
+        ("pad0_0_0", "pad0", [0], 0.0, {}, True),
+    ]
+    keys = [r[0] for r in rows]
+    tags = [{"is_padding": r[5]} for r in rows]
+    masks = torch.nested.as_nested_tensor([torch.tensor(r[2], dtype=torch.int64) for r in rows], layout=torch.jagged)
+    rm_list = []
+    for r in rows:
+        t = torch.zeros(len(r[2]), dtype=torch.float32)
+        if r[3] != 0.0:
+            t[-1] = r[3]
+        rm_list.append(t)
+    rm_scores = torch.nested.as_nested_tensor(rm_list, layout=torch.jagged)
+
+    class _SimpleTQ:
+        def __init__(self):
+            self.store: dict[str, Any] = {
+                "uid": [r[1] for r in rows],
+                "response_mask": masks,
+                "rm_scores": rm_scores,
+                "extra_fields": [r[4] for r in rows],
+            }
+            self.get_calls: list[list[str]] = []
+            self.put_calls: list[tuple[int, list[str]]] = []
+
+        def kv_batch_get(self, keys, partition_id, select_fields):
+            self.get_calls.append(list(select_fields))
+            return _MockTD({f: self.store[f] for f in select_fields if f in self.store}, batch_size=len(keys))
+
+        def kv_batch_put(self, keys, partition_id, fields):
+            self.put_calls.append((len(keys), list(fields.keys())))
+            for k, v in fields.items():
+                self.store[k] = v
+            return SimpleNamespace(keys=keys, tags=tags, partition_id=partition_id, fields=list(self.store.keys()))
+
+    class _BaseFailIfCalled:
+        def _compute_advantage(self, batch, metrics):
+            raise AssertionError("super()._compute_advantage should be bypassed in fast GRPO path")
+
+    tq_fast = _SimpleTQ()
+    tr_ns: dict[str, Any] = {
+        "Any": Any,
+        "KVBatchMeta": Any,
+        "TensorDict": _MockTD,
+        "tq": tq_fast,
+        "logger": _logging.getLogger("test_fast_grpo"),
+        "_BaseTrainer": _BaseFailIfCalled,
+    }
+    exec("class _PatchedTrainer(_BaseTrainer):\n" + tr_method_src + "\n", tr_ns)
+
+    trainer = tr_ns["_PatchedTrainer"]()
+    trainer.config = SimpleNamespace(
+        algorithm={
+            "adv_estimator": "grpo",
+            "use_kl_in_reward": False,
+            "norm_adv_by_std_in_grpo": True,
+            "rollout_correction": {"bypass_mode": True},
+        }
+    )
+    trainer._joint_grounder_enabled = True
+    trainer._stateless_planner_enabled = True
+    trainer._grounder_adv_scale = 2.5
+    trainer._grounder_epi_gating = True
+    trainer._grounder_neg_consistent_scale = 0.05
+    trainer._grounder_epi_penalty = 0.65
+    trainer._grounder_parse_penalty = 1.0
+    trainer._grounder_epi_tau = 0.22
+    trainer._grounder_adv_mean_cap = 0.0
+
+    # Verify gating switches off cleanly when use_kl_in_reward=True or non-GRPO or non-bypass
+    assert trainer._can_use_fast_grpo_adv() is True
+    trainer.config.algorithm["use_kl_in_reward"] = True
+    assert trainer._can_use_fast_grpo_adv() is False
+    trainer.config.algorithm["use_kl_in_reward"] = False
+    trainer.config.algorithm["rollout_correction"] = {"bypass_mode": False}
+    assert trainer._can_use_fast_grpo_adv() is False
+    trainer.config.algorithm["rollout_correction"] = {"bypass_mode": True}
+    assert trainer._can_use_fast_grpo_adv() is True
+
+    batch_meta = SimpleNamespace(keys=keys, tags=tags, partition_id="train")
+    metrics: dict[str, float] = {}
+    trainer._compute_advantage(batch_meta, metrics)
+
+    # Single TQ round-trip fetching ONLY 4 lightweight fields
+    assert tq_fast.get_calls == [["uid", "response_mask", "rm_scores", "extra_fields"]]
+    assert len(tq_fast.put_calls) == 1
+    assert set(tq_fast.put_calls[0][1]) == {"advantages", "returns"}
+
+    # Verify exact analytical GRPO & 4-quadrant Grounder values
+    adv_rows = tq_fast.store["advantages"].unbind()
+    ret_rows = tq_fast.store["returns"].unbind()
+    assert tq_fast.store["advantages"]._min_seqlen == 1
+    assert tq_fast.store["advantages"]._max_seqlen == 40
+    # u1 group rewards [1.0, 0.0]: mean=0.5, std=sqrt(0.5)=0.70710678 => ep_adv = +/- 0.5 / (0.70710678 + 1e-6)
+    std_u1 = float(torch.std(torch.tensor([1.0, 0.0], dtype=torch.float32)).item())
+    ep_pos = 0.5 / (std_u1 + 1e-6)
+    ep_neg = -0.5 / (std_u1 + 1e-6)
+    # Planner turns in u1_s0 (incl. internal 0 mask at index 2) and u1_s1 keep raw GRPO advantage
+    assert torch.allclose(adv_rows[4], torch.tensor([ep_pos, ep_pos, 0.0, ep_pos, ep_pos], dtype=torch.float32), atol=1e-5)
+    assert torch.allclose(adv_rows[5], torch.full((40,), ep_pos, dtype=torch.float32), atol=1e-5)
+    assert torch.allclose(adv_rows[7], torch.full((30,), ep_neg, dtype=torch.float32), atol=1e-5)
+    # u2 single-session group (len==1 => mean=0.0, std=1.0 => adv = 0.75 / (1.0 + 1e-6))
+    assert torch.allclose(adv_rows[8], torch.full((12,), 0.75 / (1.0 + 1e-6), dtype=torch.float32), atol=1e-5)
+    # Grounder quadrants: parse_ok=False => -1.0; untagged valid => 0.0; epi viol => -0.65; padding => 0.0
+    assert float(adv_rows[1][0].item()) == pytest.approx(-1.0, abs=1e-5)
+    assert float(adv_rows[2][0].item()) == pytest.approx(0.0, abs=1e-6)
+    assert float(adv_rows[3][0].item()) == pytest.approx(-0.65, abs=1e-5)
+    assert float(adv_rows[6][0].item()) == pytest.approx(0.05 * ep_neg, abs=1e-5)
+    assert float(adv_rows[9][0].item()) == pytest.approx(0.0, abs=1e-6)
+    assert metrics["training/joint_grounder/mean_grounder_adv"] == pytest.approx(0.0, abs=1e-5)
+    for a, r in zip(adv_rows, ret_rows):
+        assert torch.equal(a, r)
+
 
 
 

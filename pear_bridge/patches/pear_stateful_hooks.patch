@@ -862,7 +862,7 @@ index 02f7323..48434f7 100644
 +
          return metrics
 diff --git a/pear/trainer/trainer.py b/pear/trainer/trainer.py
-index 3eef66a..485ef4d 100644
+index 3eef66a..89445fa 100644
 --- a/pear/trainer/trainer.py
 +++ b/pear/trainer/trainer.py
 @@ -1,15 +1,24 @@
@@ -1112,7 +1112,7 @@ index 3eef66a..485ef4d 100644
              return len(reissue_groups) + self._submit_batch_to_rollout(batch)
  
          # fresh prompts one at a time (an async dataloader fetches single prompts): one whose tool has no room is
-@@ -311,3 +484,283 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
+@@ -311,3 +484,673 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
              tags = [{"is_prompt": True, "status": "pending", "global_steps": dispatch_step} for _ in uids]
              tq.kv_batch_put(keys=uids, partition_id=partition_id, tags=tags)
              self.agent_loop_manager.generate_sequences(batch)
@@ -1123,9 +1123,417 @@ index 3eef66a..485ef4d 100644
 +        return super()._get_required_batch_multiple(dp_size)
 +
 +    def _compute_advantage(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
-+        batch = super()._compute_advantage(batch, metrics)
 +        if not (self._joint_grounder_enabled or getattr(self, "_stateless_planner_enabled", False)):
++            return super()._compute_advantage(batch, metrics)
++
++        if self._can_use_fast_grpo_adv():
++            fast_batch = self._compute_advantage_fast_grpo(batch, metrics)
++            if fast_batch is not None:
++                return fast_batch
++
++        return self._compute_advantage_fallback(batch, metrics)
++
++    def _can_use_fast_grpo_adv(self) -> bool:
++        """True when pure outcome-GRPO advantage can be computed in one jagged pass without
++        dense (B x max_len) padding, unused logprob fetches, or double TransferQueue round-trips."""
++        cfg = getattr(self, "config", None)
++        algo = getattr(cfg, "algorithm", None) if cfg is not None else None
++        if algo is None:
++            return False
++        if bool(getattr(algo, "use_kl_in_reward", False)):
++            return False
++        adv_est = getattr(algo, "adv_estimator", None)
++        adv_name = str(getattr(adv_est, "value", adv_est) or "").strip().lower()
++        if adv_name != "grpo":
++            return False
++        rollout_corr = (
++            algo.get("rollout_correction", None)
++            if hasattr(algo, "get")
++            else getattr(algo, "rollout_correction", None)
++        )
++        if rollout_corr is not None:
++            bypass = (
++                rollout_corr.get("bypass_mode", False)
++                if hasattr(rollout_corr, "get")
++                else getattr(rollout_corr, "bypass_mode", False)
++            )
++            if not bool(bypass):
++                return False
++        return True
++
++    def _emit_joint_grounder_metrics(
++        self,
++        metrics: dict,
++        *,
++        planner_trajs: int,
++        grounder_subtrajs: int,
++        planner_tokens: int,
++        grounder_tokens: int,
++        epi_tagged_subtrajs: int,
++        epi_res_sum: float,
++        epi_viol_subtrajs: int,
++        parse_failed_subtrajs: int,
++        untagged_valid_subtrajs: int,
++        pos_reinforced_subtrajs: int,
++        neg_masked_consistent_subtrajs: int,
++        epi_penalized_subtrajs: int,
++        mean_g_adv_raw: float,
++        sum_grounder_adv: float,
++        pos_cap_scale: float,
++        eff_g_tok_weight: float,
++        eff_p_tok_weight: float,
++        timing_note: str = "",
++    ) -> None:
++        eff_share = eff_g_tok_weight / max(1e-6, eff_p_tok_weight + eff_g_tok_weight)
++        mean_epi_res = (epi_res_sum / epi_tagged_subtrajs) if epi_tagged_subtrajs > 0 else 0.0
++        epi_viol_rate = (epi_viol_subtrajs / epi_tagged_subtrajs) if epi_tagged_subtrajs > 0 else 0.0
++        epi_tagged_rate = (epi_tagged_subtrajs / grounder_subtrajs) if grounder_subtrajs > 0 else 0.0
++        parse_fail_rate = (parse_failed_subtrajs / grounder_subtrajs) if grounder_subtrajs > 0 else 0.0
++        mean_g_adv = (sum_grounder_adv / grounder_subtrajs) if grounder_subtrajs > 0 else 0.0
++
++        metrics["training/joint_grounder/planner_trajs"] = float(planner_trajs)
++        metrics["training/joint_grounder/grounder_subtrajs"] = float(grounder_subtrajs)
++        metrics["training/joint_grounder/planner_tokens"] = float(planner_tokens)
++        metrics["training/joint_grounder/grounder_tokens"] = float(grounder_tokens)
++        metrics["training/joint_grounder/adv_scale"] = float(self._grounder_adv_scale)
++        metrics["training/joint_grounder/grounder_grad_share_est"] = float(eff_share)
++        metrics["training/joint_grounder/epi_gating"] = 1.0 if self._grounder_epi_gating else 0.0
++        metrics["training/joint_grounder/epi_tagged_subtrajs"] = float(epi_tagged_subtrajs)
++        metrics["training/joint_grounder/epi_tagged_rate"] = float(epi_tagged_rate)
++        metrics["training/joint_grounder/mean_epi_residual"] = float(mean_epi_res)
++        metrics["training/joint_grounder/epi_violation_rate"] = float(epi_viol_rate)
++        metrics["training/joint_grounder/parse_failed_subtrajs"] = float(parse_failed_subtrajs)
++        metrics["training/joint_grounder/parse_fail_rate"] = float(parse_fail_rate)
++        metrics["training/joint_grounder/untagged_valid_subtrajs"] = float(untagged_valid_subtrajs)
++        metrics["training/joint_grounder/pos_reinforced_subtrajs"] = float(pos_reinforced_subtrajs)
++        metrics["training/joint_grounder/neg_masked_consistent_subtrajs"] = float(neg_masked_consistent_subtrajs)
++        metrics["training/joint_grounder/epi_penalized_subtrajs"] = float(epi_penalized_subtrajs)
++        metrics["training/joint_grounder/mean_grounder_adv_raw"] = float(mean_g_adv_raw)
++        metrics["training/joint_grounder/mean_grounder_adv"] = float(mean_g_adv)
++        metrics["training/joint_grounder/pos_cap_scale"] = float(pos_cap_scale)
++        logger.info(
++            "Phase B.1 P1 joint step batch: planner=%d trajs (%d tok) + grounder=%d subtrajs (%d tok, scale=%.2f, pos_cap=%.2f, est_grad_share=%.1f%%) | epi_gating=%s tagged=%d/%d mean_epi=%.3f viol=%.1f%% parse_fail=%d (%.1f%%) untagged_ok=%d pos=%d neg_masked=%d epi_pen=%d mean_adv=%.3f (raw=%.3f)%s",
++            planner_trajs,
++            planner_tokens,
++            grounder_subtrajs,
++            grounder_tokens,
++            self._grounder_adv_scale,
++            pos_cap_scale,
++            eff_share * 100.0,
++            self._grounder_epi_gating,
++            epi_tagged_subtrajs,
++            grounder_subtrajs,
++            mean_epi_res,
++            epi_viol_rate * 100.0,
++            parse_failed_subtrajs,
++            parse_fail_rate * 100.0,
++            untagged_valid_subtrajs,
++            pos_reinforced_subtrajs,
++            neg_masked_consistent_subtrajs,
++            epi_penalized_subtrajs,
++            mean_g_adv,
++            mean_g_adv_raw,
++            f" | {timing_note}" if timing_note else "",
++        )
++
++    def _compute_advantage_fast_grpo(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta | None:
++        """Single-pass O(N) vectorized jagged outcome-GRPO + 4-quadrant Grounder gating.
++
++        Eliminates:
++          1) O(N^2) PyTorch jagged NestedTensor[i] indexing (~260-340s/step for 7.3k rows),
++          2) redundant TransferQueue 2nd get/put + unused rollout_log_probs/ref_log_prob fetches,
++          3) dense (N x max_response_len) to_padded_tensor() + response_to_nested() round-trips.
++        Numerically identical to compute_advantage_for_multi_trajectories + Grounder gating.
++        """
++        if not batch.keys:
 +            return batch
++
++        import time as _time
++        import torch
++
++        tensor_cls = getattr(torch, "Tensor", None)
++        if tensor_cls is None:
++            return None
++
++        t0 = _time.perf_counter()
++        fast_cols = ["uid", "response_mask", "rm_scores", "extra_fields"]
++        data = tq.kv_batch_get(
++            keys=batch.keys, partition_id=batch.partition_id, select_fields=fast_cols
++        )
++        t_get = _time.perf_counter()
++
++        data_keys = set(data.keys())
++        if not {"uid", "response_mask", "rm_scores"}.issubset(data_keys):
++            return None
++        masks = data["response_mask"]
++        rm_scores = data["rm_scores"]
++        if not (
++            isinstance(masks, tensor_cls)
++            and getattr(masks, "is_nested", False)
++            and hasattr(masks, "offsets")
++            and isinstance(rm_scores, tensor_cls)
++            and getattr(rm_scores, "is_nested", False)
++            and hasattr(rm_scores, "offsets")
++        ):
++            return None
++
++        offsets = masks.offsets()
++        rm_offsets_t = rm_scores.offsets()
++        n_rows = len(batch.keys)
++        if int(offsets.numel()) != n_rows + 1 or int(rm_offsets_t.numel()) != n_rows + 1:
++            return None
++
++        # Parse all keys once: track each {uid}_{session_id}'s final row (for GRPO grouping)
++        # and max non-padding index (for legacy role=None planner/grounder fallback).
++        final_sessions: dict[str, tuple[int, int]] = {}
++        row_session_keys: list[str] = []
++        max_idx_by_session: dict[str, int] = {}
++        parsed_rows: list[tuple[bool, str, int]] = []
++        for i, (key, tag) in enumerate(zip(batch.keys, batch.tags, strict=True)):
++            is_pad = bool(tag.get("is_padding", False))
++            parts = key.rsplit("_", 2)
++            if len(parts) == 3 and parts[2].isdigit():
++                sess = f"{parts[0]}_{parts[1]}"
++                idx = int(parts[2])
++            else:
++                sess = key
++                idx = 0
++            row_session_keys.append(sess)
++            if sess not in final_sessions or final_sessions[sess][0] < idx:
++                final_sessions[sess] = (idx, i)
++            if is_pad:
++                parsed_rows.append((True, "", -1))
++            else:
++                parsed_rows.append((False, sess, idx))
++                if idx > max_idx_by_session.get(sess, -1):
++                    max_idx_by_session[sess] = idx
++
++        # O(total_tokens) exact per-row response_mask sums without touching jagged[i].
++        lens_t = offsets.diff()
++        mask_vals = masks.values()
++        cs_mask = torch.zeros(mask_vals.numel() + 1, dtype=torch.int64, device=mask_vals.device)
++        if mask_vals.numel() > 0:
++            torch.cumsum(mask_vals.to(torch.int64), dim=0, out=cs_mask[1:])
++        tok_counts = (cs_mask[offsets[1:]] - cs_mask[offsets[:-1]]).tolist()
++
++        rm_offsets = rm_offsets_t.tolist()
++        rm_vals = rm_scores.values()
++        adv_dtype = rm_vals.dtype if rm_vals.is_floating_point() else torch.float32
++
++        raw_uids = data["uid"]
++        uids = raw_uids.tolist() if hasattr(raw_uids, "tolist") else list(raw_uids)
++
++        algo_cfg = self.config.algorithm
++        norm_by_std = bool(
++            algo_cfg.get("norm_adv_by_std_in_grpo", True)
++            if hasattr(algo_cfg, "get")
++            else getattr(algo_cfg, "norm_adv_by_std_in_grpo", True)
++        )
++        epsilon = 1e-6
++
++        final_session_items = list(final_sessions.items())
++        id2scores: dict[Any, list[Any]] = {}
++        final_row_rewards: list[Any] = []
++        final_row_uids: list[Any] = []
++        final_row_tok_n: list[int] = []
++        with torch.no_grad():
++            for _, (_, row_idx) in final_session_items:
++                s_i = rm_offsets[row_idx]
++                e_i = rm_offsets[row_idx + 1]
++                r_score = (
++                    rm_vals[s_i:e_i].sum()
++                    if e_i > s_i
++                    else torch.tensor(0.0, dtype=adv_dtype, device=rm_vals.device)
++                )
++                u = uids[row_idx]
++                final_row_rewards.append(r_score)
++                final_row_uids.append(u)
++                final_row_tok_n.append(int(tok_counts[row_idx]))
++                id2scores.setdefault(u, []).append(r_score)
++
++            id2mean: dict[Any, Any] = {}
++            id2std: dict[Any, Any] = {}
++            for u, sc_list in id2scores.items():
++                if len(sc_list) == 1:
++                    id2mean[u] = torch.tensor(0.0, dtype=adv_dtype, device=rm_vals.device)
++                    id2std[u] = torch.tensor(1.0, dtype=adv_dtype, device=rm_vals.device)
++                else:
++                    sc_t = torch.stack(sc_list)
++                    id2mean[u] = torch.mean(sc_t)
++                    id2std[u] = torch.std(sc_t)
++
++            session_adv_map: dict[str, float] = {}
++            for (sess_key, _), r_score, u, fin_tok in zip(
++                final_session_items, final_row_rewards, final_row_uids, final_row_tok_n, strict=True
++            ):
++                if fin_tok == 0:
++                    session_adv_map[sess_key] = 0.0
++                elif norm_by_std:
++                    session_adv_map[sess_key] = float(((r_score - id2mean[u]) / (id2std[u] + epsilon)).item())
++                else:
++                    session_adv_map[sess_key] = float((r_score - id2mean[u]).item())
++
++        extra_fields_list: list[Any] | None = None
++        if "extra_fields" in data_keys:
++            ef_col = data["extra_fields"]
++            extra_fields_list = ef_col.tolist() if hasattr(ef_col, "tolist") else list(ef_col)
++
++        row_adv_scalars = [0.0] * n_rows
++        grounder_records: list[tuple[int, float, int]] = []
++        planner_trajs = 0
++        grounder_subtrajs = 0
++        planner_tokens = 0
++        grounder_tokens = 0
++
++        epi_tagged_subtrajs = 0
++        epi_res_sum = 0.0
++        epi_viol_subtrajs = 0
++        parse_failed_subtrajs = 0
++        untagged_valid_subtrajs = 0
++        pos_reinforced_subtrajs = 0
++        neg_masked_consistent_subtrajs = 0
++        epi_penalized_subtrajs = 0
++        sum_grounder_adv = 0.0
++        eff_g_tok_weight = 0.0
++        eff_p_tok_weight = 0.0
++
++        for i, (is_pad, sess, idx) in enumerate(parsed_rows):
++            if is_pad:
++                continue
++            tok_n = int(tok_counts[i])
++            ep_adv = session_adv_map[row_session_keys[i]] if tok_n > 0 else 0.0
++
++            ef: dict[str, Any] = {}
++            if extra_fields_list is not None:
++                raw_ef = extra_fields_list[i]
++                raw_ef = getattr(raw_ef, "data", raw_ef)
++                if isinstance(raw_ef, dict):
++                    ef = raw_ef
++            role = ef.get("role")
++            is_grounder = self._joint_grounder_enabled and (
++                role == "grounder" or (role is None and idx < max_idx_by_session[sess])
++            )
++
++            if is_grounder:
++                grounder_subtrajs += 1
++                grounder_tokens += tok_n
++
++                if self._grounder_epi_gating:
++                    parse_ok_raw = ef.get("parse_ok")
++                    parse_ok = True if parse_ok_raw is None else bool(parse_ok_raw)
++                    epi_res_raw = ef.get("epipolar_residual")
++                    epi_ok_raw = ef.get("epipolar_consistent")
++                    tau_raw = ef.get("tau_epi")
++                    tau = float(tau_raw) if tau_raw is not None else self._grounder_epi_tau
++                    has_epi = epi_res_raw is not None
++                    epi_res = float(epi_res_raw) if has_epi else 0.0
++                    if has_epi:
++                        epi_ok = bool(epi_ok_raw) if epi_ok_raw is not None else (epi_res <= tau)
++                        epi_tagged_subtrajs += 1
++                        epi_res_sum += epi_res
++                        if not epi_ok:
++                            epi_viol_subtrajs += 1
++                    else:
++                        epi_ok = False
++
++                    if not parse_ok:
++                        target_adv = -abs(self._grounder_parse_penalty)
++                        parse_failed_subtrajs += 1
++                    elif not has_epi:
++                        target_adv = 0.0
++                        untagged_valid_subtrajs += 1
++                    elif not epi_ok:
++                        excess = max(0.0, epi_res - tau) / max(1e-3, tau)
++                        p_epi = self._grounder_epi_penalty * min(1.5, excess)
++                        if ep_adv < 0.0:
++                            target_adv = self._grounder_adv_scale * ep_adv - p_epi
++                        else:
++                            target_adv = -p_epi
++                        epi_penalized_subtrajs += 1
++                    else:
++                        if ep_adv > 0.0:
++                            target_adv = self._grounder_adv_scale * ep_adv
++                            pos_reinforced_subtrajs += 1
++                        else:
++                            target_adv = self._grounder_neg_consistent_scale * ep_adv
++                            neg_masked_consistent_subtrajs += 1
++
++                    grounder_records.append((i, float(target_adv), tok_n))
++                    sum_grounder_adv += float(target_adv)
++                else:
++                    target_adv = ep_adv * self._grounder_adv_scale
++                    row_adv_scalars[i] = float(target_adv)
++                    sum_grounder_adv += float(target_adv)
++                    eff_g_tok_weight += abs(float(target_adv)) * float(tok_n)
++            else:
++                planner_trajs += 1
++                planner_tokens += tok_n
++                row_adv_scalars[i] = float(ep_adv)
++                eff_p_tok_weight += abs(float(ep_adv)) * float(tok_n)
++
++        mean_g_adv_raw = (sum_grounder_adv / grounder_subtrajs) if grounder_subtrajs > 0 else 0.0
++        pos_cap_scale = 1.0
++        if self._grounder_epi_gating and grounder_records:
++            if self._grounder_adv_mean_cap >= 0.0 and mean_g_adv_raw > self._grounder_adv_mean_cap:
++                sum_pos = sum(ta for _, ta, _ in grounder_records if ta > 0.0)
++                sum_nonpos = sum(ta for _, ta, _ in grounder_records if ta <= 0.0)
++                if sum_pos > 1e-6:
++                    target_sum = self._grounder_adv_mean_cap * float(len(grounder_records))
++                    pos_cap_scale = max(0.10, min(1.0, (target_sum - sum_nonpos) / sum_pos))
++
++            sum_grounder_adv = 0.0
++            eff_g_tok_weight = 0.0
++            for row_i, ta, tok_n in grounder_records:
++                eff_ta = (ta * pos_cap_scale) if ta > 0.0 else ta
++                row_adv_scalars[row_i] = float(eff_ta)
++                sum_grounder_adv += float(eff_ta)
++                eff_g_tok_weight += abs(float(eff_ta)) * float(tok_n)
++
++        with torch.no_grad():
++            adv_scalars_t = torch.tensor(row_adv_scalars, dtype=adv_dtype, device=mask_vals.device)
++            adv_vals = torch.repeat_interleave(adv_scalars_t, lens_t) * mask_vals.to(dtype=adv_dtype)
++            min_sl = int(lens_t.min().item()) if lens_t.numel() > 0 else 0
++            max_sl = int(lens_t.max().item()) if lens_t.numel() > 0 else 0
++            adv_nested = torch.nested.nested_tensor_from_jagged(
++                adv_vals, offsets=offsets.clone(), min_seqlen=min_sl, max_seqlen=max_sl
++            )
++            ret_nested = torch.nested.nested_tensor_from_jagged(
++                adv_vals.clone(), offsets=offsets.clone(), min_seqlen=min_sl, max_seqlen=max_sl
++            )
++        t_calc = _time.perf_counter()
++
++        upd = TensorDict(
++            {"advantages": adv_nested, "returns": ret_nested},
++            batch_size=n_rows,
++        )
++        batch = tq.kv_batch_put(keys=batch.keys, partition_id=batch.partition_id, fields=upd)
++        t_put = _time.perf_counter()
++
++        self._emit_joint_grounder_metrics(
++            metrics,
++            planner_trajs=planner_trajs,
++            grounder_subtrajs=grounder_subtrajs,
++            planner_tokens=planner_tokens,
++            grounder_tokens=grounder_tokens,
++            epi_tagged_subtrajs=epi_tagged_subtrajs,
++            epi_res_sum=epi_res_sum,
++            epi_viol_subtrajs=epi_viol_subtrajs,
++            parse_failed_subtrajs=parse_failed_subtrajs,
++            untagged_valid_subtrajs=untagged_valid_subtrajs,
++            pos_reinforced_subtrajs=pos_reinforced_subtrajs,
++            neg_masked_consistent_subtrajs=neg_masked_consistent_subtrajs,
++            epi_penalized_subtrajs=epi_penalized_subtrajs,
++            mean_g_adv_raw=mean_g_adv_raw,
++            sum_grounder_adv=sum_grounder_adv,
++            pos_cap_scale=pos_cap_scale,
++            eff_g_tok_weight=eff_g_tok_weight,
++            eff_p_tok_weight=eff_p_tok_weight,
++            timing_note=f"adv_fast=1 get={t_get - t0:.2f}s calc={t_calc - t_get:.3f}s put={t_put - t_calc:.2f}s",
++        )
++        return batch
++
++    def _compute_advantage_fallback(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
++        batch = super()._compute_advantage(batch, metrics)
 +
 +        # Identify planner (highest index per {uid}_{session_id}) vs grounder sub-trajectories
 +        max_idx_by_session: dict[str, int] = {}
@@ -1154,6 +1562,16 @@ index 3eef66a..485ef4d 100644
 +        masks = data["response_mask"]
 +        extra_fields_col = data["extra_fields"] if "extra_fields" in data.keys() else None
 +
++        # Unbind jagged nested tensors ONCE up front (O(N) instead of O(N^2) jagged[i] indexing!)
++        adv_rows = advs.unbind() if getattr(advs, "is_nested", False) else advs
++        ret_rows = rets.unbind() if getattr(rets, "is_nested", False) else rets
++        mask_rows = masks.unbind() if getattr(masks, "is_nested", False) else masks
++        ef_rows = (
++            extra_fields_col.tolist()
++            if extra_fields_col is not None and hasattr(extra_fields_col, "tolist")
++            else extra_fields_col
++        )
++
 +        grounder_keys: list[str] = []
 +        scaled_advs = []
 +        scaled_rets = []
@@ -1178,15 +1596,16 @@ index 3eef66a..485ef4d 100644
 +        for i, (is_pad, sess, idx) in enumerate(parsed_rows):
 +            if is_pad:
 +                continue
-+            adv_i = advs[i]
-+            ret_i = rets[i]
-+            mask_f = masks[i].to(dtype=adv_i.dtype, device=adv_i.device)
-+            tok_n = int(masks[i].sum().item())
++            adv_i = adv_rows[i]
++            ret_i = ret_rows[i]
++            mask_i = mask_rows[i]
++            mask_f = mask_i.to(dtype=adv_i.dtype, device=adv_i.device)
++            tok_n = int(mask_i.sum().item())
 +            ep_adv = float((adv_i * mask_f).sum().item()) / max(1.0, float(tok_n))
 +
 +            ef: dict[str, Any] = {}
-+            if extra_fields_col is not None:
-+                raw_ef = extra_fields_col[i]
++            if ef_rows is not None:
++                raw_ef = ef_rows[i]
 +                raw_ef = getattr(raw_ef, "data", raw_ef)
 +                if isinstance(raw_ef, dict):
 +                    ef = raw_ef
@@ -1299,55 +1718,26 @@ index 3eef66a..485ef4d 100644
 +            )
 +            tq.kv_batch_put(keys=grounder_keys, partition_id=batch.partition_id, fields=upd)
 +
-+        eff_share = eff_g_tok_weight / max(1e-6, eff_p_tok_weight + eff_g_tok_weight)
-+        mean_epi_res = (epi_res_sum / epi_tagged_subtrajs) if epi_tagged_subtrajs > 0 else 0.0
-+        epi_viol_rate = (epi_viol_subtrajs / epi_tagged_subtrajs) if epi_tagged_subtrajs > 0 else 0.0
-+        epi_tagged_rate = (epi_tagged_subtrajs / grounder_subtrajs) if grounder_subtrajs > 0 else 0.0
-+        parse_fail_rate = (parse_failed_subtrajs / grounder_subtrajs) if grounder_subtrajs > 0 else 0.0
-+        mean_g_adv = (sum_grounder_adv / grounder_subtrajs) if grounder_subtrajs > 0 else 0.0
-+
-+        metrics["training/joint_grounder/planner_trajs"] = float(planner_trajs)
-+        metrics["training/joint_grounder/grounder_subtrajs"] = float(grounder_subtrajs)
-+        metrics["training/joint_grounder/planner_tokens"] = float(planner_tokens)
-+        metrics["training/joint_grounder/grounder_tokens"] = float(grounder_tokens)
-+        metrics["training/joint_grounder/adv_scale"] = float(self._grounder_adv_scale)
-+        metrics["training/joint_grounder/grounder_grad_share_est"] = float(eff_share)
-+        metrics["training/joint_grounder/epi_gating"] = 1.0 if self._grounder_epi_gating else 0.0
-+        metrics["training/joint_grounder/epi_tagged_subtrajs"] = float(epi_tagged_subtrajs)
-+        metrics["training/joint_grounder/epi_tagged_rate"] = float(epi_tagged_rate)
-+        metrics["training/joint_grounder/mean_epi_residual"] = float(mean_epi_res)
-+        metrics["training/joint_grounder/epi_violation_rate"] = float(epi_viol_rate)
-+        metrics["training/joint_grounder/parse_failed_subtrajs"] = float(parse_failed_subtrajs)
-+        metrics["training/joint_grounder/parse_fail_rate"] = float(parse_fail_rate)
-+        metrics["training/joint_grounder/untagged_valid_subtrajs"] = float(untagged_valid_subtrajs)
-+        metrics["training/joint_grounder/pos_reinforced_subtrajs"] = float(pos_reinforced_subtrajs)
-+        metrics["training/joint_grounder/neg_masked_consistent_subtrajs"] = float(neg_masked_consistent_subtrajs)
-+        metrics["training/joint_grounder/epi_penalized_subtrajs"] = float(epi_penalized_subtrajs)
-+        metrics["training/joint_grounder/mean_grounder_adv_raw"] = float(mean_g_adv_raw)
-+        metrics["training/joint_grounder/mean_grounder_adv"] = float(mean_g_adv)
-+        metrics["training/joint_grounder/pos_cap_scale"] = float(pos_cap_scale)
-+        logger.info(
-+            "Phase B.1 P1 joint step batch: planner=%d trajs (%d tok) + grounder=%d subtrajs (%d tok, scale=%.2f, pos_cap=%.2f, est_grad_share=%.1f%%) | epi_gating=%s tagged=%d/%d mean_epi=%.3f viol=%.1f%% parse_fail=%d (%.1f%%) untagged_ok=%d pos=%d neg_masked=%d epi_pen=%d mean_adv=%.3f (raw=%.3f)",
-+            planner_trajs,
-+            planner_tokens,
-+            grounder_subtrajs,
-+            grounder_tokens,
-+            self._grounder_adv_scale,
-+            pos_cap_scale,
-+            eff_share * 100.0,
-+            self._grounder_epi_gating,
-+            epi_tagged_subtrajs,
-+            grounder_subtrajs,
-+            mean_epi_res,
-+            epi_viol_rate * 100.0,
-+            parse_failed_subtrajs,
-+            parse_fail_rate * 100.0,
-+            untagged_valid_subtrajs,
-+            pos_reinforced_subtrajs,
-+            neg_masked_consistent_subtrajs,
-+            epi_penalized_subtrajs,
-+            mean_g_adv,
-+            mean_g_adv_raw,
++        self._emit_joint_grounder_metrics(
++            metrics,
++            planner_trajs=planner_trajs,
++            grounder_subtrajs=grounder_subtrajs,
++            planner_tokens=planner_tokens,
++            grounder_tokens=grounder_tokens,
++            epi_tagged_subtrajs=epi_tagged_subtrajs,
++            epi_res_sum=epi_res_sum,
++            epi_viol_subtrajs=epi_viol_subtrajs,
++            parse_failed_subtrajs=parse_failed_subtrajs,
++            untagged_valid_subtrajs=untagged_valid_subtrajs,
++            pos_reinforced_subtrajs=pos_reinforced_subtrajs,
++            neg_masked_consistent_subtrajs=neg_masked_consistent_subtrajs,
++            epi_penalized_subtrajs=epi_penalized_subtrajs,
++            mean_g_adv_raw=mean_g_adv_raw,
++            sum_grounder_adv=sum_grounder_adv,
++            pos_cap_scale=pos_cap_scale,
++            eff_g_tok_weight=eff_g_tok_weight,
++            eff_p_tok_weight=eff_p_tok_weight,
++            timing_note="adv_fast=0",
 +        )
 +        return batch
 +

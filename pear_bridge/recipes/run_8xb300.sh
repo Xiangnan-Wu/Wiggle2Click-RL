@@ -6,8 +6,8 @@
 #                        + Hybrid Rollout vLLM replicas when HYBRID_ENGINE=1 (8x TP=1 vLLM engines total!)
 #   - GPUs 4-7 (4 GPUs): 4x Always-On Standalone TP=1 vLLM Rollout (0.62 util ~= 178 GB/GPU)
 #                        + 64x Warm SAM 2.1 Hiera-Large + Hardware MuJoCo EGL Workers (16/GPU ~= 56 GB/GPU)
-#   - Default RL Mode:   Phase B.1 Joint Planner + Grounder GRPO (WIGGLE_JOINT_GROUNDER=1, T=1.0, adv_scale=1.5)
-#                        with Online Adaptive Difficulty Sampling (floor=0.15), BATCH=32, N=8, LR=7e-7.
+#   - Default RL Mode:   Phase B.1 Joint Planner + Grounder GRPO (WIGGLE_JOINT_GROUNDER=1, T=1.0, adv_scale=2.5)
+#                        with Online Adaptive Difficulty Sampling (floor=0.15), BATCH=32, N=8, LR=2e-6, KL=0.002.
 #   - Optional Modes:
 #       * Phase A (Frozen Grounder):  WIGGLE_JOINT_GROUNDER=0 WIGGLE_GROUNDER_TEMPERATURE=0.0 START_GROUNDER=1
 #       * Pure Separate-Async (4+4):  HYBRID_ENGINE=0
@@ -95,7 +95,7 @@ else
 fi
 SAVE_FREQ=${SAVE_FREQ:-5}
 MAX_ACTOR_CKPT_TO_KEEP=${MAX_ACTOR_CKPT_TO_KEEP:-2}
-export ACTOR_LR=${ACTOR_LR:-1e-6}
+export ACTOR_LR=${ACTOR_LR:-2e-6}
 export ACTOR_ENTROPY_COEFF=${ACTOR_ENTROPY_COEFF:-0.0}
 export ACTOR_USE_KL_LOSS=${ACTOR_USE_KL_LOSS:-True}
 export ACTOR_KL_LOSS_COEFF=${ACTOR_KL_LOSS_COEFF:-0.002}
