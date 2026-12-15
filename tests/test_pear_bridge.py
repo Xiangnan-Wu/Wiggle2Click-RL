@@ -1539,5 +1539,132 @@ def test_fast_grpo_advantage_single_pass_and_parity():
         assert torch.equal(a, r)
 
 
+def test_multinode_2x8xb300_proxy_sam2_and_scripts(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """Verify multi-node 2x8xB300 support: JointGrounderProxy IP auto-bind/advertise, VLM trust_env=False
+    proxy bypass, node-local SAM2 round-robin counter, 0.5 CPU SERVER_RESOURCES, and 2x8xB300 scripts."""
+    from collections import Counter
+    import os as _os
+    import re as _re
+    import types as _types
+
+    root = Path(__file__).resolve().parents[1]
+    for sh in (
+        root / "pear_bridge/recipes/start_ray_multinode_b300.sh",
+        root / "pear_bridge/recipes/run_2x8xb300.sh",
+        root / "pear_bridge/recipes/run_8xb300.sh",
+    ):
+        assert sh.exists(), f"Missing script {sh}"
+        p = subprocess.run(["bash", "-n", str(sh)], text=True, capture_output=True)
+        assert p.returncode == 0, f"bash -n failed on {sh}: {p.stderr}"
+
+    # 1. Verify JointGrounderProxy._resolve_bind_and_advertise_hosts on single-node vs multi-node Ray
+    patch_txt = (root / "pear_bridge/patches/pear_stateful_hooks.patch").read_text(encoding="utf-8")
+    m = _re.search(
+        r"(\+    @staticmethod\n\+    def _resolve_bind_and_advertise_hosts\(\).*?)\n\+    async def _start\(",
+        patch_txt,
+        flags=_re.DOTALL,
+    )
+    assert m is not None, "_resolve_bind_and_advertise_hosts missing from pear_stateful_hooks.patch"
+    helper_src = "\n".join(ln[1:] for ln in m.group(1).splitlines() if ln.startswith("+"))
+    ns: dict[str, Any] = {"os": _os}
+    exec("class _ProxyHelper:\n" + helper_src + "\n", ns)
+    resolve_fn = ns["_ProxyHelper"]._resolve_bind_and_advertise_hosts
+
+    # 1a. Single-node (1 alive Ray node) -> 127.0.0.1 / 127.0.0.1
+    fake_ray = _types.ModuleType("ray")
+    fake_ray.is_initialized = lambda: True  # type: ignore[attr-defined]
+    fake_ray.nodes = lambda: [{"Alive": True, "NodeManagerAddress": "10.20.30.40"}]  # type: ignore[attr-defined]
+    fake_ray.util = _types.SimpleNamespace(get_node_ip_address=lambda: "10.20.30.40")  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "ray", fake_ray)
+    monkeypatch.delenv("WIGGLE_GROUNDER_PROXY_HOST", raising=False)
+    monkeypatch.delenv("WIGGLE_GROUNDER_PROXY_ADVERTISE_HOST", raising=False)
+    assert resolve_fn() == ("127.0.0.1", "127.0.0.1")
+
+    # 1b. Multi-node (2 alive Ray nodes, auto) -> 0.0.0.0 / Ray node IP
+    fake_ray.nodes = lambda: [  # type: ignore[attr-defined]
+        {"Alive": True, "NodeManagerAddress": "10.20.30.40"},
+        {"Alive": True, "NodeManagerAddress": "10.20.30.41"},
+    ]
+    monkeypatch.setenv("WIGGLE_GROUNDER_PROXY_HOST", "auto")
+    assert resolve_fn() == ("0.0.0.0", "10.20.30.40")
+
+    # 1c. Explicit bind & advertise overrides
+    monkeypatch.setenv("WIGGLE_GROUNDER_PROXY_HOST", "0.0.0.0")
+    monkeypatch.setenv("WIGGLE_GROUNDER_PROXY_ADVERTISE_HOST", "10.99.88.77")
+    assert resolve_fn() == ("0.0.0.0", "10.99.88.77")
+
+    # 2. Verify GrounderOnlyBackend.set_joint_grounder bypasses HTTP_PROXY via httpx(trust_env=False)
+    from wiggle2click.vlm import GrounderOnlyBackend
+
+    created_clients: list[dict[str, Any]] = []
+    closed_http: list[bool] = []
+
+    class _DummyHttpxClient:
+        def __init__(self, **kw):
+            self.kw = kw
+
+        def close(self):
+            closed_http.append(True)
+
+    class _DummyOpenAI:
+        def __init__(self, **kw):
+            created_clients.append(kw)
+
+    fake_openai = _types.ModuleType("openai")
+    fake_openai.OpenAI = _DummyOpenAI  # type: ignore[attr-defined]
+    fake_httpx = _types.ModuleType("httpx")
+    fake_httpx.Client = _DummyHttpxClient  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "openai", fake_openai)
+    monkeypatch.setitem(sys.modules, "httpx", fake_httpx)
+
+    g = GrounderOnlyBackend(model="qwen35-9b", base_url="http://127.0.0.1:18100/v1", temperature=1.0)
+    g.set_joint_grounder("http://10.20.30.40:45678/v1", "ep-1")
+    assert created_clients[-1]["base_url"] == "http://10.20.30.40:45678/v1"
+    assert created_clients[-1]["http_client"].kw["trust_env"] is False
+    # Switching to another worker's proxy closes old httpx client cleanly
+    g.set_joint_grounder("http://10.20.30.41:45679/v1", "ep-2")
+    assert len(closed_http) == 1
+    assert created_clients[-1]["base_url"] == "http://10.20.30.41:45679/v1"
+
+    # 3. Verify WiggleLiberoEnv uses 0.5 CPU slots, node-local SAM2 RR counter (never on shared log_dir), and local EGL cache
+    _install_pear_shim(monkeypatch)
+    ServerContext = sys.modules["pear.sim.schemas"].ServerContext
+    mod = _load_wiggle_libero_module()
+    WiggleLiberoEnv = mod.WiggleLiberoEnv
+    assert WiggleLiberoEnv.SERVER_RESOURCES == {"num_cpus": 0.5, "resources": {"wiggle_libero": 1}}
+
+    shared_sim_dir = tmp_path / "shared_sim"
+    local_rr_dir = tmp_path / "local_rr"
+    monkeypatch.setenv("WIGGLE_SAM2_RR_DIR", str(local_rr_dir))
+    picked = [
+        WiggleLiberoEnv._pick_sam2_gpu(
+            "0,1,2,3,4,5,6,7",
+            ServerContext(config={}, log_dir=shared_sim_dir / f"worker_{i:02d}", gpu_ids=[], log=None),
+        )
+        for i in range(16)
+    ]
+    assert Counter(picked) == {str(i): 2 for i in range(8)}
+    assert not (shared_sim_dir / ".sam2_gpu_rr").exists()
+    assert any(p.name.startswith(".wiggle_sam2_gpu_rr_") for p in local_rr_dir.iterdir())
+
+    # 4. Verify 2x8xB300 recipe defaults & run_8xb300 multi-node wiring
+    r2 = (root / "pear_bridge/recipes/run_2x8xb300.sh").read_text(encoding="utf-8")
+    r1 = (root / "pear_bridge/recipes/run_8xb300.sh").read_text(encoding="utf-8")
+    assert "HYBRID_ENGINE=0" in r2
+    assert "FSDP_SIZE=${FSDP_SIZE:-$((TRAINER_NNODES * TRAINER_GPUS_PER_NODE))}" in r2
+    assert "ACTOR_LR=${ACTOR_LR:-3e-6}" in r2
+    assert "BATCH=${BATCH:-32}" in r2
+    assert "ACTOR_USE_KL_LOSS=${ACTOR_USE_KL_LOSS:-True}" in r2
+    assert "ACTOR_KL_LOSS_COEFF=${ACTOR_KL_LOSS_COEFF:-0.002}" in r2
+    assert "WIGGLE_PURE_AIR_AVOIDANCE=${WIGGLE_PURE_AIR_AVOIDANCE:-1}" in r2
+    assert "WIGGLE_ADAPTIVE_SAMPLING=${WIGGLE_ADAPTIVE_SAMPLING:-0}" in r2
+    assert "WIGGLE_GROUNDER_PROXY_HOST=${WIGGLE_GROUNDER_PROXY_HOST:-0.0.0.0}" in r2
+    assert "libero_4suite_all.json" in r2
+    assert "TOTAL_ROLLOUT_REPLICAS=$((ROLLOUT_NNODES * ROLLOUT_GPUS_PER_NODE))" in r1
+    assert "TORCHINDUCTOR_CACHE_DIR=${TORCHINDUCTOR_CACHE_DIR:-$LOCAL_DIR/inductor}" in r1
+    assert "TRITON_CACHE_DIR=${TRITON_CACHE_DIR:-$LOCAL_DIR/triton}" in r1
+
+
+
 
 

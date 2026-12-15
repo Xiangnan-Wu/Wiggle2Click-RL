@@ -1740,6 +1740,7 @@ class GrounderOnlyBackend(OpenAICompatibleGUIAgent):
         )
         self.grounder_max_retries = max(0, int(max_retries))
         self._joint_base_url: Optional[str] = str(base_url or "")
+        self._joint_http_client: Any = None
         self.disable_epipolar_overlay = bool(disable_epipolar_overlay)
 
     def set_joint_grounder(self, base_url: str, episode_uid: str) -> None:
@@ -1748,7 +1749,29 @@ class GrounderOnlyBackend(OpenAICompatibleGUIAgent):
 
         clean_url = str(base_url).rstrip("/")
         if clean_url and clean_url != (self._joint_base_url or "").rstrip("/"):
-            self.client = OpenAI(base_url=clean_url, api_key="EMPTY", timeout=self.timeout)
+            prev_http = getattr(self, "_joint_http_client", None)
+            if prev_http is not None:
+                try:
+                    prev_http.close()
+                except Exception:
+                    pass
+                self._joint_http_client = None
+            client_kwargs: dict[str, Any] = {
+                "base_url": clean_url,
+                "api_key": "EMPTY",
+                "timeout": self.timeout,
+            }
+            # Bypass cluster HTTP_PROXY / HTTPS_PROXY env vars so cross-node private-IP proxy URLs
+            # (e.g. http://10.x.x.x:<port>/v1 on 2x8xB300) always connect directly.
+            try:
+                import httpx  # type: ignore
+
+                http_client = httpx.Client(trust_env=False, timeout=self.timeout)
+                client_kwargs["http_client"] = http_client
+                self._joint_http_client = http_client
+            except Exception:
+                pass
+            self.client = OpenAI(**client_kwargs)
             self._joint_base_url = clean_url
         self._extra_request_headers = {"X-Wiggle-Episode-Uid": str(episode_uid)} if episode_uid else None
 

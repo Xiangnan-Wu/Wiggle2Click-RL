@@ -1788,10 +1788,10 @@ index 3eef66a..89445fa 100644
 +        return batch
 diff --git a/pear/agent_loop/grounder_proxy.py b/pear/agent_loop/grounder_proxy.py
 new file mode 100644
-index 0000000..3461e17
+index 0000000..a522f89
 --- /dev/null
 +++ b/pear/agent_loop/grounder_proxy.py
-@@ -0,0 +1,474 @@
+@@ -0,0 +1,523 @@
 +from __future__ import annotations
 +
 +import asyncio
@@ -2050,6 +2050,54 @@ index 0000000..3461e17
 +            cls._instance = proxy
 +            return proxy
 +
++    @staticmethod
++    def _resolve_bind_and_advertise_hosts() -> tuple[str, str]:
++        """Resolve bind host and reachable advertise host for single-node & multi-node Ray clusters.
++
++        - Single-node (default): bind 127.0.0.1, advertise 127.0.0.1.
++        - Multi-node (auto-detected via >1 alive Ray nodes, or WIGGLE_GROUNDER_PROXY_HOST=0.0.0.0):
++          bind 0.0.0.0 on an ephemeral port and advertise this node's reachable Ray IP so remote
++          rollout/simulator nodes can reach the AgentLoopWorker's JointGrounderProxy directly.
++        """
++        raw_bind = os.environ.get("WIGGLE_GROUNDER_PROXY_HOST", "").strip()
++        raw_adv = os.environ.get("WIGGLE_GROUNDER_PROXY_ADVERTISE_HOST", "").strip()
++
++        if raw_bind and raw_bind.lower() != "auto":
++            bind_host = raw_bind
++        else:
++            is_multinode = False
++            try:
++                import ray
++
++                if ray.is_initialized():
++                    alive_nodes = [n for n in ray.nodes() if n.get("Alive")]
++                    is_multinode = len(alive_nodes) > 1
++            except Exception:
++                is_multinode = False
++            bind_host = "0.0.0.0" if is_multinode else "127.0.0.1"
++
++        if raw_adv:
++            adv_host = raw_adv
++        elif bind_host in {"0.0.0.0", "::", ""}:
++            adv_host = ""
++            try:
++                import ray
++
++                if ray.is_initialized():
++                    adv_host = str(ray.util.get_node_ip_address() or "").strip()
++            except Exception:
++                adv_host = ""
++            if not adv_host or adv_host in {"0.0.0.0", "127.0.0.1", "localhost"}:
++                import socket
++
++                try:
++                    adv_host = socket.gethostbyname(socket.gethostname())
++                except Exception:
++                    adv_host = "127.0.0.1"
++        else:
++            adv_host = bind_host
++        return bind_host, adv_host
++
 +    async def _start(self) -> None:
 +        app = web.Application(client_max_size=32 * 1024 * 1024)
 +        app.router.add_post("/v1/chat/completions", self._handle_chat_completions)
@@ -2058,19 +2106,20 @@ index 0000000..3461e17
 +        app.router.add_get("/health", self._handle_health)
 +        runner = web.AppRunner(app, access_log=None)
 +        await runner.setup()
-+        host = os.environ.get("WIGGLE_GROUNDER_PROXY_HOST", "127.0.0.1")
-+        site = web.TCPSite(runner, host=host, port=0)
++        bind_host, adv_host = self._resolve_bind_and_advertise_hosts()
++        site = web.TCPSite(runner, host=bind_host, port=0)
 +        await site.start()
 +        sockets = site._server.sockets if site._server is not None else []
 +        if not sockets:
 +            raise RuntimeError("JointGrounderProxy failed to bind a local port")
 +        self.port = int(sockets[0].getsockname()[1])
-+        self.base_url = f"http://{host}:{self.port}/v1"
++        self.base_url = f"http://{adv_host}:{self.port}/v1"
 +        self._runner = runner
 +        self._site = site
 +        logger.info(
-+            "JointGrounderProxy listening at %s (T=%.2f top_p=1.0 topk=%d max_subtrajs=%d)",
++            "JointGrounderProxy listening at %s (bind=%s T=%.2f top_p=1.0 topk=%d max_subtrajs=%d)",
 +            self.base_url,
++            bind_host,
 +            self.grounder_temperature,
 +            self.topk_log_probs,
 +            self.max_subtrajs_per_ep,

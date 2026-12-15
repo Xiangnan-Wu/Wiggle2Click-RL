@@ -29,6 +29,7 @@ import gc
 import hashlib
 import json
 import logging
+import socket
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Optional
@@ -93,7 +94,9 @@ class WiggleLiberoEnv(StatefulEnv):
     # Ray resource slot offered on rollout/single-node machines (GPUs for SAM 2.1 are assigned via WIGGLE_SAM2_GPUS
     # so 12 warm SAM 2.1 workers cleanly share GPU 3 alongside the 0.40-util Frozen Grounder on 4xH100!)
     SLOT_RESOURCE = "wiggle_libero"
-    SERVER_RESOURCES = {"num_cpus": 1, "resources": {SLOT_RESOURCE: 1}}
+    # Use 0.5 CPU per simulator actor (each subprocess pins OMP/MKL/OPENBLAS=1 and waits ~80% on vLLM/SAM2)
+    # so 128-160 rollout-node servers never starve vLLM replicas or AgentLoopWorkers on 128-core nodes.
+    SERVER_RESOURCES = {"num_cpus": 0.5, "resources": {SLOT_RESOURCE: 1}}
     START_TIMEOUT_S = 300.0
     OPEN_TIMEOUT_S = 180.0
     STEP_TIMEOUT_S = 1260.0
@@ -196,12 +199,17 @@ class WiggleLiberoEnv(StatefulEnv):
             return "0"
         if len(gpus) == 1:
             return gpus[0]
-        # Exact round-robin across worker processes via an atomic counter file next to worker log dirs
+        # Exact per-node round-robin via a node-local counter file (never fcntl.flock on shared NFS/Lustre!).
         try:
             import fcntl
 
-            counter_path = context.log_dir.parent / ".sam2_gpu_rr"
-            counter_path.parent.mkdir(parents=True, exist_ok=True)
+            local_rr_dir = Path(
+                os.environ.get("WIGGLE_SAM2_RR_DIR") or os.environ.get("LOCAL_DIR") or "/tmp"
+            )
+            local_rr_dir.mkdir(parents=True, exist_ok=True)
+            run_tag = hashlib.sha1(str(context.log_dir.parent.resolve()).encode("utf-8")).hexdigest()[:12]
+            host_tag = socket.gethostname().replace("/", "_")
+            counter_path = local_rr_dir / f".wiggle_sam2_gpu_rr_{run_tag}_{host_tag}"
             with open(counter_path, "a+", encoding="utf-8") as f:
                 fcntl.flock(f.fileno(), fcntl.LOCK_EX)
                 f.seek(0)
@@ -256,6 +264,7 @@ class WiggleLiberoEnv(StatefulEnv):
             # NVIDIA EGL enumerates physical GPUs regardless of CUDA_VISIBLE_DEVICES; match physical gpu_id
             # so EGL rendering stays on GPU 3 and never steals VRAM from Trainer GPUs 0-1.
             variables["MUJOCO_EGL_DEVICE_ID"] = variables.get("WIGGLE_EGL_DEVICE_ID") or gpu_id
+            variables.setdefault("__GL_SHADER_DISK_CACHE_PATH", f"/tmp/nvidia-glcache-{os.getuid()}")
             variables.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
         else:
             variables["CUDA_VISIBLE_DEVICES"] = ""

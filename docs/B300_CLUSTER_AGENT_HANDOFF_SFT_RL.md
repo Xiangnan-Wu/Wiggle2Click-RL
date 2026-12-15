@@ -284,3 +284,46 @@ N_TRIALS=25 \
 - 单权重 40 题明细：`$EVAL_OUT/<ckpt_label>/BENCHMARK_REPORT.md` & `summary_report.json`
 - 失败案例诊断视频（每题最多 2 个）：`$EVAL_OUT/<ckpt_label>/<suite>/tXX/fail_trial_YY.mp4`
 
+---
+
+## 7. 双机 2×8×B300 纯异步分离 RL（`HYBRID_ENGINE=0`，推荐 ~3× 加速）
+
+如果有 **2 台 8×B300（16 卡）** 且节点间共享 `PEAR_ROOT` / `WORK_DIR` / `MODEL` / `RUN`、内网 TCP+NCCL 互通，直接使用一键多机脚本 **`pear_bridge/recipes/run_2x8xb300.sh`**（底层调用 `start_ray_multinode_b300.sh` + `run_8xb300.sh`）：
+
+- **拓扑**：
+  - **Node 0（Trainer + Ray Head，8×B300）**：`FSDP2=8, Ulysses SP=4 (dp=2)`，参数/Adam/Ref 全常驻 HBM3e（零 CPU offload、零 vLLM sleep/wake）；
+  - **Node 1（纯 Rollout + 仿真，8×B300）**：8 路常驻 TP=1 vLLM（`0.52` util ≈ `150 GB/卡`）+ **128 路热驻留 SAM 2.1/EGL worker**（`16/卡` ≈ `58 GB/卡`，覆盖全部 `0..7` 卡），24 小时不间断采样、**彻底消灭 `Switch wait`**；
+  - **多机适配已完成**：`JointGrounderProxy` 自动探测多机并绑定 `0.0.0.0` + 广播 `ray.util.get_node_ip_address()`、`vlm.py` 跨机请求禁用环境代理（`trust_env=False`）、SAM 2.1 轮询锁与 Triton/Inductor/EGL cache 全部落到每台机本地盘（`$LOCAL_DIR` / `/tmp`）。
+- **默认超参**：`BATCH=32`、`N=8`、`ACTOR_LR=3e-6`、`ACTOR_USE_KL_LOSS=True (0.002 low_var_kl)`、`ACTOR_ENTROPY_COEFF=0.0`、`WIGGLE_PURE_AIR_AVOIDANCE=1`、`WIGGLE_STATELESS_PLANNER=1`、`WIGGLE_ADAPTIVE_SAMPLING=0`、`WIGGLE_MAX_TURNS=24`、`EPISODES=libero_4suite_all.json`。
+
+### 7.1 AIDI / Slurm 统一多机作业（两台机执行完全同一条命令）
+
+调度器自动注入 `RANK` / `NODE_RANK`、`WORLD_SIZE` / `NNODES`、`MASTER_ADDR` 时，在两台机上跑同一命令即可：
+
+```bash
+PEAR_ROOT="$PEAR_ROOT" \
+WORK_DIR="$WORK_DIR" \
+MODEL="${RUN_ROOT}/sft_full_a3_2ep/epoch_2.0" \
+LIBERO_PYTHON="$LIBERO_PYTHON" \
+LIBERO_CONFIG_PATH="$LIBERO_CONFIG_PATH" \
+SAM2_CHECKPOINT="$SAM2_CHECKPOINT" \
+RUN="${RUN_ROOT}/rl_2x8xb300_from_epoch2_lr3e6" \
+  bash "$WIGGLE2CLICK_ROOT/pear_bridge/recipes/run_2x8xb300.sh"
+```
+
+### 7.2 手动两台机启动
+
+```bash
+# Node 0 (Trainer / Ray Head)
+NODE_ROLE=trainer PEAR_ROOT="$PEAR_ROOT" WORK_DIR="$WORK_DIR" \
+MODEL="${RUN_ROOT}/sft_full_a3_2ep/epoch_2.0" LIBERO_PYTHON="$LIBERO_PYTHON" \
+SAM2_CHECKPOINT="$SAM2_CHECKPOINT" RUN="${RUN_ROOT}/rl_2x8xb300_from_epoch2_lr3e6" \
+  bash "$WIGGLE2CLICK_ROOT/pear_bridge/recipes/run_2x8xb300.sh"
+
+# Node 1 (Rollout + Sim，填 Node 0 内网 IP)
+NODE_ROLE=rollout HEAD_ADDRESS="<node0_ip>:6379" \
+PEAR_ROOT="$PEAR_ROOT" WORK_DIR="$WORK_DIR" \
+  bash "$WIGGLE2CLICK_ROOT/pear_bridge/recipes/run_2x8xb300.sh"
+```
+
+
