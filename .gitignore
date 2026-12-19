@@ -10,3 +10,8 @@ results/
 *.log
 *.out
 .DS_Store
+
+# Local cluster settings and filled submission templates
+cluster.env
+*.cluster.env
+deploy/aidi/job.yaml

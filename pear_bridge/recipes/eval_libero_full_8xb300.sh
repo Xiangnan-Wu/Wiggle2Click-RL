@@ -79,6 +79,11 @@ VLLM_GPU_MEM_UTIL=${VLLM_GPU_MEM_UTIL:-0.42}
 VLLM_MAX_MODEL_LEN=${VLLM_MAX_MODEL_LEN:-16384}
 VLLM_MAX_NUM_SEQS=${VLLM_MAX_NUM_SEQS:-32}
 VLLM_EXTRA_ARGS=${VLLM_EXTRA_ARGS:-"--reasoning-parser qwen3"}
+export WIGGLE_PLANNER_FORMAT_MODE=${WIGGLE_PLANNER_FORMAT_MODE:-compat}
+case "$WIGGLE_PLANNER_FORMAT_MODE" in
+  compat|strict) ;;
+  *) echo "Unknown WIGGLE_PLANNER_FORMAT_MODE: $WIGGLE_PLANNER_FORMAT_MODE" >&2; exit 1 ;;
+esac
 WORKERS_PER_GPU=${WORKERS_PER_GPU:-10}
 STOP_RAY=${STOP_RAY:-0}
 
@@ -284,6 +289,18 @@ print('1' if ok else '0')
   PORTS=()
   # shellcheck disable=SC2206
   VLLM_EXTRA_ARR=($VLLM_EXTRA_ARGS)
+  if [ "$WIGGLE_PLANNER_FORMAT_MODE" = strict ]; then
+    # Keep raw Qwen thinking delimiters in message.content for the shared strict parser.
+    raw_args=()
+    for ((i = 0; i < ${#VLLM_EXTRA_ARR[@]}; i++)); do
+      case "${VLLM_EXTRA_ARR[$i]}" in
+        --reasoning-parser) i=$((i + 1)) ;;
+        --reasoning-parser=*) ;;
+        *) raw_args+=("${VLLM_EXTRA_ARR[$i]}") ;;
+      esac
+    done
+    VLLM_EXTRA_ARR=("${raw_args[@]}")
+  fi
 
   for idx in "${!GPU_ARR[@]}"; do
     gpu="${GPU_ARR[$idx]}"

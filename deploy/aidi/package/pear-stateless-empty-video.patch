@@ -1,0 +1,12 @@
+diff --git a/pear/agent_loop/agent_loop.py b/pear/agent_loop/agent_loop.py
+--- a/pear/agent_loop/agent_loop.py
++++ b/pear/agent_loop/agent_loop.py
+@@ -315,7 +315,7 @@
+             next_turn_num = len(self._planner_turn_outputs) + 1
+             agent_data.messages = []
+             agent_data.image_data = []
+-            agent_data.video_data = []
++            agent_data.video_data = None
+             agent_data.audio_data = None
+             self._add_messages(
+                 agent_data,

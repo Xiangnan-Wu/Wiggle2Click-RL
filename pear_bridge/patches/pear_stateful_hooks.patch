@@ -1,9 +1,13 @@
 diff --git a/pear/agent_loop/agent_loop.py b/pear/agent_loop/agent_loop.py
-index eef623b..b9d8e21 100644
+index eef623b..ef2b6b9 100644
 --- a/pear/agent_loop/agent_loop.py
 +++ b/pear/agent_loop/agent_loop.py
-@@ -5,14 +5,17 @@ import os
+@@ -3,17 +3,23 @@ from __future__ import annotations
+ import json
+ import os
  import time
++from collections import Counter
++from functools import partial
  from typing import Any
  
 +import numpy as np
@@ -19,9 +23,11 @@ index eef623b..b9d8e21 100644
 -from verl.experimental.agent_loop.agent_loop import AgentLoopOutput
 +from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics, AgentLoopOutput
  from verl.experimental.agent_loop.tool_agent_loop import AgentData, AgentState, ToolAgentLoop
++from verl.experimental.agent_loop.tool_parser import FunctionCall
  from verl.utils.profiler import simple_timer
  
-@@ -37,6 +40,12 @@ class PearAgentLoop(ToolAgentLoop):
+ logger = get_logger(__name__)
+@@ -37,22 +43,54 @@ class PearAgentLoop(ToolAgentLoop):
          self.response_budget: int | None = None  # the trajectory's response tokens (run): its tool's, else the run's
          self.episode: Episode | None = None  # created when a run of the trajectory starts (run)
          self.end_reason: EndReason | None = None  # how the episode ended, once it has
@@ -31,10 +37,22 @@ index eef623b..b9d8e21 100644
 +        self._system_prompt: str = ""
 +        self._base_request_id: str = ""
 +        self._planner_turn_outputs: list[AgentLoopOutput] = []
++        self._planner_format_counts = None
++        self._strict_planner = False
  
      async def run(self, sampling_params: dict[str, Any], **kwargs) -> AgentLoopOutput:
          # the row's tool (EpisodeDataset), the only one verl's run then parses the answers for
-@@ -47,12 +56,28 @@ class PearAgentLoop(ToolAgentLoop):
+         self.tool = self.tools[kwargs["extra_info"]["tool_selection"][0]]
++        watch_format = self.tool.env_class.__name__ == "WiggleLiberoEnv" and self._stateless_planner_enabled
++        if watch_format:
++            from wiggle2click.planner_format import planner_format_mode
++
++            self._strict_planner = planner_format_mode() == "strict"
++            # The loop's parser is instance-local. Strict turns never enter its legacy extraction path.
++            self.tool_parser.defer_planner_extraction = self._strict_planner
+         # a family may stop its episodes before the run's response length (its tool config's response_budget)
+         self.response_budget = int(self.tool.config.get("response_budget") or self.response_length)
+ 
          # each run of the trajectory is an episode of its own, from the row's env args (EpisodeDataset), which the
          # tool closes however the run ends; a run whose episode was lost (a stateful one) cannot go on: the
          # trajectory starts over in a new episode, the lost run discarded
@@ -50,6 +68,7 @@ index eef623b..b9d8e21 100644
 +            self._system_prompt = ""
 +            self._base_request_id = ""
 +            self._planner_turn_outputs = []
++            self._planner_format_counts = Counter() if watch_format else None
 +            if self._grounder_proxy is not None:
 +                self._grounder_proxy.register_episode(self.episode.uid, record=record_subtrajs)
              try:
@@ -63,7 +82,7 @@ index eef623b..b9d8e21 100644
                  if restart == self.MAX_RESTARTS:
                      raise
                  logger.warning(
-@@ -62,6 +87,10 @@ class PearAgentLoop(ToolAgentLoop):
+@@ -62,6 +100,10 @@ class PearAgentLoop(ToolAgentLoop):
                      restart + 1,
                      exc,
                  )
@@ -74,10 +93,13 @@ index eef623b..b9d8e21 100644
              finally:
                  await self.tool.close(self.episode)
  
-@@ -90,9 +119,27 @@ class PearAgentLoop(ToolAgentLoop):
+@@ -90,9 +132,33 @@ class PearAgentLoop(ToolAgentLoop):
              "uid": kwargs["uid"],
              "step": int(kwargs["global_steps"]),
          }
++        logger.warning("WIGGLE_EXECUTOR_END %s", dict(
++            rollout_id=self.episode.uid, global_step=record["step"],
++            success=record["success"], group_id=record["uid"]))
 +        if self._joint_grounder_enabled or self._stateless_planner_enabled:
 +            output.extra_fields["role"] = "planner"
 +        if self._joint_grounder_enabled:
@@ -85,6 +107,9 @@ index eef623b..b9d8e21 100644
 +        if self._stateless_planner_enabled:
 +            output.extra_fields["planner_turn"] = len(self._planner_turn_outputs) + 1
 +            record["planner_subtrajs"] = len(self._planner_turn_outputs) + 1
++        if self._planner_format_counts is not None:
++            output.extra_fields["planner_format_counts"] = dict(self._planner_format_counts)
++            record["planner_format_counts"] = output.extra_fields["planner_format_counts"]
          logger.warning("EPISODE_END %s", record)
          ProgressTracker.report_trajectory(record)
  
@@ -102,7 +127,7 @@ index eef623b..b9d8e21 100644
          return output
  
      async def _handle_pending_state(self, agent_data: AgentData, sampling_params: dict[str, Any]) -> AgentState:
-@@ -105,10 +152,12 @@ class PearAgentLoop(ToolAgentLoop):
+@@ -105,10 +168,12 @@ class PearAgentLoop(ToolAgentLoop):
          # the initial observation: the task instruction and the first frames
          content, result = await self.tool.open(self.episode)
  
@@ -116,7 +141,7 @@ index eef623b..b9d8e21 100644
              {"role": "user", "content": content},
          )
  
-@@ -128,6 +177,11 @@ class PearAgentLoop(ToolAgentLoop):
+@@ -128,9 +193,16 @@ class PearAgentLoop(ToolAgentLoop):
          # generated, 0 for injected); _resume_generating left room in it, so the turn gets at least one token. A turn
          # may use all of the episode's remaining budget: there is no cap per turn
          max_tokens = self.response_budget - len(agent_data.response_mask)
@@ -128,7 +153,50 @@ index eef623b..b9d8e21 100644
          await super()._handle_generating_state(
              agent_data, {**sampling_params, "max_tokens": max_tokens}, ignore_termination
          )
-@@ -156,6 +210,10 @@ class PearAgentLoop(ToolAgentLoop):
++        if self._planner_format_counts is not None:
++            await self._inspect_planner_turn(agent_data)
+         await self._log_turn(agent_data)
+ 
+         # the state the base class returned is not used: the turn's outcome is read from what it left, in this order
+@@ -138,6 +210,12 @@ class PearAgentLoop(ToolAgentLoop):
+             self.end_reason = EndReason.BUDGET
+             return AgentState.TERMINATED
+ 
++        if self._strict_planner:
++            if not agent_data.tool_calls:
++                self.end_reason = EndReason.PARSE
++                return AgentState.TERMINATED
++            return AgentState.PROCESSING_TOOLS
++
+         if not agent_data.tool_calls:  # the base class's parse found no usable json block: parse again for the reason
+             try:
+                 await self.tool_parser.parse(agent_data.response_ids, [self.tool.tool_schema])
+@@ -153,9 +231,35 @@ class PearAgentLoop(ToolAgentLoop):
+ 
+         return AgentState.PROCESSING_TOOLS
+ 
++    async def _inspect_planner_turn(self, agent_data: AgentData) -> None:
++        from wiggle2click.planner_format import PlannerFormatError, count_planner_turn
++        from wiggle2click.vlm import parse_planner_command
++
++        decode = partial(self.tokenizer.decode, skip_special_tokens=False, clean_up_tokenization_spaces=False)
++        text = await self.loop.run_in_executor(None, decode, agent_data.response_ids)
++        finish_reason = agent_data.extra_fields.get("planner_finish_reason")
++        issues = ()
++        try:
++            action, _ = parse_planner_command(text, thinking=True, finish_reason=finish_reason)
++        except PlannerFormatError as exc:
++            issues = exc.reasons
++        trainable = self._strict_planner and bool(issues) and any(agent_data.response_mask)
++        count_planner_turn(self._planner_format_counts, issues, finish_reason, trainable=trainable)
++        agent_data.extra_fields["planner_format_issues"] = list(issues)
++        agent_data.extra_fields["planner_format_trainable"] = trainable
++        agent_data.extra_fields["planner_format_suite"] = self.episode.env_args["suite"]
++        if self._strict_planner:
++            agent_data.tool_calls = [] if issues else [FunctionCall(
++                name=self.tool.tool_schema.function.name, arguments=json.dumps(action, ensure_ascii=False)
++            )]
++
      async def _handle_processing_tools_state(self, agent_data: AgentData) -> AgentState:
          with simple_timer("tool_calls", agent_data.metrics):
              action = json.loads(agent_data.tool_calls[0].arguments)
@@ -139,7 +207,14 @@ index eef623b..b9d8e21 100644
              try:
                  content, result = await self.tool.step(self.episode, action)
              except InvalidAction as exc:  # the block is not a valid action: the tool's reason
-@@ -195,9 +253,100 @@ class PearAgentLoop(ToolAgentLoop):
+@@ -191,13 +295,107 @@ class PearAgentLoop(ToolAgentLoop):
+                 "turn": self.episode.num_chunks,
+                 "text": text,
+             }
++            if self._planner_format_counts is not None:
++                record["planner_format_issues"] = agent_data.extra_fields["planner_format_issues"]
++                record["planner_finish_reason"] = agent_data.extra_fields.get("planner_finish_reason")
+             append_line(os.path.join(os.environ["PEAR_LOG_DIR"], f"turns_{os.getpid()}.jsonl"), json.dumps(record))
          except Exception as exc:
              logger.warning("turn log failed: %r", exc)
  
@@ -243,7 +318,7 @@ index eef623b..b9d8e21 100644
              agent_data.messages,
              agent_data.messages + [message],
 diff --git a/pear/agent_loop/tool_parser.py b/pear/agent_loop/tool_parser.py
-index f7c7ffa..351a038 100644
+index f7c7ffa..ee2c9fc 100644
 --- a/pear/agent_loop/tool_parser.py
 +++ b/pear/agent_loop/tool_parser.py
 @@ -1,6 +1,7 @@
@@ -254,7 +329,24 @@ index f7c7ffa..351a038 100644
  
  from pear.agent_loop.protocol import JsonBlockProtocol
  from verl.experimental.agent_loop.tool_parser import FunctionCall, ToolParser
-@@ -34,17 +35,55 @@ class JsonBlockToolParser(ToolParser):
+@@ -15,12 +16,16 @@ class JsonBlockToolParser(ToolParser):
+     # the marker that ends a model's thinking, set by the model family's parser: the answer is what follows the last
+     # one; None: the whole text is the answer
+     THINK_END: str | None = None
++    defer_planner_extraction = False
+ 
+     async def extract_tool_calls(
+         self, responses_ids: list[int], tools: list[OpenAIFunctionToolSchema] = None
+     ) -> tuple[str, list[FunctionCall]]:
+         """Returns ``(text, [the call])`` to verl's ToolAgentLoop after every generation, and ``(text, [])`` for an
+         answer without a usable ```json block, whose reason ``parse`` gives."""
++        if self.defer_planner_extraction:
++            # The stateless Wiggle loop parses the raw generated ids and finish reason together.
++            return "", []
+         try:
+             return await self.parse(responses_ids, tools)
+         except NoToolCall as exc:
+@@ -34,17 +39,55 @@ class JsonBlockToolParser(ToolParser):
          text = await get_event_loop().run_in_executor(None, self.tokenizer.decode, responses_ids)
          answer = text.rpartition(self.THINK_END)[2] if self.THINK_END else text
          blocks = JsonBlockProtocol.JSON_BLOCK_PATTERN.findall(answer)
@@ -480,7 +572,7 @@ index ed90186..4f171b7 100644
      def _daemon(self, index: int, first_start: Future) -> None:
          """Keeps process ``index`` running for the server's life and resolves ``first_start`` with the outcome of its
 diff --git a/pear/trainer/replay_buffer.py b/pear/trainer/replay_buffer.py
-index 02f7323..48434f7 100644
+index 02f7323..28cd7a8 100644
 --- a/pear/trainer/replay_buffer.py
 +++ b/pear/trainer/replay_buffer.py
 @@ -1,17 +1,33 @@
@@ -520,7 +612,7 @@ index 02f7323..48434f7 100644
  
      def __init__(
          self,
-@@ -29,8 +45,120 @@ class PearReplayBuffer(ReplayBufferAsync):
+@@ -29,8 +45,124 @@ class PearReplayBuffer(ReplayBufferAsync):
  
          # partition_id => {prompt_key: the tools its row selects}, which the session cap per tool counts it under
          self.prompt_tool_selections: dict[str, dict[str, list[str] | None]] = defaultdict(dict)
@@ -532,6 +624,10 @@ index 02f7323..48434f7 100644
 +        self.prompt_task_keys: dict[str, dict[str, str | None]] = defaultdict(dict)
 +        # pass rates of the groups judged since the last sample(): (mean_rate, tool_selection, data_source, n_succ, n_tot)
 +        self._group_pass_rates: dict[str, list[tuple[float, list[str] | None, str | None, int, int]]] = defaultdict(list)
++        self._planner_format_counts = defaultdict(lambda: defaultdict(Counter))
++        self._rotate_counts = None
++        if _env_flag("WIGGLE_REPLAY_ENABLE") and float(os.getenv("WIGGLE_REPLAY_COEF", "0.01")) > 0:
++            self._rotate_counts = defaultdict(lambda: defaultdict(Counter))
 +        # rolling window of recent judged groups per data_source for smooth TensorBoard curves & curriculum monitoring
 +        self._suite_rolling: dict[str, dict[str, deque[tuple[int, int]]]] = defaultdict(
 +            lambda: defaultdict(lambda: deque(maxlen=self.SUITE_ROLLING_GROUPS))
@@ -643,7 +739,7 @@ index 02f7323..48434f7 100644
  
      def _validate_mode_config(self) -> None:
          if self.max_inflight_sessions_by_tool and self.max_inflight_sessions is None:
-@@ -44,17 +172,106 @@ class PearReplayBuffer(ReplayBufferAsync):
+@@ -44,17 +176,125 @@ class PearReplayBuffer(ReplayBufferAsync):
  
      def _sync_metadata_from_transfer_queue(self) -> None:
          self.prompt_tool_selections.clear()
@@ -665,7 +761,7 @@ index 02f7323..48434f7 100644
 +        """Session-deduplicated DAPO group filter: when an AgentLoop emits multiple sub-trajectories per session
 +        (e.g. Phase B.1 Grounder + Planner `{uid}_{session_id}_{index}`), judge each session once via its final
 +        (highest-index) output so pass rates, suite metrics, and adaptive sampling are strictly per-session."""
-+        if partition_id == "val" or self.filter_groups_metric is None:
++        if partition_id == "val":
 +            return set(), Counter()
 +
 +        finished_uids = self.finished_keys[partition_id]
@@ -693,27 +789,40 @@ index 02f7323..48434f7 100644
 +                final_key_by_session[sess_k] = (idx, key)
 +
 +        trajectory_keys = [v[1] for v in final_key_by_session.values()]
-+        use_canonical_reward = self.filter_groups_metric == FILTER_GROUPS_REWARD_METRIC
++        use_canonical_reward = self.filter_groups_metric in (None, FILTER_GROUPS_REWARD_METRIC)
 +        metrics_by_uid: dict[str, list[float]] = defaultdict(list)
++        format_trainable_uids: set[str] = set()
 +        missing_metric_uids = new_finished_uids - {k.split("_")[0] for k in trajectory_keys}
 +
 +        if trajectory_keys:
 +            data = tq.kv_batch_get(
 +                keys=trajectory_keys,
 +                partition_id=partition_id,
-+                select_fields=["rm_scores"] if use_canonical_reward else ["extra_fields"],
++                select_fields=["rm_scores", "extra_fields"] if use_canonical_reward else ["extra_fields"],
 +            )
 +            metric_data = list(data["rm_scores"] if use_canonical_reward else data["extra_fields"])
++            extra_data = list(data["extra_fields"])
 +        else:
 +            metric_data = []
++            extra_data = []
 +
-+        for key, value in zip(trajectory_keys, metric_data, strict=True):
++        for key, value, raw_extra in zip(trajectory_keys, metric_data, extra_data, strict=True):
 +            uid = key.split("_")[0]
++            extra_fields = getattr(raw_extra, "data", raw_extra)
++            extra_fields = extra_fields if isinstance(extra_fields, dict) else {}
++            if self._rotate_counts is not None and "episode" in extra_fields:
++                # Only final session outputs carry the executed Planner actions. Includes DAPO rejects.
++                self._count_rotations(self._rotate_counts[partition_id], extra_fields["episode"])
++            counts = extra_fields.get("planner_format_counts")
++            if counts:
++                suite = self.prompt_data_sources[partition_id].get(uid) or "unknown"
++                self._planner_format_counts[partition_id][suite].update(counts)
++                if counts.get("trainable_errors", 0):
++                    format_trainable_uids.add(uid)
 +            if use_canonical_reward:
 +                metrics_by_uid[uid].append(float(value.sum().item()))
 +            else:
-+                extra_fields = getattr(value, "data", value)
-+                reward_extra_info = extra_fields.get("reward_extra_info", {}) if isinstance(extra_fields, dict) else {}
++                reward_extra_info = extra_fields.get("reward_extra_info", {})
 +                if self.filter_groups_metric not in reward_extra_info:
 +                    missing_metric_uids.add(uid)
 +                else:
@@ -727,8 +836,14 @@ index 02f7323..48434f7 100644
 +
 +        for uid in new_finished_uids:
 +            values = metrics_by_uid[uid]
-+            classification_cache[uid] = float(values[0]) if len(values) > 1 and float(np.std(values)) == 0.0 else None
-+            self._on_group_judged(partition_id, uid, values)
++            flat = self.filter_groups_metric is not None and len(values) > 1 and float(np.std(values)) == 0.0
++            keep_format = flat and uid in format_trainable_uids and os.environ.get("WIGGLE_PLANNER_FORMAT_MODE") == "strict"
++            classification_cache[uid] = float(values[0]) if flat and not keep_format else None
++            if keep_format:
++                suite = self.prompt_data_sources[partition_id].get(uid) or "unknown"
++                self._planner_format_counts[partition_id][suite]["flat_groups_kept"] += 1
++            if self.filter_groups_metric is not None:
++                self._on_group_judged(partition_id, uid, values)
 +
 +        filtered_rewards = {uid: reward for uid, reward in classification_cache.items() if reward is not None}
 +        return set(filtered_rewards), Counter(filtered_rewards.values())
@@ -751,9 +866,36 @@ index 02f7323..48434f7 100644
  
      def _refill_evicted(self, evicted_uids: set[str]) -> None:
          # with a session cap, finished and evicted groups alike free room that _refill_free_room refills up to the cap
-@@ -91,23 +308,102 @@ class PearReplayBuffer(ReplayBufferAsync):
+@@ -90,24 +330,138 @@ class PearReplayBuffer(ReplayBufferAsync):
+ 
          return sum(self.rollout_n - stored_session_n[uid] for uid in inflight_uids)
  
++    @staticmethod
++    def _count_rotations(groups, episode):
++        env = episode["env"]
++        if "suite" not in env or "task_id" not in env:
++            return
++        suite = env["suite"]
++        actions = episode["actions"]
++        rotations = [a for a in actions if isinstance(a, dict) and a.get("action") == "rotate"]
++        counts = Counter(episodes=1, actions=len(actions), with_rotate=int(bool(rotations)), rotate=len(rotations),
++                         angle=sum(a.get("angle_deg") is not None for a in rotations),
++                         wrist=sum(a.get("wrist_direction_v1") is not None for a in rotations))
++        outcome = "success" if episode["success"] else "failure"
++        for scope in ("", f"/{suite}", f"/{suite}/task_{env['task_id']}"):
++            groups[scope].update(counts)
++            groups[f"{scope}/{outcome}"].update(counts)
++
++    @staticmethod
++    def _rotation_metrics(groups):
++        result = {}
++        for scope, counts in groups.items():
++            prefix = "rollout" + scope
++            for key, metric in (("rotate", "rotate"), ("angle", "angle_rotate"), ("wrist", "wrist_rotate")):
++                result[f"{prefix}/{metric}_rate"] = counts[key] / max(1, counts["actions"])
++            result[f"{prefix}/episodes_with_rotate_rate"] = counts["with_rotate"] / counts["episodes"]
++        return result
++
      def _pass_rate_metrics(self, partition_id: str) -> dict:
 -        """The DAPO metric's per-group mean over the groups judged since the last sample, for a 0/1 reward: the
 -        policy's pass rate on this step's prompts (avg@n), also over each tool's groups (avg@n/<tool>), and the share of
@@ -763,8 +905,17 @@ index 02f7323..48434f7 100644
 +        avg@n, per-tool avg@n/<tool>, per-data_source (suite) step/rolling/unbiased-macro rates, and adaptive sampler
 +        telemetry."""
          group_pass_rates = self._group_pass_rates.pop(partition_id, [])
++        format_counts = self._planner_format_counts.pop(partition_id, {})
++        format_metrics = {}
++        if format_counts:
++            from wiggle2click.planner_format import planner_format_metrics
++
++            format_metrics = planner_format_metrics(format_counts, f"{self._metrics_prefix(partition_id)}/planner_format")
++        if self._rotate_counts is not None:
++            format_metrics.update(self._rotation_metrics(self._rotate_counts.pop(partition_id, {})))
          if not group_pass_rates:
-             return {}
+-            return {}
++            return format_metrics
  
 -        rates = np.array([rate for rate, _ in group_pass_rates])
 +        rates = np.array([entry[0] for entry in group_pass_rates], dtype=np.float64)
@@ -773,6 +924,7 @@ index 02f7323..48434f7 100644
 +        tot_succ = sum(entry[3] for entry in group_pass_rates)
 +        tot_samples = sum(entry[4] for entry in group_pass_rates)
 +        metrics: dict[str, float] = {
++            **format_metrics,
              f"{prefix}/filter_groups/avg@n": float(rates.mean()),
              f"{prefix}/filter_groups/passrate/zero": float((rates <= 0.0).mean()),
              f"{prefix}/filter_groups/passrate/one": float((rates >= 1.0).mean()),
@@ -862,7 +1014,7 @@ index 02f7323..48434f7 100644
 +
          return metrics
 diff --git a/pear/trainer/trainer.py b/pear/trainer/trainer.py
-index 3eef66a..89445fa 100644
+index 3eef66a..575567b 100644
 --- a/pear/trainer/trainer.py
 +++ b/pear/trainer/trainer.py
 @@ -1,15 +1,24 @@
@@ -981,7 +1133,7 @@ index 3eef66a..89445fa 100644
      @staticmethod
      def _take_tool_room(
          free_sessions_by_tool: dict[str, int], tool_selection: list[str] | None, session_n: int
-@@ -136,6 +202,34 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
+@@ -136,6 +202,52 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
          super().__init__(config)
          # restored in-flight prompt groups the refill sends first, under the session cap
          self._reissue_queue: list[RestoredGroup] = []
@@ -989,6 +1141,24 @@ index 3eef66a..89445fa 100644
 +        self._adaptive_startup_offset_done = False
 +        self._joint_grounder_enabled = _env_flag("WIGGLE_JOINT_GROUNDER", False)
 +        self._stateless_planner_enabled = _env_flag("WIGGLE_STATELESS_PLANNER", False)
++        self._planner_replay = None
++        if _env_flag("WIGGLE_REPLAY_ENABLE"):
++            from wiggle2click.planner_replay import Config, PlannerIndex
++
++            replay_cfg = Config.read()
++            if replay_cfg is not None:
++                if not self._stateless_planner_enabled:
++                    raise ValueError("Planner replay requires stateless Planner turns")
++                self._planner_replay = PlannerIndex(replay_cfg)
++        self._planner_format_penalty = 0.0
++        if os.environ.get("WIGGLE_PLANNER_FORMAT_MODE", "compat") != "compat":
++            from wiggle2click.planner_format import planner_format_mode, planner_format_penalty
++
++            if planner_format_mode() == "strict":
++                adv = config.algorithm.adv_estimator
++                if not self._stateless_planner_enabled or getattr(adv, "value", adv) != "grpo" or self.use_critic:
++                    raise ValueError("Strict Planner format training requires stateless outcome-GRPO without a critic")
++                self._planner_format_penalty = planner_format_penalty()
 +        self._grounder_adv_scale = float(os.environ.get("WIGGLE_GROUNDER_ADV_SCALE", "1.5") or "1.5")
 +        self._grounder_epi_gating = _env_flag("WIGGLE_GROUNDER_EPI_GATING", True)
 +        self._grounder_neg_consistent_scale = float(
@@ -1016,7 +1186,7 @@ index 3eef66a..89445fa 100644
  
      def _setup(self) -> None:
          # next to hybrid replicas the standalone ranks follow theirs, which the training worker group sets
-@@ -248,6 +342,73 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
+@@ -248,6 +360,73 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
          if self.replay_buffer.max_inflight_sessions is None:
              super()._add_batch_to_generate()
  
@@ -1090,7 +1260,7 @@ index 3eef66a..89445fa 100644
      def _add_prompts_to_generate(self, num_prompts: int, free_sessions_by_tool: dict[str, int] | None = None) -> int:
          """Fill the room of num_prompts groups' sessions, the queued restored groups' sessions before fresh prompts; a
          group whose row selects a tool without room for its sessions (free_sessions_by_tool, by tool) stays out."""
-@@ -275,8 +436,20 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
+@@ -275,8 +454,20 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
          if free_session_n < rollout_n:
              return len(reissue_groups)
  
@@ -1112,7 +1282,7 @@ index 3eef66a..89445fa 100644
              return len(reissue_groups) + self._submit_batch_to_rollout(batch)
  
          # fresh prompts one at a time (an async dataloader fetches single prompts): one whose tool has no room is
-@@ -311,3 +484,673 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
+@@ -311,3 +502,713 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
              tags = [{"is_prompt": True, "status": "pending", "global_steps": dispatch_step} for _ in uids]
              tq.kv_batch_put(keys=uids, partition_id=partition_id, tags=tags)
              self.agent_loop_manager.generate_sequences(batch)
@@ -1379,6 +1549,8 @@ index 3eef66a..89445fa 100644
 +            extra_fields_list = ef_col.tolist() if hasattr(ef_col, "tolist") else list(ef_col)
 +
 +        row_adv_scalars = [0.0] * n_rows
++        format_penalty = getattr(self, "_planner_format_penalty", 0.0)
++        format_updates = {}
 +        grounder_records: list[tuple[int, float, int]] = []
 +        planner_trajs = 0
 +        grounder_subtrajs = 0
@@ -1468,6 +1640,11 @@ index 3eef66a..89445fa 100644
 +            else:
 +                planner_trajs += 1
 +                planner_tokens += tok_n
++                if format_penalty and tok_n and role == "planner" and ef.get("planner_format_trainable") is True:
++                    # Replace the normalized/broadcast outcome, don't subtract from a possibly positive value.
++                    ep_adv = -format_penalty
++                    suite = ef.get("planner_format_suite", "unknown")
++                    format_updates[suite] = format_updates.get(suite, 0) + 1
 +                row_adv_scalars[i] = float(ep_adv)
 +                eff_p_tok_weight += abs(float(ep_adv)) * float(tok_n)
 +
@@ -1508,6 +1685,10 @@ index 3eef66a..89445fa 100644
 +        )
 +        batch = tq.kv_batch_put(keys=batch.keys, partition_id=batch.partition_id, fields=upd)
 +        t_put = _time.perf_counter()
++        for suite, count in format_updates.items():
++            metrics[f"training/planner_format/{suite}/penalized_rows"] = count
++        if format_penalty:
++            metrics["training/planner_format/overall/penalized_rows"] = sum(format_updates.values())
 +
 +        self._emit_joint_grounder_metrics(
 +            metrics,
@@ -1573,6 +1754,10 @@ index 3eef66a..89445fa 100644
 +        )
 +
 +        grounder_keys: list[str] = []
++        format_keys: list[str] = []
++        format_advs = []
++        format_penalty = getattr(self, "_planner_format_penalty", 0.0)
++        format_updates = {}
 +        scaled_advs = []
 +        scaled_rets = []
 +        planner_trajs = 0
@@ -1678,6 +1863,12 @@ index 3eef66a..89445fa 100644
 +            else:
 +                planner_trajs += 1
 +                planner_tokens += tok_n
++                if format_penalty and tok_n and role == "planner" and ef.get("planner_format_trainable") is True:
++                    ep_adv = -format_penalty
++                    format_keys.append(batch.keys[i])
++                    format_advs.append(mask_f * ep_adv)
++                    suite = ef.get("planner_format_suite", "unknown")
++                    format_updates[suite] = format_updates.get(suite, 0) + 1
 +                eff_p_tok_weight += abs(float(ep_adv)) * float(tok_n)
 +
 +        mean_g_adv_raw = (sum_grounder_adv / grounder_subtrajs) if grounder_subtrajs > 0 else 0.0
@@ -1706,17 +1897,22 @@ index 3eef66a..89445fa 100644
 +            scaled_advs = final_advs
 +            scaled_rets = final_rets
 +
-+        if grounder_keys:
++        update_keys = grounder_keys + format_keys
++        if update_keys:
 +            import torch
 +
 +            upd = TensorDict(
 +                {
-+                    "advantages": torch.nested.as_nested_tensor(scaled_advs, layout=torch.jagged),
-+                    "returns": torch.nested.as_nested_tensor(scaled_rets, layout=torch.jagged),
++                    "advantages": torch.nested.as_nested_tensor(scaled_advs + format_advs, layout=torch.jagged),
++                    "returns": torch.nested.as_nested_tensor(scaled_rets + format_advs, layout=torch.jagged),
 +                },
-+                batch_size=len(grounder_keys),
++                batch_size=len(update_keys),
 +            )
-+            tq.kv_batch_put(keys=grounder_keys, partition_id=batch.partition_id, fields=upd)
++            tq.kv_batch_put(keys=update_keys, partition_id=batch.partition_id, fields=upd)
++        for suite, count in format_updates.items():
++            metrics[f"training/planner_format/{suite}/penalized_rows"] = count
++        if format_penalty:
++            metrics["training/planner_format/overall/penalized_rows"] = sum(format_updates.values())
 +
 +        self._emit_joint_grounder_metrics(
 +            metrics,
@@ -1780,10 +1976,24 @@ index 3eef66a..89445fa 100644
 +        }
 +        batch.extra_info.update(extra_info)
 +
-+        output: TensorDict = self.actor_rollout_wg.update_actor(batch)
++        # The accepted update, never rollout dispatch, refill or advantage computation.
++        replay = getattr(self, "_planner_replay", None)
++        plan = replay.plan(self.global_steps) if replay is not None else None
++        if plan is not None:
++            batch.extra_info["planner_replay_plan"] = plan
++        try:
++            output: TensorDict = self.actor_rollout_wg.update_actor(batch)
++        finally:
++            batch.extra_info.pop("planner_replay_plan", None)
 +        output = rename_dict(output["metrics"], "actor/")
 +        output["perf/mfu/actor"] = output.pop("actor/mfu")
 +        actor_metrics = reduce_metrics(output)
++        if plan is not None:
++            for key in list(actor_metrics):
++                if key.startswith("actor/replay/"):
++                    actor_metrics[key.removeprefix("actor/")] = actor_metrics.pop(key)
++            if actor_metrics.get("replay/sample_count") != replay.cfg.batch:
++                raise RuntimeError("Actor did not execute the expected Planner replay batch")
 +        metrics.update(actor_metrics)
 +        return batch
 diff --git a/pear/agent_loop/grounder_proxy.py b/pear/agent_loop/grounder_proxy.py
@@ -2315,3 +2525,91 @@ index 0000000..a522f89
 +                ],
 +            }
 +        )
+diff --git a/3rdparty/verl/patches/0054-preserve-planner-finish-reason.patch b/3rdparty/verl/patches/0054-preserve-planner-finish-reason.patch
+new file mode 100644
+index 0000000..b103d18
+--- /dev/null
++++ b/3rdparty/verl/patches/0054-preserve-planner-finish-reason.patch
+@@ -0,0 +1,42 @@
++From: Wiggle2Click bridge <wiggle2click@localhost>
++Date: Wed, 16 Dec 2026 22:00:00 +0800
++Subject: [PATCH] rollout: preserve raw Planner finish reason
++
++Keep engine finish metadata through the async partial-rollout client.
++
++---
++diff --git a/verl/workers/rollout/llm_server.py b/verl/workers/rollout/llm_server.py
++index 3799299..83a77e7 100644
++--- a/verl/workers/rollout/llm_server.py
+++++ b/verl/workers/rollout/llm_server.py
++@@ -332,6 +332,9 @@ class FullyAsyncLLMServerClient(LLMServerClient):
++             if output.num_preempted is not None:
++                 final_output.num_preempted += output.num_preempted
++             final_output.stop_reason = output.stop_reason
+++            final_output.extra_fields["planner_finish_reason"] = output.extra_fields.get(
+++                "planner_finish_reason", output.stop_reason
+++            )
++ 
++             # carry the initial prefill's prefix-cache hit count forward
++             if num_cached_tokens is None:
++@@ -348,6 +351,8 @@ class FullyAsyncLLMServerClient(LLMServerClient):
++                 sampling_params[limit_key] = original_max_tokens - len(final_output.token_ids)
++                 if len(final_output.token_ids) >= original_max_tokens:
++                     final_output.stop_reason = "length"
+++                    if final_output.extra_fields["planner_finish_reason"] not in ("stop", "length"):
+++                        final_output.extra_fields["planner_finish_reason"] = "length"
++                     break
++ 
++             # 4. check stop reason
++diff --git a/verl/workers/rollout/vllm_rollout/vllm_async_server.py b/verl/workers/rollout/vllm_rollout/vllm_async_server.py
++index d710a36..0d6f208 100644
++--- a/verl/workers/rollout/vllm_rollout/vllm_async_server.py
+++++ b/verl/workers/rollout/vllm_rollout/vllm_async_server.py
++@@ -745,6 +745,7 @@ class vLLMHttpServer:
++ 
++         # Determine stop reason from finish_reason
++         finish_reason = final_res.outputs[0].finish_reason
+++        extra_fields["planner_finish_reason"] = finish_reason
++         if finish_reason == "abort":
++             stop_reason = "aborted"
++         elif finish_reason in ("stop", "length"):
+diff --git a/pear/trainer/engine.py b/pear/trainer/engine.py
+index d3c744e..a650b7b 100644
+--- a/pear/trainer/engine.py
++++ b/pear/trainer/engine.py
+@@ -101,15 +101,32 @@ class PearFSDPEngine(FSDPEngineWithLMHead):
+         self, data: TensorDict, loss_function: Callable, forward_only: bool = False
+     ) -> list[TensorDict]:
+         run = partial(super().forward_backward_batch, data, loss_function, forward_only)
+-        if not self.use_gpu_backend:
+-            return run()
+ 
+         # a batch the GPU backend gives up after running it runs again: without the gradients of the run given up
+         def before_rerun() -> None:
+             if not forward_only:
+                 self.optimizer_zero_grad()
+ 
+-        return self.kernels.run_checked(run, before_rerun)
++        output = self.kernels.run_checked(run, before_rerun) if self.use_gpu_backend else run()
++        # veRL sets this flag only on the final mini-batch of the final PPO epoch.
++        if not forward_only and "planner_replay_plan" in data and tu.get(data, "update_lr_scheduler", False):
++            from wiggle2click.planner_replay import backward
++
++            plan = tu.get(data, "planner_replay_plan")
++            if self.use_gpu_backend:
++                # Use the kernels' BF16 path: an FP16 retry must never zero already accumulated RL grads.
++                from pear.models.qwen3_5.trainer.operands import Fp16Operands
++
++                previous = Fp16Operands.is_enabled
++                Fp16Operands.is_enabled = False
++                try:
++                    replay_metrics = backward(self, plan)
++                finally:
++                    Fp16Operands.is_enabled = previous
++            else:
++                replay_metrics = backward(self, plan)
++            output["metrics"].update(replay_metrics)
++        return output
+ 
+     def prepare_model_inputs(self, micro_batch: TensorDict) -> tuple[dict, dict]:
+         model_inputs, output_args = super().prepare_model_inputs(micro_batch)

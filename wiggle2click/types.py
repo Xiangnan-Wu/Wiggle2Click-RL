@@ -206,3 +206,7 @@ class ServoOutcome:
     epipolar_residual: float = 0.0
     message: str = ""
     trajectory_errors: list[float] = field(default_factory=list)
+    exit_reason: str = "not_servo"
+    iterations: int = 0
+    legacy_message: Optional[str] = None
+    diagnostics: dict = field(default_factory=dict)

@@ -44,6 +44,7 @@ from pear.sim.schemas import EnvResult, ServerContext
 
 from wiggle2click.agent import WiggleToClickAgent, WiggleToClickConfig
 from wiggle2click.geometry import ProbeConfig
+from wiggle2click.planner_format import planner_format_mode
 from wiggle2click.servo import BroydenServoConfig
 from wiggle2click.types import CameraBatch, GUICommand
 from wiggle2click.vlm import (
@@ -52,6 +53,7 @@ from wiggle2click.vlm import (
     PURE_AIR_SYSTEM_PROMPT,
     PURE_RL_DIRECT_COORDS_SYSTEM_PROMPT,
     PURE_SYSTEM_PROMPT,
+    gui_command_from_action,
     parse_gui_command,
     render_cursor_overlay_views,
 )
@@ -121,6 +123,9 @@ class WiggleLiberoEnv(StatefulEnv):
         "reprobes",
         "grounding_time_s",
         "servo_steps",
+        "servo_iterations",
+        "exit_reason",
+        "executor",
     )
 
     # Process-wide caches (stay warm across episodes when REUSE_PROCESS=True)
@@ -308,7 +313,7 @@ class WiggleLiberoEnv(StatefulEnv):
             raise InvalidAction("action must be a JSON object with an 'action' key")
         clean_action = {k: v for k, v in action.items() if not str(k).startswith("_grounder_")}
         try:
-            cmd = parse_gui_command(json.dumps(clean_action))
+            cmd = cls._decode_action(clean_action)
         except Exception as exc:
             raise InvalidAction(str(exc)) from None
 
@@ -333,6 +338,12 @@ class WiggleLiberoEnv(StatefulEnv):
                 raise InvalidAction(
                     "direct_coords mode requires start_target='current' (or explicit start/end coords) and direction_v1"
                 )
+
+    @staticmethod
+    def _decode_action(action: dict) -> GUICommand:
+        if planner_format_mode() == "strict":
+            return gui_command_from_action(action, text=json.dumps(action))
+        return parse_gui_command(json.dumps(action))
 
     @classmethod
     def format_turn_text(cls, result: EnvResult, reminder: str) -> str:
@@ -670,6 +681,9 @@ class WiggleLiberoEnv(StatefulEnv):
             "reprobes": 0,
             "grounding_time_s": 0.0,
             "servo_steps": 0,
+            "servo_iterations": 0,
+            "exit_reason": None,
+            "executor": None,
         }
 
     def step(self, action: dict[str, Any]) -> EnvResult:
@@ -682,7 +696,7 @@ class WiggleLiberoEnv(StatefulEnv):
         if proxy_url and hasattr(self.agent.vlm, "set_joint_grounder"):
             self.agent.vlm.set_joint_grounder(str(proxy_url), str(proxy_ep_uid or ""))
 
-        cmd = parse_gui_command(json.dumps(clean_action))
+        cmd = self._decode_action(clean_action)
         # Reuse cached stationary frame from open() / previous step() so SAM 2.1 sees the EXACT 1-to-1
         # frame stream of v9.8.5b `run_episode()` with zero redundant stationary-frame updates!
         if self._last_batch is not None:
@@ -738,6 +752,9 @@ class WiggleLiberoEnv(StatefulEnv):
         else:
             reward = 0.0
 
+        diagnostics = getattr(outcome, "diagnostics", None)
+        if os.getenv("WIGGLE_EXECUTOR_LOG") == "off":
+            diagnostics = None
         resolved_cmd = self._resolved_cmd_summary(cmd)
         g_time_s = self._grounding_time_s(cmd)
 
@@ -746,6 +763,9 @@ class WiggleLiberoEnv(StatefulEnv):
         if not done:
             batch_after = self.env.read_cameras()
             self.agent.state = self.agent.tracker.update(batch_after)
+            if diagnostics:
+                from wiggle2click.execution import vector
+                diagnostics["display_tcp"] = vector(self.agent.state.tcp_pixels())
             self._last_batch = batch_after
             images = self._render_result_images(batch_after)
             cursor_text = self.agent.format_cursor_and_gripper_text(
@@ -775,6 +795,9 @@ class WiggleLiberoEnv(StatefulEnv):
             "reprobes": int(outcome.reprobe_count),
             "grounding_time_s": g_time_s,
             "servo_steps": int(outcome.steps_taken),
+            "servo_iterations": int(getattr(outcome, "iterations", 0)),
+            "exit_reason": getattr(outcome, "exit_reason", "unknown"),
+            "executor": diagnostics,
         }
 
     def close(self) -> None:

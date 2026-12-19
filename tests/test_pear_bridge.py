@@ -1476,14 +1476,12 @@ def test_fast_grpo_advantage_single_pass_and_parity():
     exec("class _PatchedTrainer(_BaseTrainer):\n" + tr_method_src + "\n", tr_ns)
 
     trainer = tr_ns["_PatchedTrainer"]()
-    trainer.config = SimpleNamespace(
-        algorithm={
-            "adv_estimator": "grpo",
-            "use_kl_in_reward": False,
-            "norm_adv_by_std_in_grpo": True,
-            "rollout_correction": {"bypass_mode": True},
-        }
-    )
+    # Match Hydra's attribute and mapping access in the production GRPO gate.
+    from omegaconf import OmegaConf
+    trainer.config = OmegaConf.create({"algorithm": {
+        "adv_estimator": "grpo", "use_kl_in_reward": False,
+        "norm_adv_by_std_in_grpo": True, "rollout_correction": {"bypass_mode": True},
+    }})
     trainer._joint_grounder_enabled = True
     trainer._stateless_planner_enabled = True
     trainer._grounder_adv_scale = 2.5

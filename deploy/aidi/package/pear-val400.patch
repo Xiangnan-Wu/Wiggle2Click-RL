@@ -1,0 +1,84 @@
+--- a/pear/trainer/trainer.py
++++ b/pear/trainer/trainer.py
+@@ -248,6 +248,13 @@
+                 self._grounder_epi_tau,
+                 self._grounder_adv_mean_cap,
+             )
++
++    def _validate(self):
++        if os.path.basename(self.config.data.val_files[0]) == "libero_val400.json":
++            from wiggle2click.libero_validation import validate
++
++            return validate(self)
++        return super()._validate()
+ 
+     def _setup(self) -> None:
+         # next to hybrid replicas the standalone ranks follow theirs, which the training worker group sets
+--- a/pear/agent_loop/agent_loop.py
++++ b/pear/agent_loop/agent_loop.py
+@@ -74,7 +74,8 @@
+             )
+ 
+         grounder_outputs: list[AgentLoopOutput] = []
+-        record_subtrajs = bool(sampling_params.get("topk_log_probs", 0) > 0 or not self.rollout_config.topk_log_probs)
++        self._val400 = bool(kwargs["extra_info"].get("wiggle_val400", False))
++        record_subtrajs = not self._val400 and bool(sampling_params.get("topk_log_probs", 0) > 0 or not self.rollout_config.topk_log_probs)
+         for restart in range(self.MAX_RESTARTS + 1):
+             self.episode, self.end_reason = Episode(json.loads(kwargs["extra_info"]["env"])), None
+             self._system_prompt = ""
+@@ -82,7 +83,7 @@
+             self._planner_turn_outputs = []
+             self._planner_format_counts = Counter() if watch_format else None
+             if self._grounder_proxy is not None:
+-                self._grounder_proxy.register_episode(self.episode.uid, record=record_subtrajs)
++                self._grounder_proxy.register_episode(self.episode.uid, record=record_subtrajs, validation=self._val400)
+             try:
+                 output = await super().run(sampling_params, **kwargs)
+                 if self._grounder_proxy is not None:
+@@ -142,8 +143,11 @@
+         if self._planner_format_counts is not None:
+             output.extra_fields["planner_format_counts"] = dict(self._planner_format_counts)
+             record["planner_format_counts"] = output.extra_fields["planner_format_counts"]
+-        logger.warning("EPISODE_END %s", record)
+-        ProgressTracker.report_trajectory(record)
++        if self._val400:
++            logger.warning("LIBERO_VAL_EPISODE %s", record)
++        else:
++            logger.warning("EPISODE_END %s", record)
++            ProgressTracker.report_trajectory(record)
+ 
+         sub_outputs: list[AgentLoopOutput] = []
+         if record_subtrajs:
+@@ -203,7 +207,8 @@
+         )
+         if self._planner_format_counts is not None:
+             await self._inspect_planner_turn(agent_data)
+-        await self._log_turn(agent_data)
++        if not self._val400:
++            await self._log_turn(agent_data)
+ 
+         # the state the base class returned is not used: the turn's outcome is read from what it left, in this order
+         if len(agent_data.response_mask) >= self.response_budget:  # this turn used up the episode's token budget
+--- a/pear/agent_loop/grounder_proxy.py
++++ b/pear/agent_loop/grounder_proxy.py
+@@ -331,9 +331,10 @@
+             self.max_subtrajs_per_ep,
+         )
+ 
+-    def register_episode(self, episode_uid: str, *, record: bool = True) -> None:
++    def register_episode(self, episode_uid: str, *, record: bool = True, validation: bool = False) -> None:
+         self._episodes[str(episode_uid)] = {
+             "record": bool(record),
++            "validation": validation,
+             "outputs": [],
+             "calls": 0,
+             "epi_by_pair": {},
+@@ -435,7 +436,7 @@
+ 
+         # Enforce exact full-policy sampling (top_p=1.0, top_k=-1) for PEAR score centering compatibility
+         sp: dict[str, Any] = {
+-            "temperature": self.grounder_temperature,
++            "temperature": 0.0 if ep_state and ep_state["validation"] else self.grounder_temperature,
+             "top_p": 1.0,
+             "top_k": -1,
+             "repetition_penalty": 1.0,

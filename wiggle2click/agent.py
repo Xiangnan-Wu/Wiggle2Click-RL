@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Optional
 import numpy as np
 
+from wiggle2click import execution as ex
 from wiggle2click.discovery import (
+    _deterministic,
     DiscoveryConfig,
     reanchor_held_hand_by_wiggle,
     reanchor_open_fingertips_in_place,
@@ -76,6 +79,9 @@ class TurnTrace:
     epipolar_rejected: bool = False
     epipolar_residual: float = 0.0
     servo_steps: int = 0
+    servo_iterations: int = 0
+    exit_reason: str = "not_servo"
+    executor: dict = field(default_factory=dict)
     final_pixel_error: float = 0.0
     reprobe_count: int = 0
     vlm_time_s: float = 0.0
@@ -122,6 +128,8 @@ class WiggleToClickAgent:
             prober=self.prober,
             config=self.config.servo,
         )
+        # Planner history is part of the policy input; opt in to new text separately.
+        self.servo.legacy_feedback = os.getenv("WIGGLE_SERVO_FEEDBACK_V2") != "1"
         self.J: Optional[np.ndarray] = None
         self.state: Optional[TrackingState] = None
         self._gripper_cmd_state: str = "open"
@@ -441,6 +449,7 @@ class WiggleToClickAgent:
         )
         h1 = np.asarray(hint_tcp_4[0:2], dtype=np.float64) if hint_tcp_4 is not None else None
         h2 = np.asarray(hint_tcp_4[2:4], dtype=np.float64) if hint_tcp_4 is not None else None
+        ex.reanchoring(self.state, self.J)
         k1, k2, b_restored, fg_masks, (ok1, ok2) = reanchor_open_fingertips_in_place(
             env,
             J_tcp=J_tcp_now,
@@ -451,6 +460,17 @@ class WiggleToClickAgent:
             hint_tcp_v1=h1,
             hint_tcp_v2=h2,
         )
+        if _deterministic() and num_kpts >= 2:
+            # Preserve cross-view pairing: swap both views together if available.
+            previous = self.state.pixels.reshape(2, -1, 2)
+            visible = self.state.visibility.reshape(2, -1, 2)
+            votes = [np.dot(k[1] - k[0], p[1] - p[0])
+                     for k, p, w, ok in zip((k1, k2), previous, visible, (ok1, ok2))
+                     if ok and np.min(w[:2]) > 0.2]
+            if sum(votes) < 0:
+                for points, valid in ((k1, ok1), (k2, ok2)):
+                    if valid:
+                        points[:2] = points[[1, 0]]
         if not (ok1 or ok2):
             return False
         # If one view was self-occluded behind the tilted wrist, anchor it cleanly around the pinned
@@ -490,6 +510,7 @@ class WiggleToClickAgent:
             3 if (self.config.dof >= 6 or self.config.track_wrist_handle)
             else (1 if self.config.mode in ("tcp", "tool_tip") else 2)
         )
+        ex.reanchoring(self.state, self.J)
         k1, k2, b_restored, fg_masks = reanchor_held_hand_by_wiggle(
             env,
             dof=self.config.dof,
@@ -601,12 +622,14 @@ class WiggleToClickAgent:
         if end_view1 is not None and end_view2 is not None:
             e1 = norm1000_to_pixels(end_view1, batch.shape1)
             e2 = norm1000_to_pixels(end_view2, batch.shape2)
+            ex.record(raw_target=ex.vector(np.r_[e1, e2]), target_kind="wrist")
             du_w_tgt = np.concatenate([e1 - u_tcp_now[0:2], e2 - u_tcp_now[2:4]])
             w_raw = np.linalg.lstsq(J_tcp, du_w_tgt, rcond=None)[0]
             wn = float(np.linalg.norm(w_raw))
             if wn > 1e-5:
                 w_tgt = w_raw / wn
         elif direction_v1 is not None:
+            ex.record(target_kind="wrist_direction", direction_v1=ex.vector(direction_v1))
             d_v1 = np.asarray(direction_v1, dtype=np.float64).ravel()[:2]
             dn = float(np.linalg.norm(d_v1))
             if dn > 1e-6:
@@ -720,12 +743,16 @@ class WiggleToClickAgent:
         ):
             try:
                 relocked = self._reanchor_open_fingertips(env, hint_tcp_4=u_tcp_now)
+            except ex.UnreliableJacobian:
+                raise
             except Exception:
                 relocked = False
         if not relocked:
             if float(np.sum(self.state.tcp_visibility())) < 0.25:
                 try:
                     self._reanchor_while_holding(env)
+                except ex.UnreliableJacobian:
+                    raise
                 except Exception:
                     pass
             self.J, self.state = self.prober.probe_translation(env, self.tracker, self.J)
@@ -751,7 +778,68 @@ class WiggleToClickAgent:
             ),
         )
 
-    def execute_command(
+    def execute_command(self, env, cmd: GUICommand, batch: CameraBatch):
+        if (cmd.action not in ("click", "drag", "rotate", "pinch") or self.state is None
+                or (os.getenv("WIGGLE_EXECUTOR_LOG") == "off"
+                    and not ex.enabled("VERIFY_CONVERGENCE")
+                    and os.getenv("WIGGLE_VALIDATE_JACOBIAN", "0") == "0")):
+            return self._execute_command(env, cmd, batch)
+        trace = ex.new_trace(self.state)
+        trace["action"] = cmd.action
+        if cmd.action == "click" and cmd.target is not None:
+            trace["target_kind"] = "air" if cmd.grounder_mode == "point_2d" else "solid"
+        token = ex.current.set(trace)
+        try:
+            try:
+                if getattr(self, "_needs_probe", False):
+                    self.J, self.state = self.prober.probe_translation(env, self.tracker, self.J)
+                    self._needs_probe = False
+                outcome, line, point = self._execute_command(env, cmd, batch)
+            except ex.UnreliableJacobian as exc:
+                self.state = exc.state
+                self._needs_probe = True
+                for phase in trace["phases"]:
+                    if "final" not in phase:
+                        # Log the measured endpoint, never describe a rejected
+                        # mapping as valid or use the old J to compute its rank.
+                        locks = phase.get("locks")
+                        vis = self.state.tcp_visibility(locked_modes=locks)
+                        tcp = self.state.tcp_pixels(locked_modes=locks)
+                        err = tcp - np.array(phase["target"], dtype=float)
+                        views = int((vis.reshape(2,2) > .2).any(axis=1).sum())
+                        phase.update(exit_reason="jacobian_unreliable", converged=False, final=dict(
+                            tcp=ex.vector(tcp), anchor=ex.modes(self.state, locks),
+                            visibility=ex.vector(vis), views=views, rank=None,
+                            pixel_errors=ex.vector(np.linalg.norm(err.reshape(2,2), axis=1)),
+                            weighted_rms=ex.vector([self.servo.weighted_rms_error(err, vis)])[0]))
+                        trace["single_view"] |= phase["single_view"] or views < 2
+                outcome = ServoOutcome(
+                    converged=False, contact_triggered=False, steps_taken=0,
+                    final_pixel_error=float("inf"), reprobe_count=0,
+                    exit_reason="jacobian_unreliable",
+                    message="Alignment unverified: tracking failed after micro-probe.")
+                line = point = None
+            if outcome.epipolar_rejected:
+                outcome.exit_reason = "epipolar_rejected"
+            phases = trace["phases"]
+            if phases:
+                outcome.iterations = sum(p["iterations"] for p in phases) + trace.get("axis_moves", 0)
+                outcome.steps_taken = sum(p["moves"] for p in phases) + trace.get("axis_moves", 0)
+            elif "axis_moves" in trace:
+                outcome.iterations = trace["axis_moves"]
+            outcome.reprobe_count = trace.get("reprobes", outcome.reprobe_count)
+            trace.update(exit_reason=outcome.exit_reason, moves=outcome.steps_taken,
+                         converged=bool(outcome.converged),
+                         iterations=outcome.iterations, reprobes=outcome.reprobe_count,
+                         end_tcp=ex.vector(self.state.tcp_pixels()))
+            if not trace["detailed"]:
+                trace.pop("before_reanchor", None)
+            outcome.diagnostics = trace
+            return outcome, line, point
+        finally:
+            ex.current.reset(token)
+
+    def _execute_command(
         self,
         env,
         cmd: GUICommand,
@@ -778,7 +866,7 @@ class WiggleToClickAgent:
                 self._held_span_px = 0.0
                 # Clean post-release disengage: back off 6 cm straight along wrist axis +w_curr so open fingers
                 # cleanly clear the released object/rim (including thin objects or dual-arm shared workspace).
-                if was_holding_before or was_closed_before:
+                if (was_holding_before or was_closed_before) and not getattr(self, "_needs_probe", False):
                     J_tcp_rel = extract_tcp_jacobian_4x3(self.J)
                     w_rel = self._current_wrist_axis_3d(J_tcp_rel)
                     retract_m = 0.06
@@ -850,12 +938,16 @@ class WiggleToClickAgent:
                     try:
                         self._reanchor_while_holding(env)
                         J_tcp = extract_tcp_jacobian_4x3(self.J)
+                    except ex.UnreliableJacobian:
+                        raise
                     except Exception:
                         pass
                 elif (not self._is_holding_object(env)) and self._gripper_cmd_state == "open" and self._fingertips_lost():
                     try:
                         if self._reanchor_open_fingertips(env):
                             J_tcp = extract_tcp_jacobian_4x3(self.J)
+                    except ex.UnreliableJacobian:
+                        raise
                     except Exception:
                         pass
             grounded_note = ""
@@ -930,6 +1022,7 @@ class WiggleToClickAgent:
                 u2 = norm1000_to_pixels(cmd.view2, batch.shape2)
                 u_target_raw = np.concatenate([u1, u2])
 
+            ex.record(raw_target=ex.vector(u_target_raw))
             if self.config.enable_epipolar_check and not skip_epi:
                 epi = epipolar_consistency_check(
                     self.J, u_target_raw - self.state.tcp_pixels(), tau_epi=self.config.tau_epi
@@ -962,6 +1055,7 @@ class WiggleToClickAgent:
             is_cur_tgt = (cmd.target or "").strip().lower() in ("current", "current_tcp", "here", "self")
             from .vlm import is_air_space_query
             is_air_waypoint = bool((cmd.grounder_mode == "point_2d") or is_air_space_query(cmd.target))
+            ex.record(target_kind="air" if is_air_waypoint else "solid")
             did_hover = False
             moved_to_target = False
             outcome: Optional[ServoOutcome] = None
@@ -1036,7 +1130,10 @@ class WiggleToClickAgent:
                             hit_contact = True
                             break
                     err_in = float(np.linalg.norm(self.state.tcp_pixels() - u_target_raw))
+                    axis_reason = "contact_triggered" if hit_contact else "axis_insert"
+                    ex.axis_end(self.state, u_target_raw, steps_in, axis_reason, self.J, self.servo)
                     outcome = ServoOutcome(
+                        exit_reason=axis_reason,
                         converged=(not hit_contact),
                         contact_triggered=hit_contact,
                         steps_taken=steps_in,
@@ -1385,6 +1482,8 @@ class WiggleToClickAgent:
             ):
                 try:
                     self._reanchor_open_fingertips(env)
+                except ex.UnreliableJacobian:
+                    raise
                 except Exception:
                     pass
 
@@ -1736,6 +1835,8 @@ class WiggleToClickAgent:
                 e2 = norm1000_to_pixels(cmd.end_view2, batch.shape2)
                 u_end_raw = np.concatenate([e1, e2])
 
+            ex.record(raw_start=ex.vector(u_start_raw), raw_target=ex.vector(u_end_raw),
+                      target_kind="direction" if p_hat is not None else "unknown")
             if self.config.enable_epipolar_check:
                 checks = []
                 if not skip_epi_start:
@@ -1782,6 +1883,7 @@ class WiggleToClickAgent:
 
             total_steps = 0
             total_reprobes = 0
+            legacy_extra = 0
             if not is_start_curr:
                 u_start = u_start_raw + z_off_m * J_tcp[:, 2]
                 self._emit_target("DRAG START ALIGN", u_start, cmd.grounding_info)
@@ -1789,6 +1891,10 @@ class WiggleToClickAgent:
                     env, self.tracker, self.J, u_start, tcp_only=True, stop_on_contact=True
                 )
                 total_steps += out1.steps_taken
+                # The old axis-drag string included the configured budget
+                # when a previous phase stopped on zero command.
+                if self.servo.legacy_feedback and out1.exit_reason in ("zero_command", "tracking_lost"):
+                    legacy_extra = self.servo.config.max_servo_steps - out1.steps_taken
                 total_reprobes += out1.reprobe_count
 
             tcp_vis_d = self.state.tcp_visibility()
@@ -1812,11 +1918,13 @@ class WiggleToClickAgent:
                 rem = dist_m
                 step_sz = self.config.servo.max_step_trans
                 travel_m = 0.0
+                axis_moves = 0
                 stall_cnt = 0
                 while rem > 1e-3:
                     s_cur = min(step_sz, rem)
                     d_sw = s_cur * p_hat
                     fb_d = env.move_delta(d_sw)
+                    axis_moves += 1
                     if hasattr(self.tracker, "set_action_hint"):
                         self.tracker.set_action_hint(
                             J=self.J,
@@ -1835,14 +1943,17 @@ class WiggleToClickAgent:
                             break
                     else:
                         stall_cnt = 0
+                reason = "drag_stall" if stall_cnt >= 4 else ("axis_success" if rem > 1e-3 else "axis_sweep")
+                ex.axis_end(self.state, u_end, axis_moves, reason, self.J, self.servo)
                 return (
                     ServoOutcome(
+                        exit_reason=reason,
                         converged=True,
                         contact_triggered=False,
                         steps_taken=total_steps,
                         final_pixel_error=0.0,
                         reprobe_count=total_reprobes,
-                        message=f"Linear drag swept {travel_m*100:.1f}cm in {total_steps} steps.",
+                        message=f"Linear drag swept {travel_m*100:.1f}cm in {total_steps + legacy_extra} steps.",
                     ),
                     None,
                     None,
@@ -2026,7 +2137,7 @@ class WiggleToClickAgent:
             epipolar_line_v2, last_click_v1 = None, None
 
         if (
-            not np.isfinite(outcome.final_pixel_error)
+            not np.isfinite(outcome.final_pixel_error) and outcome.exit_reason not in ("low_confidence", "jacobian_unreliable")
             and self.config.mode == "hand_keypoints"
             and self.config.enable_self_discovery
         ):
@@ -2222,7 +2333,7 @@ class WiggleToClickAgent:
                 epipolar_line_v2, last_click_v1 = None, None
 
             if (
-                not np.isfinite(outcome.final_pixel_error)
+                not np.isfinite(outcome.final_pixel_error) and outcome.exit_reason not in ("low_confidence", "jacobian_unreliable")
                 and self.config.mode == "hand_keypoints"
                 and self.config.enable_self_discovery
             ):
@@ -2292,6 +2403,9 @@ class WiggleToClickAgent:
                 epipolar_rejected=outcome.epipolar_rejected,
                 epipolar_residual=round(outcome.epipolar_residual, 4),
                 servo_steps=outcome.steps_taken,
+                servo_iterations=outcome.iterations,
+                exit_reason=outcome.exit_reason,
+                executor=outcome.diagnostics if os.getenv("WIGGLE_EXECUTOR_LOG") != "off" else {},
                 final_pixel_error=round(outcome.final_pixel_error, 2),
                 reprobe_count=outcome.reprobe_count,
                 vlm_time_s=round(float(getattr(self.vlm, "last_vlm_time_s", 0.0)) + g_time, 2),

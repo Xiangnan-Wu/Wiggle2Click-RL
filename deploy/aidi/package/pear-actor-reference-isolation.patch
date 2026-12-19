@@ -1,0 +1,380 @@
+diff --git a/pear/models/qwen3_5/trainer/attention.py b/pear/models/qwen3_5/trainer/attention.py
+index 82678d0..d5b9ad0 100644
+--- a/pear/models/qwen3_5/trainer/attention.py
++++ b/pear/models/qwen3_5/trainer/attention.py
+@@ -1,3 +1,5 @@
++from types import MethodType
++
+ import torch
+ import torch.distributed as dist
+ import transformers.models.qwen3_5.modeling_qwen3_5 as modeling
+@@ -209,13 +211,13 @@ class FullAttention:
+     @staticmethod
+     def install(model, gpu_backend) -> None:
+         """Patch the attention layers' forward, projections and q/k norms; each layer holds the GPU backend."""
+-        modeling.Qwen3_5Attention.forward = FullAttention.forward
+         flash_attention._flash_attention_forward = UlyssesPackedAttention.forward
+ 
+         for layer in model.model.language_model.layers:
+             if layer.block_type == "full_attention":
+                 attention = layer.self_attn
+                 attention.gpu_backend = gpu_backend
++                attention.forward = MethodType(FullAttention.forward, attention)
+ 
+                 # fp32 outputs: the q/k norms and the rotary embedding compute on them, v and the attention's output
+                 # are rounded once for the kernels; o_proj's output joins the fp32 residual stream
+diff --git a/pear/models/qwen3_5/trainer/blackwell/gpu_backend.py b/pear/models/qwen3_5/trainer/blackwell/gpu_backend.py
+index 13f3f7f..85b96ff 100644
+--- a/pear/models/qwen3_5/trainer/blackwell/gpu_backend.py
++++ b/pear/models/qwen3_5/trainer/blackwell/gpu_backend.py
+@@ -1,5 +1,3 @@
+-from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5VisionAttention
+-
+ from pear.models.qwen3_5.gpu_generation import GpuGeneration
+ from pear.models.qwen3_5.trainer.blackwell.delta_rule import BlackwellDeltaRule, CudnnGDNGraphs
+ from pear.models.qwen3_5.trainer.blackwell.ulysses_attention import BlackwellUlyssesAttention
+@@ -17,7 +15,10 @@ class BlackwellTrainingGpuBackend(TrainingGpuBackend):
+     gdn_wants_remainder = True
+ 
+     @classmethod
+-    def install(cls) -> None:
++    def install(cls, module=None) -> None:
+         CudnnGDNGraphs.install()
+         # the vision tower's attention on cuBLAS's BF16x9 emulation of fp32 GEMMs, which Blackwell's tensor cores run
+-        BlackwellVisionAttention.install(Qwen3_5VisionAttention)
++        BlackwellVisionAttention.enable_matmul_emulation()
++        if module is not None:
++            for block in module.model.visual.blocks:
++                BlackwellVisionAttention.install(block.attn)
+diff --git a/pear/models/qwen3_5/trainer/blackwell/vision_attention.py b/pear/models/qwen3_5/trainer/blackwell/vision_attention.py
+index f708d76..985084c 100644
+--- a/pear/models/qwen3_5/trainer/blackwell/vision_attention.py
++++ b/pear/models/qwen3_5/trainer/blackwell/vision_attention.py
+@@ -1,5 +1,6 @@
+ import ctypes
+ import os
++from types import MethodType
+ 
+ import torch
+ 
+@@ -111,16 +112,19 @@ class BlackwellVisionAttention(BatchedVisionAttention):
+ 
+     copies: list = []  # (cu_seqlens, its runs of equal-size images), the most recent micro-batches first
+ 
+-    @classmethod
+-    def install(cls, attention_cls: type) -> None:
+-        """Route the attention class through it on every implementation, on cuBLAS's BF16x9 emulation of fp32 GEMMs."""
++    @staticmethod
++    def enable_matmul_emulation() -> None:
+         # read by cuBLAS when it creates its handles, at the first matmul after the model is built
+         os.environ.setdefault("CUBLAS_EMULATE_SINGLE_PRECISION", "1")
+-        attention_cls.forward = cls.attention_forward
++
++    @classmethod
++    def install(cls, attention) -> None:
++        """Route this actor attention module through the Blackwell forward."""
++        attention.forward = MethodType(cls.attention_forward, attention)
+ 
+     @staticmethod
+     def attention_forward(self, hidden_states, cu_seqlens, position_embeddings=None, **kwargs):
+-        """The attention class's forward: the family's, on Fp32VisionAttention and the cached runs."""
++        """The actor attention forward on Fp32VisionAttention and the cached runs."""
+         return BlackwellVisionAttention.forward(self, hidden_states, cu_seqlens, position_embeddings)
+ 
+     @classmethod
+diff --git a/pear/models/qwen3_5/trainer/forward_with_torch_backend.py b/pear/models/qwen3_5/trainer/forward_with_torch_backend.py
+index 58f64e3..075d2c6 100644
+--- a/pear/models/qwen3_5/trainer/forward_with_torch_backend.py
++++ b/pear/models/qwen3_5/trainer/forward_with_torch_backend.py
+@@ -1,4 +1,5 @@
+ from dataclasses import dataclass
++from types import MethodType
+ 
+ import torch
+ 
+@@ -17,9 +18,9 @@ class ForwardWithTorchBackend:
+     """Qwen3.5's fused forward on the torch backend: the fp32 head's log-probs and entropy, the logits never stored."""
+ 
+     @classmethod
+-    def install(cls, model_cls: type) -> None:
+-        """Replace the model class's fused torch forward."""
+-        model_cls.forward = cls.forward
++    def install(cls, model) -> None:
++        """Replace the actor's fused torch forward, not the colocated reference's."""
++        model.forward = MethodType(cls.forward, model)
+ 
+     @staticmethod
+     def forward(
+diff --git a/pear/models/qwen3_5/trainer/gdn.py b/pear/models/qwen3_5/trainer/gdn.py
+index 596eca8..fe4e2a0 100644
+--- a/pear/models/qwen3_5/trainer/gdn.py
++++ b/pear/models/qwen3_5/trainer/gdn.py
+@@ -1,9 +1,11 @@
++from types import MethodType
++
+ import torch
+ import torch.distributed as dist
+ import torch.nn.functional as F
+ import triton
+ import triton.language as tl
+-from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet, apply_mask_to_padding_states
++from transformers.models.qwen3_5.modeling_qwen3_5 import apply_mask_to_padding_states
+ 
+ from pear.models.qwen3_5.gdn_constants import L2_NORM_EPS
+ from pear.models.qwen3_5.trainer.operands import (
+@@ -532,12 +534,11 @@ class GatedDeltaNet:
+     @staticmethod
+     def install(model, gpu_backend) -> None:
+         """Patch the mixers' forward and their projections; each mixer holds the GPU backend."""
+-        Qwen3_5GatedDeltaNet.forward = GatedDeltaNet.forward
+-
+         for layer in model.model.language_model.layers:
+             if layer.block_type == "linear_attention":
+                 mixer = layer.linear_attn
+                 mixer.gpu_backend = gpu_backend
++                mixer.forward = MethodType(GatedDeltaNet.forward, mixer)
+ 
+                 # fp32 outputs: the front-end, the gated norm and the gates round them once; the output projection's
+                 # joins the fp32 residual stream
+diff --git a/pear/models/qwen3_5/trainer/gpu_backend.py b/pear/models/qwen3_5/trainer/gpu_backend.py
+index 7feb087..f35a8b7 100644
+--- a/pear/models/qwen3_5/trainer/gpu_backend.py
++++ b/pear/models/qwen3_5/trainer/gpu_backend.py
+@@ -27,5 +27,5 @@ class TrainingGpuBackend(ABC):
+ 
+     @classmethod
+     @abstractmethod
+-    def install(cls) -> None:
+-        """Apply the process-wide patches of the backend's own kernels, before the layers are patched."""
++    def install(cls, module: torch.nn.Module | None = None) -> None:
++        """Set up backend kernels and patch the supplied actor's vision attention if needed."""
+diff --git a/pear/models/qwen3_5/trainer/hopper/gpu_backend.py b/pear/models/qwen3_5/trainer/hopper/gpu_backend.py
+index ced5d2e..fbe9faf 100644
+--- a/pear/models/qwen3_5/trainer/hopper/gpu_backend.py
++++ b/pear/models/qwen3_5/trainer/hopper/gpu_backend.py
+@@ -30,7 +30,7 @@ class HopperTrainingGpuBackend(TrainingGpuBackend):
+     gdn_wants_remainder = False
+ 
+     @classmethod
+-    def install(cls) -> None:
++    def install(cls, module=None) -> None:
+         """Drop FLA's autotune candidates that spill past a thread's registers, before any of them is launched."""
+         for kernel in cls.SPILLING_FLA_KERNELS:
+             autotuner = kernel.fn  # under FLA's heuristics
+diff --git a/pear/models/qwen3_5/trainer/rms_norm.py b/pear/models/qwen3_5/trainer/rms_norm.py
+index c3b613e..8974630 100644
+--- a/pear/models/qwen3_5/trainer/rms_norm.py
++++ b/pear/models/qwen3_5/trainer/rms_norm.py
+@@ -5,7 +5,6 @@ import triton
+ import triton.language as tl
+ from liger_kernel.ops.rms_norm import _str_to_casting_mode, rms_norm_backward
+ from liger_kernel.ops.utils import calculate_settings
+-from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5DecoderLayer
+ 
+ from pear.models.qwen3_5.trainer.operands import FP16_LIMIT, Fp16Operands, raise_range_flag
+ 
+@@ -355,10 +354,9 @@ class DecoderLayer:
+     @staticmethod
+     def install(model, gpu_backend) -> None:
+         """Patch the decoder layers' forward; each layer holds the GPU backend."""
+-        Qwen3_5DecoderLayer.forward = DecoderLayer.forward
+-
+         for layer in model.model.language_model.layers:
+             layer.gpu_backend = gpu_backend
++            layer.forward = MethodType(DecoderLayer.forward, layer)
+ 
+     @staticmethod
+     def forward(
+diff --git a/pear/models/qwen3_5/trainer/training_kernels.py b/pear/models/qwen3_5/trainer/training_kernels.py
+index b9b4768..4e073c3 100644
+--- a/pear/models/qwen3_5/trainer/training_kernels.py
++++ b/pear/models/qwen3_5/trainer/training_kernels.py
+@@ -1,6 +1,3 @@
+-from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5VisionAttention
+-from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeVisionAttention
+-
+ from pear.models.kernels import TrainingKernels
+ from pear.models.qwen3_5.trainer.attention import FullAttention
+ from pear.models.qwen3_5.trainer.blackwell.gpu_backend import BlackwellTrainingGpuBackend
+@@ -51,15 +48,15 @@ class Qwen3_5TrainingKernels(TrainingKernels):
+             raise NotImplementedError(f"{cls.__name__} are for Qwen3.5, not {module.config.model_type}")
+ 
+         # a fixed order: the GPU backend replaces the vision attention's forward and wraps the head's and the norms'
+-        BatchedVisionAttention.install(Qwen3_5VisionAttention)
+-        BatchedVisionAttention.install(Qwen3_5MoeVisionAttention)
++        for block in module.model.visual.blocks:
++            BatchedVisionAttention.install(block.attn)
+         if fp32_residual:
+             Fp32ResidualStream.install(module)
+         if use_fused_kernels:
+             Fp32Head.install(module.lm_head)
+         PreciseRMSNorm.install(module.model.language_model)
+         if use_fused_kernels and fused_kernels_backend == cls.FUSED_KERNELS_BACKEND:
+-            ForwardWithTorchBackend.install(type(module))
++            ForwardWithTorchBackend.install(module)
+ 
+     @classmethod
+     def check_model(
+@@ -82,7 +79,7 @@ class Qwen3_5TrainingKernels(TrainingKernels):
+         """Patch the module's classes and layers with the backend of the process's GPU, before FSDP wraps the
+         module."""
+         gpu_backend = cls.select_gpu_backend(get_device_capability())
+-        gpu_backend.install()
++        gpu_backend.install(module)
+ 
+         DecoderLayer.install(module, gpu_backend)
+         GatedDeltaNet.install(module, gpu_backend)
+diff --git a/pear/models/qwen3_5/trainer/vision_attention.py b/pear/models/qwen3_5/trainer/vision_attention.py
+index e0f36a3..9e46593 100644
+--- a/pear/models/qwen3_5/trainer/vision_attention.py
++++ b/pear/models/qwen3_5/trainer/vision_attention.py
+@@ -1,3 +1,5 @@
++from types import MethodType
++
+ import torch
+ import torch.nn.functional as F
+ from transformers.models.qwen3_5.modeling_qwen3_5 import apply_rotary_pos_emb_vision
+@@ -9,16 +11,16 @@ class BatchedVisionAttention:
+     # transformers loops one attention call per image outside flash attention, which an fp32 vision tower cannot use;
+     # a turn's frames share one size
+     @classmethod
+-    def install(cls, attention_cls: type) -> None:
+-        """Patch the attention class's SDPA path (every other implementation stays as it is)."""
+-        stock_forward = attention_cls.forward
++    def install(cls, attention) -> None:
++        """Patch this attention module's SDPA path (every other implementation stays as it is)."""
++        stock_forward = attention.forward
+ 
+         def forward(self, hidden_states, cu_seqlens, position_embeddings=None, **kwargs):
+             if self.config._attn_implementation != "sdpa":
+-                return stock_forward(self, hidden_states, cu_seqlens, position_embeddings=position_embeddings, **kwargs)
++                return stock_forward(hidden_states, cu_seqlens, position_embeddings=position_embeddings, **kwargs)
+             return cls.forward(self, hidden_states, cu_seqlens, position_embeddings)
+ 
+-        attention_cls.forward = forward
++        attention.forward = MethodType(forward, attention)
+ 
+     @classmethod
+     def forward(cls, attention, hidden_states, cu_seqlens, position_embeddings):
+diff --git a/tests/models/test_qwen3_5_training_kernels_on_cpu.py b/tests/models/test_qwen3_5_training_kernels_on_cpu.py
+index 110449b..bd771bd 100644
+--- a/tests/models/test_qwen3_5_training_kernels_on_cpu.py
++++ b/tests/models/test_qwen3_5_training_kernels_on_cpu.py
+@@ -1,6 +1,7 @@
+ import io
+ import logging
+ from functools import partial
++from inspect import unwrap
+ from types import SimpleNamespace
+ 
+ import pytest
+@@ -157,23 +158,27 @@ def test_hopper_s_recompute_flags_reject_attention_retention():
+         RecomputeFlag.install(model)
+ 
+ 
+-def test_each_decoder_layer_s_mixer_is_patched_by_the_layer_s_block_type(monkeypatch):
++def test_training_kernels_leave_the_colocated_reference_forward_unchanged(monkeypatch):
+     import transformers.models.qwen3_5.modeling_qwen3_5 as modeling
+     from transformers.integrations import flash_attention
+-    from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
++    from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5Config, Qwen3_5TextConfig, Qwen3_5VisionConfig
+ 
+     from pear.models.qwen3_5.trainer.attention import FullAttention
+-    from pear.models.qwen3_5.trainer.blackwell.gpu_backend import BlackwellTrainingGpuBackend
++    from pear.models.qwen3_5.trainer.blackwell.gpu_backend import BlackwellTrainingGpuBackend, CudnnGDNGraphs
++    from pear.models.qwen3_5.trainer.blackwell.vision_attention import BlackwellVisionAttention
++    from pear.models.qwen3_5.trainer.forward_with_torch_backend import ForwardWithTorchBackend
+     from pear.models.qwen3_5.trainer.gdn import GatedDeltaNet
+-
+-    # the process-wide patches of the installs, undone after the test
+-    for owner, name in (
+-        (modeling.Qwen3_5GatedDeltaNet, "forward"),
+-        (modeling.Qwen3_5Attention, "forward"),
+-        (flash_attention, "_flash_attention_forward"),
+-    ):
+-        monkeypatch.setattr(owner, name, getattr(owner, name))
+-    config = Qwen3_5TextConfig(
++    from pear.models.qwen3_5.trainer.rms_norm import DecoderLayer
++    from pear.models.qwen3_5.trainer import training_kernels
++
++    monkeypatch.setattr(flash_attention, "_flash_attention_forward", flash_attention._flash_attention_forward)
++    monkeypatch.setattr(training_kernels, "get_device_capability", lambda: (10, 3))
++    monkeypatch.setattr(CudnnGDNGraphs, "install", lambda: None)
++    monkeypatch.setattr(BlackwellVisionAttention, "enable_matmul_emulation", lambda: None, raising=False)
++    # The CPU regression exercises dispatch, not FLA's GPU-only delta-rule kernel.
++    delta_rule = unwrap(modeling.torch_chunk_gated_delta_rule)
++    monkeypatch.setattr(modeling, "torch_chunk_gated_delta_rule", delta_rule)
++    text_config = Qwen3_5TextConfig(
+         hidden_size=64,
+         intermediate_size=128,
+         num_hidden_layers=2,
+@@ -184,18 +189,34 @@ def test_each_decoder_layer_s_mixer_is_patched_by_the_layer_s_block_type(monkeyp
+         vocab_size=16,
+         layer_types=["linear_attention", "full_attention"],
+     )
+-    text_model = modeling.Qwen3_5TextModel(config)
+-    model = SimpleNamespace(model=SimpleNamespace(language_model=text_model))
+-
+-    GatedDeltaNet.install(model, BlackwellTrainingGpuBackend)
+-    FullAttention.install(model, BlackwellTrainingGpuBackend)
+-
+-    # transformers' decoder layer holds its type as block_type; each kind of mixer gets the backend and fp32 projections
+-    linear_layer, full_layer = text_model.layers
+-    assert linear_layer.block_type == "linear_attention" and full_layer.block_type == "full_attention"
+-    for mixer, projection in ((linear_layer.linear_attn, "in_proj_qkv"), (full_layer.self_attn, "q_proj")):
+-        assert mixer.gpu_backend is BlackwellTrainingGpuBackend
+-        assert "forward" in vars(getattr(mixer, projection))
++    vision_config = Qwen3_5VisionConfig(depth=1, hidden_size=64, intermediate_size=128, num_heads=4, out_hidden_size=64)
++    config = Qwen3_5Config(text_config=text_config, vision_config=vision_config)
++    reference = modeling.Qwen3_5ForConditionalGeneration(config).eval()
++    actor = modeling.Qwen3_5ForConditionalGeneration(config)
++    inputs = torch.tensor([[1, 2, 3]])
++    with torch.no_grad():
++        expected = reference(input_ids=inputs, use_cache=False).logits
++
++    kernels = training_kernels.Qwen3_5TrainingKernels
++    kernels.install(actor, fp32_residual=True, use_fused_kernels=True, fused_kernels_backend="torch")
++    kernels.install_gpu_backend(actor)
++
++    with torch.no_grad():
++        torch.testing.assert_close(reference(input_ids=inputs, use_cache=False).logits, expected)
++
++    for model, is_actor in ((actor, True), (reference, False)):
++        linear, full = model.model.language_model.layers
++        for module, forward in (
++            (model, ForwardWithTorchBackend.forward),
++            (linear, DecoderLayer.forward),
++            (full, DecoderLayer.forward),
++            (linear.linear_attn, GatedDeltaNet.forward),
++            (full.self_attn, FullAttention.forward),
++            (model.model.visual.blocks[0].attn, BlackwellVisionAttention.attention_forward),
++        ):
++            assert (module.forward.__func__ is forward) == is_actor
++        for module in (linear, full, linear.linear_attn, full.self_attn):
++            assert (getattr(module, "gpu_backend", None) is BlackwellTrainingGpuBackend) == is_actor
+ 
+ 
+ def test_the_lru_cache_keeps_the_most_recently_used_entries():
+diff --git a/tests/models/test_qwen3_5_training_kernels_vision_attention_on_cpu.py b/tests/models/test_qwen3_5_training_kernels_vision_attention_on_cpu.py
+index d37ae2a..0f2c309 100644
+--- a/tests/models/test_qwen3_5_training_kernels_vision_attention_on_cpu.py
++++ b/tests/models/test_qwen3_5_training_kernels_vision_attention_on_cpu.py
+@@ -8,7 +8,7 @@ HIDDEN, HEADS = 64, 4
+ SIZES = [16, 16, 8, 16, 16, 4]  # patches per image: four runs of equal sizes
+ 
+ 
+-def test_batched_vision_attention_matches_the_per_image_loop(monkeypatch):
++def test_batched_vision_attention_matches_the_per_image_loop():
+     torch.manual_seed(0)
+     config = Qwen3_5VisionConfig(hidden_size=HIDDEN, num_heads=HEADS)
+     config._attn_implementation = "sdpa"
+@@ -20,8 +20,7 @@ def test_batched_vision_attention_matches_the_per_image_loop(monkeypatch):
+     position = (angles.cos().repeat(1, 2), angles.sin().repeat(1, 2))
+     expected = attention(hidden, cu_seqlens, position_embeddings=position)  # transformers: one call per image
+ 
+-    monkeypatch.setattr(Qwen3_5VisionAttention, "forward", Qwen3_5VisionAttention.forward)
+-    BatchedVisionAttention.install(Qwen3_5VisionAttention)
++    BatchedVisionAttention.install(attention)
+ 
+     torch.testing.assert_close(attention(hidden, cu_seqlens, position_embeddings=position), expected)
+     assert BatchedVisionAttention.runs(SIZES) == [(16, 2), (8, 1), (16, 2), (4, 1)]

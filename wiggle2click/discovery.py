@@ -11,6 +11,7 @@ Zero markers (no AprilTag), zero URDF, zero segmentation prompts:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 import cv2
 import numpy as np
 
@@ -27,6 +28,45 @@ class DiscoveryConfig:
     flow_pyr_scale: float = 0.5
     flow_levels: int = 3
     flow_winsize: int = 15
+
+
+def _deterministic() -> bool:
+    return os.getenv("WIGGLE_DETERMINISTIC_REANCHOR") == "1"
+
+
+def _finger_labels(feats, criteria, attempts):
+    if not _deterministic():
+        return cv2.kmeans(feats, 2, None, criteria, attempts, cv2.KMEANS_PP_CENTERS)[1].ravel()
+
+    # Split along each varying position/flow feature. One Lloyd run per
+    # partition: OpenCV never draws any random centers, even in parallel.
+    if len(feats) < 2 or not np.isfinite(feats).all():
+        return None
+    best, minimum = None, np.inf
+    for col in feats.T:
+        initial = np.asarray(col > col.mean(), dtype=np.int32).reshape(-1, 1)
+        if initial.min() == initial.max():
+            continue
+        try:
+            loss, labels, centers = cv2.kmeans(
+                feats, 2, initial, criteria, 1, cv2.KMEANS_USE_INITIAL_LABELS
+            )
+        except cv2.error:
+            continue
+        if (loss < minimum and np.isfinite(centers).all()
+                and not np.array_equal(centers[0], centers[1]) and labels.min() != labels.max()):
+            best, minimum = labels.ravel(), loss
+    return best
+
+
+def _ordered(tips):
+    pts = np.asarray(tips, dtype=np.float64)
+    # Choose the dominant projected axis, not the sign of a tiny horizontal
+    # component. The existing cross-view pairing then resolves the other view.
+    if _deterministic():
+        delta = pts[1] - pts[0]
+        return pts[::-1].copy() if delta[np.argmax(np.abs(delta))] < 0 else pts
+    return np.asarray(sorted(tips, key=lambda p: (float(p[0]), float(p[1]))), dtype=np.float64)
 
 
 def _forward_flow_and_corners(
@@ -98,6 +138,8 @@ def _extract_two_fingertips(
     pts = np.stack([xs, ys], axis=1).astype(np.float32)
     weights = score[ys, xs].astype(np.float64)
 
+    if _deterministic() and (not len(pts) or not np.isfinite(weights).all() or weights.sum() <= 0):
+        raise ValueError("No usable gripper motion for fingertip discovery")
     if len(pts) < 6:
         c = np.average(pts, axis=0, weights=weights)
         return np.array([c - [5.0, 0.0], c + [5.0, 0.0]], dtype=np.float64)
@@ -113,8 +155,9 @@ def _extract_two_fingertips(
     feats = np.hstack([pts_centered / pts_scale, 2.5 * f_unit]).astype(np.float32)
 
     criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 40, 0.2)
-    _, labels, _ = cv2.kmeans(feats, 2, None, criteria, 8, cv2.KMEANS_PP_CENTERS)
-    labels = labels.ravel()
+    labels = _finger_labels(feats, criteria, 8)
+    if labels is None:
+        raise ValueError("Degenerate gripper motion: no two-cluster solution")
 
     tips = []
     for k in (0, 1):
@@ -142,8 +185,7 @@ def _extract_two_fingertips(
             tip = np.average(cluster_pts, axis=0, weights=cluster_w)
         tips.append(tip)
 
-    tips.sort(key=lambda p: (float(p[0]), float(p[1])))
-    return np.array(tips, dtype=np.float64)
+    return _ordered(tips)
 
 
 def _extract_tool_tip(
@@ -538,8 +580,9 @@ def self_discover_hand_keypoints(
         feats = np.hstack([pts_c / pts_s, 2.2 * funit]).astype(np.float32)
 
         criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 40, 0.2)
-        _, labels, _ = cv2.kmeans(feats, 2, None, criteria, 10, cv2.KMEANS_PP_CENTERS)
-        labels = labels.ravel()
+        labels = _finger_labels(feats, criteria, 10)
+        if labels is None:
+            return _extract_two_fingertips(img_open, img_closed, cfg), fg_arm
 
         # Prefer interior pixels of `fg_aug` (capped <= 3px) so centroids stay inside solid finger pads
         # without letting a thick proximal wrist housing (fg_dist ~ 15px) outvote thin fingertips!
@@ -568,8 +611,7 @@ def self_discover_hand_keypoints(
                 snap_pts = cand_pts[in_ok] if np.sum(in_ok) >= 1 else cand_pts
                 nearest = int(np.argmin(np.linalg.norm(snap_pts - cent, axis=1)))
                 tips.append(snap_pts[nearest].astype(np.float64))
-        tips.sort(key=lambda p: (float(p[0]), float(p[1])))
-        return np.array(tips, dtype=np.float64), fg_aug
+        return _ordered(tips), fg_aug
 
     tips1, fg1 = _discover_two_tips_clean(b_open.view1, b_closed.view1, b_now.view1, fg1, distal1)  # (2, 2)
     tips2, fg2 = _discover_two_tips_clean(b_open.view2, b_closed.view2, b_now.view2, fg2, distal2)  # (2, 2)
@@ -896,8 +938,9 @@ def reanchor_open_fingertips_in_place(
         feats = np.hstack([pts_c / pts_sc, 2.5 * f_unit]).astype(np.float32)
 
         criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 40, 0.2)
-        _, labels, _ = cv2.kmeans(feats, 2, None, criteria, 8, cv2.KMEANS_PP_CENTERS)
-        labels = labels.ravel()
+        labels = _finger_labels(feats, criteria, 8)
+        if labels is None:
+            return np.stack([fallback_c - [6.0, 0.0], fallback_c + [6.0, 0.0]]), fg, False
 
         tips = []
         for k in (0, 1):
@@ -911,7 +954,9 @@ def reanchor_open_fingertips_in_place(
         if float(np.linalg.norm(tips_arr[1] - tips_arr[0])) > max_span_px:
             return np.stack([fallback_c - [6.0, 0.0], fallback_c + [6.0, 0.0]], axis=0), np.zeros((h_img, w_img), dtype=np.uint8), False
         # Keep deterministic ordering by (u, v) before cross-view epipolar pairing
-        if (tips_arr[0, 0] > tips_arr[1, 0]) or (abs(tips_arr[0, 0] - tips_arr[1, 0]) < 1.0 and tips_arr[0, 1] > tips_arr[1, 1]):
+        if _deterministic():
+            tips_arr = _ordered(tips_arr)
+        elif (tips_arr[0, 0] > tips_arr[1, 0]) or (abs(tips_arr[0, 0] - tips_arr[1, 0]) < 1.0 and tips_arr[0, 1] > tips_arr[1, 1]):
             tips_arr = tips_arr[::-1].copy()
         return tips_arr, fg, True
 

@@ -141,6 +141,14 @@ class LiberoEnvAdapter(RobotEnv):
         self._last_obs = self.env.reset()
         if init_state is not None:
             self._last_obs = self.env.set_init_state(np.asarray(init_state, dtype=np.float64))
+        if os.getenv("WIGGLE_FIX_GRIPPER_RESET") == "1":
+            # robosuite 1.4: this accumulator lives outside MjData. The constructor
+            # uses dof, NOT the length of the last expanded actuator command.
+            from robosuite.models.grippers.panda_gripper import PandaGripper
+            for robot in self.env.env.robots:
+                grip = getattr(robot, "gripper", None)
+                if isinstance(grip, PandaGripper):
+                    grip.current_action = np.zeros(grip.dof)
         self._gripper_cmd = -1.0
         self.step_count = 0
         self.sim_steps = 0

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
+from wiggle2click import execution as ex
 from typing import Literal, Optional, Sequence
 import numpy as np
 
@@ -382,7 +384,47 @@ class ActiveJacobianProber:
             steps.extend([self.config.delta_rot] * 3)
         return np.array(steps, dtype=np.float64)
 
+    def _refresh(self, env, tracker, previous, translation, delta=None):
+        trace = ex.current.get()
+        mode = os.getenv("WIGGLE_VALIDATE_JACOBIAN", "0")
+        validate = mode in ("1", "shadow") and previous is not None
+        for attempt in range(2):
+            returns = [] if validate else None
+            if trace is not None:
+                trace["reprobes"] = trace.get("reprobes", 0) + 1
+            if translation or attempt:
+                J, state = self._translation(env, tracker, previous, delta, returns)
+            else:
+                J, state = self._full(env, tracker, previous, returns)
+            if not validate:
+                return J, state
+            check = ex.check_translation(J, state, returns)
+            if trace is not None:
+                check.update(attempt=attempt, enforced=mode == "1")
+                if trace["detailed"]:
+                    check["candidate"] = [ex.vector(row) for row in J]
+                trace["probes"].append(check)
+            if mode == "shadow" or not check["would_reject"]:
+                if (translation or attempt) and hasattr(tracker, "sync_kinematics"):
+                    tracker.sync_kinematics(J)
+                return J, state
+            # A failed reanchor changes the frame. Never steer with a stale
+            # matrix. Spend at most one extra translation probe per action.
+            if attempt or (trace is not None and trace.get("retry_used")):
+                raise ex.UnreliableJacobian(state)
+            if trace is not None:
+                trace["retry_used"] = True
+        raise AssertionError("unreachable")
+
     def probe(self, env, tracker, J_prev: Optional[np.ndarray] = None) -> tuple[np.ndarray, TrackingState]:
+        if J_prev is None:
+            return self._full(env, tracker, None, None)
+        return self._refresh(env, tracker, J_prev, False)
+
+    def probe_translation(self, env, tracker, J_prev, delta_trans=None):
+        return self._refresh(env, tracker, J_prev, True, delta_trans)
+
+    def _full(self, env, tracker, J_prev, returns):
         """Run orthogonal micro-wiggles in free space and estimate J_0 in R^{m x d}.
 
         Uses central difference by default (+delta/2, -delta, +delta/2 -> returns exactly to start
@@ -445,6 +487,8 @@ class ActiveJacobianProber:
                 else:
                     J[:, axis] = col
                 _fill_occluded_trans(axis, vis_ok)
+                if returns is not None and axis < 3:
+                    returns.append((s_neg, state_last, half * e_axis, vis_ok))
                 state0 = state_last
             else:
                 # Forward difference (+delta then return -delta)
@@ -468,16 +512,12 @@ class ActiveJacobianProber:
                 else:
                     J[:, axis] = col
                 _fill_occluded_trans(axis, vis_ok)
+                if returns is not None and axis < 3:
+                    returns.append((s_pos, state0, -step_mag * e_axis, vis_ok))
 
         return J, state0
 
-    def probe_translation(
-        self,
-        env,
-        tracker,
-        J_prev: np.ndarray,
-        delta_trans: Optional[float] = None,
-    ) -> tuple[np.ndarray, TrackingState]:
+    def _translation(self, env, tracker, J_prev, delta_trans, returns):
         """Safe 3-axis translation-only micro-reprobe (~0.3s, zero wrist rotation).
 
         Refreshes the translation columns J[:, 0:3] without twisting the wrist (safe even while
@@ -515,6 +555,8 @@ class ActiveJacobianProber:
                 col = (s_pos.pixels - s_neg.pixels) / denom
                 vis_ok = np.minimum(s_pos.visibility, s_neg.visibility) > 0.2
                 J[vis_ok, axis] = col[vis_ok]
+                if returns is not None:
+                    returns.append((s_neg, state0, d_pos, vis_ok))
             else:
                 # Upward-only z micro-wiggle (+step, -step) so a carried object never bumps the table
                 s_base = state0
@@ -536,7 +578,10 @@ class ActiveJacobianProber:
                 vis_ok = np.minimum(s_pos.visibility, s_base.visibility) > 0.2
                 J[vis_ok, axis] = col[vis_ok]
 
-        if hasattr(tracker, "sync_kinematics"):
+                if returns is not None:
+                    returns.append((s_pos, state0, -d_up, vis_ok))
+
+        if returns is None and hasattr(tracker, "sync_kinematics"):
             tracker.sync_kinematics(J)
         return J, state0
 

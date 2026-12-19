@@ -1,5 +1,7 @@
 # Wiggle-to-Click (ICML 2027)
 
+[RL V2 training and deployment](deploy/aidi/README.md) · [Planner credit and Grounder sampling](wiggle2click/credit_v2.py)
+
 **Collapsing Robot-Use into Computer-Use via Active Jacobian Probing**
 
 > Zero camera calibration $\cdot$ Zero depth sensor $\cdot$ Zero URDF $\cdot$ Zero markers $\cdot$ Zero training (plus 8$\times$H100 Click-Space GRPO extension).

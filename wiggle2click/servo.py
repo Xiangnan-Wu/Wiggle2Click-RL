@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Optional
 import numpy as np
 
+from wiggle2click import execution as ex
 from wiggle2click.geometry import ActiveJacobianProber
 from wiggle2click.types import ServoOutcome, TrackingState
 
@@ -46,6 +47,7 @@ class WeightedBroydenServo:
         self.dof = dof
         self.prober = prober or ActiveJacobianProber(dof=dof)
         self.config = config or BroydenServoConfig()
+        self.legacy_feedback = False
 
     def clip_delta(self, dx: np.ndarray) -> np.ndarray:
         """Separately clip translation norm and rotation norm for safe compliant control."""
@@ -186,7 +188,60 @@ class WeightedBroydenServo:
             if "W" in m0:
                 locked_modes = ("W" if m0[0] == "W" else None, "W" if m0[1] == "W" else None)
 
+        trace = ex.current.get() if tcp_only else None
+        verify = tcp_only and ex.enabled("VERIFY_CONVERGENCE")
+        phase = None
+        if trace is not None:
+            phase = dict(target=ex.vector(u_target), initial=ex.endpoint(
+                state, u_target, locked_modes, self._tcp_rows(J_curr, state.visibility, locked_modes),
+                self.weighted_rms_error), single_view=False)
+            trace["phases"].append(phase)
+        moves = iterations = 0
+        reason = "max_steps"
+
+        def finish(reason, error, message, *, converged=False, contact=False, legacy=None):
+            nonlocal state
+            if verify and converged:
+                def observe():
+                    return ex.endpoint(state, u_target, locked_modes,
+                                       self._tcp_rows(J_curr, state.visibility, locked_modes),
+                                       self.weighted_rms_error)
+
+                evidence = observe()
+                if evidence["rank"] < 3:
+                    if phase is not None:
+                        phase.update(before_verification=evidence, original_exit=reason)
+                    # At most one stationary frame per command; never move to
+                    # disambiguate an occlusion or implicitly open the fingers.
+                    if trace is None or not trace["retracks"]:
+                        if trace is not None:
+                            trace["retracks"] += 1
+                        state = tracker.update(env.read_cameras())
+                        evidence = observe()
+                        error = evidence["weighted_rms"]
+                        error = error if error is not None else float("inf")
+                        traj_errors.append(error)
+                    if evidence["rank"] < 3 or error > self.config.pixel_tol:
+                        converged, reason = False, "low_confidence"
+                        legacy = legacy or message
+                        message = f"Alignment unverified after {moves} steps; check tracking."
+            if trace is not None:
+                final = ex.endpoint(state, u_target, locked_modes,
+                                    self._tcp_rows(J_curr, state.visibility, locked_modes),
+                                    self.weighted_rms_error)
+                phase.update(final=final, converged=bool(converged), moves=moves, iterations=iterations, exit_reason=reason,
+                             reprobes=reprobe_count, single_view=phase["single_view"] or final["views"] < 2)
+                trace["single_view"] |= phase["single_view"]
+            return J_curr, state, ServoOutcome(
+                converged=converged, contact_triggered=contact, steps_taken=moves,
+                final_pixel_error=error, reprobe_count=reprobe_count,
+                message=legacy if legacy is not None and self.legacy_feedback else message,
+                trajectory_errors=traj_errors, exit_reason=reason, iterations=iterations,
+                legacy_message=legacy, diagnostics=phase or {},
+            )
+
         for step in range(self.config.max_servo_steps):
+            iterations += 1
             if tcp_only:
                 u_curr = state.tcp_pixels(locked_modes=locked_modes)
                 vis = state.tcp_visibility(locked_modes=locked_modes)
@@ -209,20 +264,11 @@ class WeightedBroydenServo:
 
             err_rms = self.weighted_rms_error(e, vis)
             traj_errors.append(err_rms)
+            if phase is not None and (vis[0] <= 0.2 or vis[2] <= 0.2):
+                phase["single_view"] = True
             if err_rms <= self.config.pixel_tol:
-                return (
-                    J_curr,
-                    state,
-                    ServoOutcome(
-                        converged=True,
-                        contact_triggered=False,
-                        steps_taken=step,
-                        final_pixel_error=err_rms,
-                        reprobe_count=reprobe_count,
-                        message=f"Converged in {step} steps (err={err_rms:.2f}px).",
-                        trajectory_errors=traj_errors,
-                    ),
-                )
+                return finish("converged", err_rms,
+                              f"Converged in {moves} steps (err={err_rms:.2f}px).", converged=True)
             if (
                 self.config.plateau_window > 0
                 and steps_since_reprobe >= self.config.plateau_window
@@ -233,22 +279,13 @@ class WeightedBroydenServo:
             ):
                 win = traj_errors[-self.config.plateau_window - 1:]
                 if (win[0] - win[-1]) < self.config.plateau_min_improve_px and (max(win) - min(win)) < 0.8:
-                    return (
-                        J_curr,
-                        state,
-                        ServoOutcome(
-                            converged=True,
-                            contact_triggered=False,
-                            steps_taken=step,
-                            final_pixel_error=err_rms,
-                            reprobe_count=reprobe_count,
-                            message=f"Converged at plateau in {step} steps (err={err_rms:.2f}px).",
-                            trajectory_errors=traj_errors,
-                        ),
-                    )
+                    return finish("plateau", err_rms,
+                                  f"Converged at plateau in {moves} steps (err={err_rms:.2f}px).",
+                                  converged=True)
 
             dx = self.compute_control_step(J_eff, e, vis, active_dof=active_dof)
             if float(np.linalg.norm(dx)) < 1e-6:
+                reason = "tracking_lost" if np.sum(np.clip(vis, 0, 1)) < 1e-6 else "zero_command"
                 break
 
             u_full_before = state.pixels.copy()
@@ -256,7 +293,12 @@ class WeightedBroydenServo:
             u_tcp_before = state.tcp_pixels(locked_modes=locked_modes) if tcp_only else None
             vis_tcp_before = state.tcp_visibility(locked_modes=locked_modes) if tcp_only else None
 
+            if phase is not None and trace["detailed"]:
+                phase.setdefault("commands", []).append(dict(
+                    dx=ex.vector(dx), tcp=ex.vector(u_curr), visibility=ex.vector(vis),
+                    J=[ex.vector(row) for row in J_eff], keypoints=ex.vector(state.pixels)))
             fb = env.move_delta(dx)
+            moves += 1
             dx_actual = fb.applied_delta if fb.applied_delta is not None else dx
             if hasattr(tracker, "set_action_hint"):
                 tracker.set_action_hint(J=J_curr, delta_x=dx_actual)
@@ -273,22 +315,11 @@ class WeightedBroydenServo:
                         state.tcp_visibility(locked_modes=locked_modes) if tcp_only else state.visibility,
                     )
                     traj_errors.append(err_after)
-                    return (
-                        J_curr,
-                        state,
-                        ServoOutcome(
-                            converged=False,
-                            contact_triggered=True,
-                            steps_taken=step + 1,
-                            final_pixel_error=err_after,
-                            reprobe_count=reprobe_count,
-                            message=(
-                                f"Stopped on physical contact at step {step + 1} (err={err_after:.1f}px"
-                                + (f", F={fb.contact_force_norm:.1f}N" if fb.contact_force_norm > 0.0 else "")
-                                + "). Check image to verify alignment."
-                            ),
-                            trajectory_errors=traj_errors,
-                        ),
+                    return finish(
+                        "contact_triggered", err_after,
+                        f"Stopped on physical contact at step {moves} (err={err_after:.1f}px"
+                        + (f", F={fb.contact_force_norm:.1f}N" if fb.contact_force_norm > 0.0 else "")
+                        + "). Check image to verify alignment.", contact=True,
                     )
                 # Contact-tolerant sweep (drag): allow sustained force, stop only if hard-stalled at mechanical limit
                 if float(np.linalg.norm(du_full * (vis_joint > 0.2))) < 0.8:
@@ -301,18 +332,10 @@ class WeightedBroydenServo:
                             state.tcp_visibility(locked_modes=locked_modes) if tcp_only else state.visibility,
                         )
                         traj_errors.append(err_after)
-                        return (
-                            J_curr,
-                            state,
-                            ServoOutcome(
-                                converged=False,
-                                contact_triggered=True,
-                                steps_taken=step + 1,
-                                final_pixel_error=err_after,
-                                reprobe_count=reprobe_count,
-                                message=f"Drag sweep reached physical stop at step {step + 1} (err={err_after:.1f}px).",
-                                trajectory_errors=traj_errors,
-                            ),
+                        return finish(
+                            "drag_stall", err_after,
+                            f"Drag sweep reached physical stop at step {moves} (err={err_after:.1f}px).",
+                            contact=True,
                         )
                 else:
                     contact_stall_streak = 0
@@ -361,6 +384,10 @@ class WeightedBroydenServo:
             ):
                 if need_rot_refresh and hasattr(tracker, "refresh_reference"):
                     tracker.refresh_reference(env.read_cameras())
+                if phase is not None:
+                    phase.update(moves=moves, iterations=iterations, reprobes=reprobe_count)
+                    if ex.enabled("VALIDATE_JACOBIAN"):
+                        phase["locks"] = locked_modes
                 if tcp_only and holding_object and hasattr(self.prober, "probe_translation"):
                     # Safe 3-axis translation-only micro-reprobe while carrying (never twists yaw +/-12 deg!)
                     J_curr, state = self.prober.probe_translation(env, tracker, J_curr)
@@ -383,18 +410,13 @@ class WeightedBroydenServo:
             state.tcp_visibility(locked_modes=locked_modes) if tcp_only else state.visibility,
         )
         traj_errors.append(final_err)
-        return (
-            J_curr,
-            state,
-            ServoOutcome(
-                converged=(final_err <= self.config.pixel_tol),
-                contact_triggered=False,
-                steps_taken=self.config.max_servo_steps,
-                final_pixel_error=final_err,
-                reprobe_count=reprobe_count,
-                message=f"Finished {self.config.max_servo_steps} steps (err={final_err:.2f}px, reprobes={reprobe_count}).",
-                trajectory_errors=traj_errors,
-            ),
+        suffix = f" (err={final_err:.2f}px, reprobes={reprobe_count})."
+        original = f"Finished {self.config.max_servo_steps} steps" + suffix
+        return finish(
+            reason, final_err, original if reason == "max_steps" else
+            f"Stopped ({reason}) after {moves} steps" + suffix,
+            converged=final_err <= self.config.pixel_tol,
+            legacy=original if reason != "max_steps" else None,
         )
 
     def _pinch_error(

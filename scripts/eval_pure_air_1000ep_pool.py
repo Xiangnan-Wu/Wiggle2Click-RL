@@ -29,6 +29,7 @@ import subprocess
 import sys
 import time
 import traceback
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Optional
 
@@ -242,6 +243,7 @@ def _eval_one_episode(
     gpu_id: int,
 ) -> dict[str, Any]:
     from wiggle2click.agent import WiggleToClickAgent, WiggleToClickConfig
+    from wiggle2click.planner_format import PlannerFormatError, count_planner_turn, planner_format_mode
     from wiggle2click.tracker import SAM2HandMaskTracker
     from wiggle2click.types import CameraBatch
     from wiggle2click.vlm import (
@@ -267,6 +269,8 @@ def _eval_one_episode(
     turns_log: list[dict[str, Any]] = []
     vlm_time_s = 0.0
     parse_errs = 0
+    format_mode = planner_format_mode()
+    format_counts = Counter()
     epi_rejs = 0
     succeeded = False
     err_str: Optional[str] = None
@@ -304,6 +308,7 @@ def _eval_one_episode(
             max_tokens=max_tokens,
             grounding_max_tokens=160,
             enable_thinking=True,
+            planner_output_mode=format_mode,
             grounding_enable_thinking=False,
             system_prompt=PURE_AIR_SYSTEM_PROMPT if is_pure_air else PURE_SYSTEM_PROMPT,
             prompt_mode="pure",
@@ -357,9 +362,12 @@ def _eval_one_episode(
                 parse_errs += 1
                 history.append(f"Turn {ti + 1} [PARSE_ERROR]: {exc}")
                 turns_log.append({"turn": ti + 1, "action": "PARSE_ERROR", "msg": str(exc)[:180]})
-                if parse_errs >= 3:
+                if (format_mode == "strict" and isinstance(exc, PlannerFormatError)) or parse_errs >= 3:
                     break
                 continue
+            finally:
+                for issues, finish_reason, boundary_observed in vlm.last_planner_format_events:
+                    count_planner_turn(format_counts, issues, finish_reason, boundary_observed=boundary_observed)
             vlm_time_s += time.time() - t_v0
 
             if cmd.action == "done":
@@ -437,6 +445,8 @@ def _eval_one_episode(
         "success": bool(succeeded),
         "turns": len(turns_log),
         "parse_errors": parse_errs,
+        "planner_format_mode": format_mode,
+        "planner_format_counts": dict(format_counts),
         "epipolar_rejections": epi_rejs,
         "vlm_time_s": round(vlm_time_s, 2),
         "total_time_s": tot_s,
@@ -458,6 +468,8 @@ def aggregate_report(
     model_label: str,
     eval_mode: str = "pure_air",
 ) -> dict[str, Any]:
+    from wiggle2click.planner_format import planner_format_metrics
+
     disk_gb = round(shutil.disk_usage(out_dir).free / (1024**3), 2)
     expected_total = len(suites) * n_tasks * n_trials
     summary: dict[str, Any] = {
@@ -480,6 +492,7 @@ def aggregate_report(
         "suites": {},
     }
     all_t, all_v, all_tr = [], [], []
+    formats_by_mode = defaultdict(lambda: defaultdict(Counter))
     for s in suites:
         s_comp = s_succ = s_err = 0
         s_t, s_tr = [], []
@@ -499,6 +512,8 @@ def aggregate_report(
                     except Exception:
                         continue
                     t_comp += 1
+                    if d.get("planner_format_mode") and d.get("planner_format_counts"):
+                        formats_by_mode[d["planner_format_mode"]][s].update(d["planner_format_counts"])
                     if d.get("instruction"):
                         instr = d["instruction"]
                     if d.get("success"):
@@ -555,6 +570,10 @@ def aggregate_report(
     summary["mean_time_s"] = round(float(np.mean(all_t)), 1) if all_t else 0.0
     summary["mean_vlm_time_s"] = round(float(np.mean(all_v)), 1) if all_v else 0.0
     summary["mean_turns"] = round(float(np.mean(all_tr)), 2) if all_tr else 0.0
+    summary["planner_format"] = {
+        mode: planner_format_metrics(counts, "eval/planner_format")
+        for mode, counts in sorted(formats_by_mode.items())
+    }
 
     rep_p = out_dir / "summary_report.json"
     tmp_p = out_dir / f"summary_report_{os.getpid()}.json.tmp"

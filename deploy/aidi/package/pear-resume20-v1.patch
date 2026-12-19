@@ -1,0 +1,43 @@
+--- a/pear/trainer/trainer.py
++++ b/pear/trainer/trainer.py
+@@ -250,11 +250,35 @@
+             )
+ 
+     def _validate(self):
+-        if os.path.basename(self.config.data.val_files[0]) == "libero_val400.json":
+-            from wiggle2click.libero_validation import validate
+-
+-            return validate(self)
+-        return super()._validate()
++        from wiggle2click.libero_validation import validate
++
++        if not getattr(self, "_v1_val20_done", False):
++            if (self.global_steps != 20 or self.config.trainer.resume_mode != "resume_path"
++                    or os.path.basename(self.config.trainer.resume_from_path) != "global_step_20"
++                    or os.getenv("WIGGLE_FIX_GRIPPER_RESET") != "1"
++                    or set(self.config.actor_rollout_ref.actor.checkpoint.load_contents) != {"model", "optimizer", "extra"}):
++                raise RuntimeError("V1 requires full Step 20 restore before validation")
++        metrics = validate(self)  # validates the exact 400 keys and writes step_020.json before returning
++        if self.global_steps == 20:
++            self._v1_val20_done = True
++            print("V1_STEP20_VAL400_PASSED", flush=True)
++        return metrics
++
++    def _reissue_inflight_prompts(self, partition_id="train"):
++        # Step 20 was taken with a different executor. Keep prompt rows and their order,
++        # but re-run all 8 sessions for each on V1 instead of training on old outcomes.
++        if self.global_steps != 21 or not getattr(self, "_v1_val20_done", False) or partition_id != "train":
++            raise RuntimeError("Step 21 requires the completed V1 Step 20 validation")
++        items = tq.kv_list(partition_id)[partition_id]
++        prompts = {k: v for k, v in items.items() if v.get("is_prompt")}
++        if len(prompts) != 17 or self._restored_tq_prompt_count != len(prompts):
++            raise RuntimeError(f"Unexpected Step 20 queue: {len(prompts)} prompts")
++        old_rows = [k for k in items if k not in prompts]
++        if old_rows:
++            tq.kv_clear(keys=old_rows, partition_id=partition_id)
++        n = self._reissue_prompt_groups(list(prompts), prompts, partition_id)
++        print(f"V1_STEP21_PROMPTS_REQUEUED groups={n} old_rows_removed={len(old_rows)}", flush=True)
++        return n
+ 
+     def _setup(self) -> None:
+         # next to hybrid replicas the standalone ranks follow theirs, which the training worker group sets

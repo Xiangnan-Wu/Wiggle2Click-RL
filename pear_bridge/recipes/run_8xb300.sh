@@ -85,6 +85,13 @@ MAX_PROMPT=${MAX_PROMPT:-4096}
 # Stateless single-turn Planner (Option 1): each Planner turn sees ONLY [system, latest 3 views + Execution history],
 # 100% matching single-turn SFT & Eval (zero 30-48 image multi-turn context drift, ~3.7x vLLM KV capacity, 24 turns safe!)
 export WIGGLE_STATELESS_PLANNER=${WIGGLE_STATELESS_PLANNER:-1}
+export WIGGLE_PLANNER_FORMAT_MODE=${WIGGLE_PLANNER_FORMAT_MODE:-compat}
+export WIGGLE_PLANNER_FORMAT_PENALTY=${WIGGLE_PLANNER_FORMAT_PENALTY:-0.25}
+case "$WIGGLE_PLANNER_FORMAT_MODE" in
+  compat) ;;
+  strict) [ "$WIGGLE_STATELESS_PLANNER" = 1 ] || { echo "Strict Planner requires stateless turns" >&2; exit 1; } ;;
+  *) echo "Unknown WIGGLE_PLANNER_FORMAT_MODE: $WIGGLE_PLANNER_FORMAT_MODE" >&2; exit 1 ;;
+esac
 if [ "$WIGGLE_STATELESS_PLANNER" = "1" ]; then
   MAX_RESPONSE=${MAX_RESPONSE:-8192}
   export WIGGLE_MAX_TURNS=${WIGGLE_MAX_TURNS:-24}
@@ -193,11 +200,63 @@ MAX_MODEL_LEN=$((MAX_PROMPT + MAX_RESPONSE))
 source "$SCRIPT_DIR/qwen3_5_9b.sh"
 
 VERL_SRC=$ROOT/3rdparty/verl/src
+planner_transport_patch=$ROOT/3rdparty/verl/patches/0054-preserve-planner-finish-reason.patch
+if [ -f "$planner_transport_patch" ] && ! git -C "$VERL_SRC" apply --reverse --check "$planner_transport_patch" 2>/dev/null; then
+  # Apply the bridge's registered extension to an isolated, clean staged verl checkout.
+  if [ -n "$(git -C "$VERL_SRC" status --porcelain)" ]; then
+    echo "Refusing to apply the Planner finish-reason patch to a dirty verl checkout" >&2
+    exit 1
+  fi
+  git -C "$VERL_SRC" apply --check "$planner_transport_patch"
+  git -C "$VERL_SRC" -c user.name='Wiggle2Click bridge' -c user.email='wiggle2click@localhost' \
+    am --keep-non-patch "$planner_transport_patch"
+fi
+if [ "$WIGGLE_PLANNER_FORMAT_MODE" = strict ] && [ ! -f "$planner_transport_patch" ]; then
+  echo "Strict Planner requires the updated PEAR bridge in the isolated runtime" >&2
+  exit 1
+fi
 RUN_DIR=$(readlink -m "$RUN")
+VAL400_ARGS=()
+if [[ ${WIGGLE_VAL400:-0} == 1 ]]; then
+  grep -q 'wiggle2click.libero_validation' "$ROOT/pear/trainer/trainer.py" ||
+    { echo "Install pear-val400.patch before enabling LIBERO monitoring" >&2; exit 1; }
+  VAL_EPISODES="$RUN_DIR/val_dumps/libero_val400.json"
+  "$VERL_ENV/bin/python" "$WIGGLE2CLICK_ROOT/wiggle2click/libero_validation.py" "$VAL_EPISODES"
+  VAL400_ARGS=(
+    trainer.val_before_train=True trainer.test_freq=20
+    data.validation_shuffle=False data.val_batch_size=400
+    actor_rollout_ref.rollout.val_kwargs.n=1 actor_rollout_ref.rollout.val_kwargs.do_sample=False
+    actor_rollout_ref.rollout.val_kwargs.temperature=0.0 actor_rollout_ref.rollout.val_kwargs.top_p=1.0
+    actor_rollout_ref.rollout.val_kwargs.top_k=-1
+  )
+fi
 PEAR_LOG_DIR=$RUN_DIR/sim
 START_TIME=$(date -u +%Y%m%dT%H%M%SZ)
 
 mkdir -p -m 700 "$LOCAL_DIR"
+export WIGGLE_REPLAY_ENABLE=${WIGGLE_REPLAY_ENABLE:-0}
+if [[ "$WIGGLE_REPLAY_ENABLE" = 1 ]]; then
+  export WIGGLE_REPLAY_COEF=${WIGGLE_REPLAY_COEF:-0.01}
+  export WIGGLE_REPLAY_DATA_ROOT="${WIGGLE_REPLAY_DATA_ROOT:?Set WIGGLE_REPLAY_DATA_ROOT for Planner replay}"
+  export WIGGLE_REPLAY_INTERVAL=${WIGGLE_REPLAY_INTERVAL:-1}
+  export WIGGLE_REPLAY_GLOBAL_BATCH=${WIGGLE_REPLAY_GLOBAL_BATCH:-16}
+  export WIGGLE_REPLAY_MIX=${WIGGLE_REPLAY_MIX:-4,4,4,4}
+  export WIGGLE_REPLAY_SEED=${WIGGLE_REPLAY_SEED:-42}
+  WIGGLE_REPLAY_ENABLE=$("$VERL_ENV/bin/python" -c 'import sys; print(int(float(sys.argv[1]) != 0))' "$WIGGLE_REPLAY_COEF")
+elif [[ "$WIGGLE_REPLAY_ENABLE" != 0 ]]; then
+  echo 'WIGGLE_REPLAY_ENABLE must be 0 or 1' >&2
+  exit 1
+fi
+if [[ "$WIGGLE_REPLAY_ENABLE" = 1 ]]; then
+  grep -q planner_replay_plan "$ROOT/pear/trainer/engine.py" &&
+    grep -q planner_replay_plan "$ROOT/pear/trainer/trainer.py" ||
+    { echo "Reinstall the updated pear_stateful_hooks.patch before enabling replay" >&2; exit 1; }
+  if [[ ! -f "$WIGGLE_REPLAY_DATA_ROOT/planner_sft.jsonl" ]]; then
+    replay_dir=$(mktemp -d "$LOCAL_DIR/planner-replay.XXXXXXXX")
+    "$VERL_ENV/bin/python" "$WIGGLE2CLICK_ROOT/scripts/prepare_planner_replay.py" "$WIGGLE_REPLAY_DATA_ROOT" "$replay_dir"
+    export WIGGLE_REPLAY_DATA_ROOT="$replay_dir"
+  fi
+fi
 mkdir -p "$RUN_DIR" "$PEAR_LOG_DIR" "$TORCHINDUCTOR_CACHE_DIR" "$TRITON_CACHE_DIR"
 # Reset local & legacy round-robin counters so SAM2/EGL workers split evenly across WIGGLE_SAM2_GPUS
 rm -f "$PEAR_LOG_DIR/.sam2_gpu_rr" "$WIGGLE_SAM2_RR_DIR"/.wiggle_sam2_gpu_rr_* 2>/dev/null || true
@@ -336,6 +395,8 @@ RAY_ARGS=(
   "$ENV_VAR.WIGGLE_SHAPED_SUCCESS_REWARD='$WIGGLE_SHAPED_SUCCESS_REWARD'"
   "$ENV_VAR.WIGGLE_JOINT_GROUNDER='$WIGGLE_JOINT_GROUNDER'"
   "$ENV_VAR.WIGGLE_STATELESS_PLANNER='$WIGGLE_STATELESS_PLANNER'"
+  "$ENV_VAR.WIGGLE_PLANNER_FORMAT_MODE='$WIGGLE_PLANNER_FORMAT_MODE'"
+  "$ENV_VAR.WIGGLE_PLANNER_FORMAT_PENALTY='$WIGGLE_PLANNER_FORMAT_PENALTY'"
   "$ENV_VAR.WIGGLE_GROUNDER_ADV_SCALE='$WIGGLE_GROUNDER_ADV_SCALE'"
   "$ENV_VAR.WIGGLE_MAX_GROUNDER_SUBTRAJS='$WIGGLE_MAX_GROUNDER_SUBTRAJS'"
   "$ENV_VAR.WIGGLE_DISABLE_EPIPOLAR_OVERLAY='$WIGGLE_DISABLE_EPIPOLAR_OVERLAY'"
@@ -380,6 +441,13 @@ RAY_ARGS=(
   "$ENV_VAR.TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD='1'"
   "$ENV_VAR.NO_PROXY='127.0.0.1,localhost'"
 )
+RAY_ARGS+=("$ENV_VAR.WIGGLE_REPLAY_ENABLE='$WIGGLE_REPLAY_ENABLE'")
+if [[ "$WIGGLE_REPLAY_ENABLE" = 1 ]]; then
+  for key in DATA_ROOT INTERVAL GLOBAL_BATCH MIX COEF SEED; do
+    name="WIGGLE_REPLAY_$key"
+    RAY_ARGS+=("$ENV_VAR.$name='${!name}'")
+  done
+fi
 if [ -d "$CUDA_COMPAT_DIR" ]; then
   RAY_ARGS+=("$ENV_VAR.LD_LIBRARY_PATH='$LD_LIBRARY_PATH'")
 fi
@@ -396,6 +464,7 @@ export VERL_USE_EXTERNAL_MODULES=$EXTERNAL_MODULES
 export PYTHONPATH=$ROOT/pear/utils/sitecustomize:$ROOT:$VERL_SRC:$WIGGLE2CLICK_ROOT${PYTHONPATH:+:$PYTHONPATH}
 
 echo "[run_8xb300] Launching Wiggle-to-Click x PEAR on 8xB300 profile ($GPU)" | tee -a "$RUN_DIR/train.log"
+echo "[run_8xb300]   planner_format=${WIGGLE_PLANNER_FORMAT_MODE} planner_format_penalty=${WIGGLE_PLANNER_FORMAT_PENALTY}" | tee -a "$RUN_DIR/train.log"
 echo "[run_8xb300]   hybrid=${HYBRID_ENGINE} joint_grounder=${WIGGLE_JOINT_GROUNDER} stateless_planner=${WIGGLE_STATELESS_PLANNER} adaptive_sampling=${WIGGLE_ADAPTIVE_SAMPLING} pure_air=${WIGGLE_PURE_AIR_AVOIDANCE} max_turns=${WIGGLE_MAX_TURNS} temp=${ROLLOUT_TEMP}/${WIGGLE_GROUNDER_TEMPERATURE} batch=${BATCH} n=${N} lr=${ACTOR_LR} session_cap=${WIGGLE_SESSION_CAP} sam2_gpus=${WIGGLE_SAM2_GPUS}" | tee -a "$RUN_DIR/train.log"
 
 bash "$ROOT/3rdparty/verl/scripts/checkout_verl.sh" --check | tee -a "$RUN_DIR/train.log"
@@ -417,6 +486,7 @@ trap 'kill "$PROGRESS_PID" 2> /dev/null || true' EXIT
   "${ROLLOUT_ARGS[@]}" \
   "${ACTOR_ARGS[@]}" \
   "${TRAINER_ARGS[@]}" \
+  "${VAL400_ARGS[@]}" \
   "${HYBRID_ARGS[@]}" \
   "${RESUME_ARGS[@]}" \
   "${RAY_ARGS[@]}" \

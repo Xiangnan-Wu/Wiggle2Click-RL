@@ -22,6 +22,7 @@ from wiggle2click.geometry import (
     norm1000_to_pixels,
     pixels_to_norm1000,
 )
+from wiggle2click.planner_format import PlannerFormatError, parse_planner_output
 from wiggle2click.types import CameraBatch, GUICommand, TrackingState
 
 
@@ -399,6 +400,11 @@ def parse_gui_command(text: str, raw_reasoning: str = "") -> GUICommand:
     if data is None:
         raise ValueError(f"No valid GUI JSON object found in VLM response: {text[-240:]!r}")
 
+    return gui_command_from_action(data, text, full_reasoning, thought_prefix)
+
+
+def gui_command_from_action(data, text="", full_reasoning="", thought_prefix="") -> GUICommand:
+    """Validate and convert a decoded action without re-extracting JSON from text."""
     # Unwrap accidental nested action wrappers like {"thought": "...", "action": {"action": "click", ...}}
     outer_thought = str(data.get("thought", "") or "")
     if isinstance(data.get("action"), dict):
@@ -588,6 +594,22 @@ def parse_gui_command(text: str, raw_reasoning: str = "") -> GUICommand:
     raise ValueError(f"Unknown GUI action {action!r} in response: {data}")
 
 
+def parse_planner_command(text, *, thinking, finish_reason=None, split_reasoning=None, reported_reasoning=""):
+    action, body, thought = parse_planner_output(
+        text, thinking=thinking, finish_reason=finish_reason, split_reasoning=split_reasoning,
+        reported_reasoning=reported_reasoning,
+    )
+    try:
+        if any(key.startswith("_grounder_") for key in action):
+            raise ValueError("Internal Grounder keys are not Planner actions")
+        cmd = gui_command_from_action(action, body, thought)
+        if cmd.action == "pinch":
+            raise ValueError("pinch is not part of the five-primitive LIBERO action space")
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise PlannerFormatError("invalid_action") from exc
+    return action, cmd
+
+
 def _encode_image_b64(img_rgb: np.ndarray, fmt: str = "PNG") -> str:
     pil = Image.fromarray(img_rgb)
     buf = io.BytesIO()
@@ -743,6 +765,7 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         prompt_mode: str = "pure",
         timeout: float = 180.0,
         grounder_format: str = "hybrid",
+        planner_output_mode: str | None = None,
     ):
         from openai import OpenAI  # type: ignore
 
@@ -755,6 +778,8 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         self.grounding_max_tokens = grounding_max_tokens
         self.grounding_temperature = grounding_temperature
         self.enable_thinking = enable_thinking
+        self.planner_output_mode = planner_output_mode
+        self.last_planner_format_events: list[tuple[tuple[str, ...], str | None, bool]] = []
         self.grounding_enable_thinking = grounding_enable_thinking
         self.extra_body = extra_body
         self.prompt_mode = str(prompt_mode).strip().lower()
@@ -1072,6 +1097,8 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         u0_tcp = state.tcp_pixels()
         epi = epipolar_consistency_check(J, np.concatenate([c1_px, c2_px]) - u0_tcp, tau_epi=tau_epi)
         # Report raw un-annotated dual-view SVD epipolar residual for P1 implicit epipolar-gated Grounder RL
+        from wiggle2click.execution import log_pair
+        log_pair(pair_id, "target", c1_px, c2_px, epi, tau_epi)
         self._report_epipolar_feedback(pair_id, float(epi.residual), bool(epi.is_consistent), float(tau_epi))
 
         disambig = False
@@ -1278,6 +1305,8 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
             bbox1, c1_px = _crop_bbox_to_full(bc1, x0_1, y0_1, side1, (h1, w1))
             bbox2, c2_px = _crop_bbox_to_full(bc2, x0_2, y0_2, side2, (h2, w2))
         epi = epipolar_consistency_check(J, np.concatenate([c1_px, c2_px]) - u0_tcp, tau_epi=tau_epi)
+        from wiggle2click.execution import log_pair
+        log_pair(pair_id, "held_object", c1_px, c2_px, epi, tau_epi)
         self._report_epipolar_feedback(pair_id, float(epi.residual), bool(epi.is_consistent), float(tau_epi))
 
         disambig = False
@@ -1659,7 +1688,11 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
             {"role": "user", "content": user_content},
         ]
 
-        attempts = [self.enable_thinking, False] if self.enable_thinking is True else [self.enable_thinking]
+        strict = self.planner_output_mode == "strict"
+        self.last_planner_format_events = []
+        attempts = [self.enable_thinking]
+        if not strict and self.enable_thinking is True:
+            attempts.append(False)
         t0 = time.time()
         saved_reasoning = ""
         last_err: Optional[Exception] = None
@@ -1675,13 +1708,41 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
                     {"role": "user", "content": "Now output ONLY the single valid JSON action object matching your reasoning above."},
                 ]
             kwargs = self._build_completion_kwargs(req_msgs, think_flag, max_tokens=self.max_tokens)
+            if strict:
+                # The strict fixed evaluator uses the raw, non-split vLLM endpoint.
+                kwargs.setdefault("extra_body", {})["skip_special_tokens"] = False
             resp = self.client.chat.completions.create(**kwargs)
-            msg = resp.choices[0].message
+            choice = resp.choices[0]
+            msg = choice.message
             content = (msg.content or "").strip()
             reasoning = self._extract_reasoning(msg)
             if reasoning and not saved_reasoning:
                 saved_reasoning = reasoning
             last_content = content
+
+            if self.planner_output_mode is not None:
+                finish_reason = getattr(choice, "finish_reason", None)
+                split = None
+                if not strict and think_flag and "<think>" not in content and "</think>" not in content:
+                    # The compatibility server may already have split channels. Do not claim a
+                    # missing delimiter when the raw stream isn't available.
+                    split = reasoning
+                try:
+                    _, strict_cmd = parse_planner_command(
+                        content, thinking=bool(think_flag), finish_reason=finish_reason, split_reasoning=split,
+                        reported_reasoning=reasoning,
+                    )
+                except PlannerFormatError as exc:
+                    self.last_planner_format_events.append((exc.reasons, finish_reason, bool(think_flag) and split is None))
+                    if strict:
+                        raise
+                else:
+                    self.last_planner_format_events.append(((), finish_reason, bool(think_flag) and split is None))
+                    if strict:
+                        self.last_vlm_time_s = time.time() - t0
+                        self.last_raw_reasoning = strict_cmd.raw_reasoning
+                        self.last_raw_content = strict_cmd.raw_text
+                        return strict_cmd
 
             try:
                 cmd = parse_gui_command(content or reasoning, raw_reasoning=saved_reasoning or reasoning)

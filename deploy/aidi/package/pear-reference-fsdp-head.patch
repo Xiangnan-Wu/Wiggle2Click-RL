@@ -1,0 +1,24 @@
+diff --git a/pear/trainer/engine.py b/pear/trainer/engine.py
+--- a/pear/trainer/engine.py
++++ b/pear/trainer/engine.py
+@@ -74,6 +74,20 @@
+ 
+         module = super()._build_module()
+         if self.kernels is None:
++            if (
++                self.engine_config.forward_only
++                and self.engine_config.strategy == "fsdp2"
++                and module.config.model_type == "qwen3_5"
++                and self.model_config.use_fused_kernels
++                and (self.model_config.fused_kernel_options or {}).get("impl_backend") == "torch"
++            ):
++                from pear.models.qwen3_5.trainer.forward_with_torch_backend import ForwardWithTorchBackend
++                from pear.models.qwen3_5.trainer.head import Fp32Head
++
++                # The generic fused forward reads the head outside its FSDP2 call,
++                # bypassing the hook that brings the CPU-offloaded weight to CUDA.
++                Fp32Head.install(module.lm_head)
++                ForwardWithTorchBackend.install(module)
+             return module
+ 
+         fused_kernel_options = self.model_config.fused_kernel_options

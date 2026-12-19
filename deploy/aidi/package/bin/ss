@@ -1,0 +1,4 @@
+#!/bin/sh
+bin=$(dirname -- "$0")
+export LD_LIBRARY_PATH="$bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+exec "$bin/ss.real" "$@"

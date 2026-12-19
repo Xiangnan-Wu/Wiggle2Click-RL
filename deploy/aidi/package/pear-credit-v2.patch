@@ -1,0 +1,276 @@
+diff --git a/pear/agent_loop/agent_loop.py b/pear/agent_loop/agent_loop.py
+index c49801b..eb5d612 100644
+--- a/pear/agent_loop/agent_loop.py
++++ b/pear/agent_loop/agent_loop.py
+@@ -81,13 +81,16 @@ class PearAgentLoop(ToolAgentLoop):
+             self._system_prompt = ""
+             self._base_request_id = ""
+             self._planner_turn_outputs = []
++            self._v2_stage = (watch_format and record_subtrajs and os.getenv("WIGGLE_V2_STAGE") == "1")
++            self._v2_boundary = None
++            self._v2_pairs = {}
+             self._planner_format_counts = Counter() if watch_format else None
+             if self._grounder_proxy is not None:
+                 self._grounder_proxy.register_episode(self.episode.uid, record=record_subtrajs, validation=self._val400)
+             try:
+                 output = await super().run(sampling_params, **kwargs)
+                 if self._grounder_proxy is not None:
+-                    grounder_outputs = self._grounder_proxy.pop_episode(self.episode.uid)
++                    grounder_outputs = self._grounder_proxy.pop_episode(self.episode.uid, self._v2_pairs)
+                 break
+             except EpisodeLost as exc:
+                 if self._grounder_proxy is not None:
+@@ -119,6 +122,14 @@ class PearAgentLoop(ToolAgentLoop):
+         # the episode's record for the val dumps and the evaluation's records, as a dict (verl ships extra_fields as
+         # JSON); written only now: verl takes an empty extra_fields as the mark of the first generation
+         output.extra_fields["episode"] = self.episode.record()
++        if self._v2_pairs:
++            output.extra_fields["v2_pairs"] = self._v2_pairs
++        if self._v2_stage and self._v2_boundary is not None:
++            status, end, turns = self._v2_boundary
++            if turns == len(self._planner_turn_outputs) + 1:
++                output.extra_fields["v2_stage_status"] = status
++                output.extra_fields["v2_stage_end"] = end
++                output.extra_fields["v2_stage_failed"] = not bool(self.episode.success)
+
+         # uid is the prompt's id, shared by the n trajectories of a group; global_steps is the training step (both from
+         # verl's batch)
+@@ -268,6 +279,11 @@ class PearAgentLoop(ToolAgentLoop):
+                 action = dict(action)
+                 action["_grounder_proxy_url"] = self._grounder_proxy.base_url
+                 action["_grounder_episode_uid"] = self.episode.uid
++                self._grounder_proxy.begin_turn(self.episode.uid, len(self._planner_turn_outputs) + 1)
++            if isinstance(action, dict) and self.tool.env_class.__name__ == "WiggleLiberoEnv":
++                action.pop("_grounder_stage_probe", None)
++                if self._v2_stage:
++                    action["_grounder_stage_probe"] = True
+             try:
+                 content, result = await self.tool.step(self.episode, action)
+             except InvalidAction as exc:  # the block is not a valid action: the tool's reason
+@@ -275,6 +291,7 @@ class PearAgentLoop(ToolAgentLoop):
+                 self.end_reason = EndReason.PARSE
+                 return AgentState.TERMINATED
+
++        self._v2_boundary = result.pop("_v2_boundary", None)
+         self.episode.update(result)
+
+         if self.episode.done:
+diff --git a/pear/agent_loop/grounder_proxy.py b/pear/agent_loop/grounder_proxy.py
+index 75cd8f1..8e59f0f 100644
+--- a/pear/agent_loop/grounder_proxy.py
++++ b/pear/agent_loop/grounder_proxy.py
+@@ -340,17 +340,30 @@ class JointGrounderProxy:
+             "epi_by_pair": {},
+         }
+
++        if record and not validation and os.getenv("WIGGLE_V2_PAIRS") == "1":
++            from wiggle2click.credit_v2 import PairBuffer
++            self._episodes[str(episode_uid)]["pairs"] = PairBuffer(self.max_subtrajs_per_ep)
++
++    def begin_turn(self, episode_uid: str, turn: int) -> None:
++        ep = self._episodes.get(str(episode_uid))
++        if ep and "pairs" in ep:
++            ep["pairs"].begin(turn)
++
+     def clear_episode(self, episode_uid: str) -> None:
+         ep = self._episodes.get(str(episode_uid))
+         if ep is not None:
+             ep["outputs"].clear()
+             ep["calls"] = 0
+             ep["epi_by_pair"].clear()
++            if "pairs" in ep:
++                ep["pairs"] = type(ep["pairs"])(self.max_subtrajs_per_ep)
+
+-    def pop_episode(self, episode_uid: str) -> list[AgentLoopOutput]:
++    def pop_episode(self, episode_uid: str, stats: dict | None = None) -> list[AgentLoopOutput]:
+         ep = self._episodes.pop(str(episode_uid), None)
+         if ep is None:
+             return []
++        if stats is not None and "pairs" in ep:
++            stats.update(ep["pairs"].stats())
+         epi_map = ep.get("epi_by_pair") or {}
+         if epi_map:
+             for out in ep["outputs"]:
+@@ -468,7 +481,9 @@ class JointGrounderProxy:
+
+         if ep_state is not None:
+             ep_state["calls"] += 1
+-            if record and prompt_within_budget and token_ids and len(ep_state["outputs"]) < self.max_subtrajs_per_ep:
++            pairs = ep_state.get("pairs")
++            has_room = pairs is not None or len(ep_state["outputs"]) < self.max_subtrajs_per_ep
++            if record and prompt_within_budget and token_ids and has_room:
+                 extra = dict(token_out.extra_fields or {})
+                 gs = extra.get("global_steps")
+                 if gs is not None:
+@@ -505,7 +520,11 @@ class JointGrounderProxy:
+                         metrics=AgentLoopMetrics(generate_sequences=gen_s),
+                         extra_fields=extra,
+                     )
+-                    ep_state["outputs"].append(sub_out)
++                    if pairs is None:
++                        ep_state["outputs"].append(sub_out)
++                    else:
++                        pairs.add(sub_out)
++                        ep_state["outputs"] = pairs.outputs()
+
+         return web.json_response(
+             {
+diff --git a/pear/envs/wiggle_libero/env.py b/pear/envs/wiggle_libero/env.py
+index e6ddb3f..c2050b8 100644
+--- a/pear/envs/wiggle_libero/env.py
++++ b/pear/envs/wiggle_libero/env.py
+@@ -693,6 +693,11 @@ class WiggleLiberoEnv(StatefulEnv):
+         clean_action = dict(action)
+         proxy_url = clean_action.pop("_grounder_proxy_url", None)
+         proxy_ep_uid = clean_action.pop("_grounder_episode_uid", None)
++        stage_probe = clean_action.pop("_grounder_stage_probe", False) is True
++        if stage_probe:
++            from wiggle2click.credit_v2 import goal_snapshot, stage_summary
++            if self.turn_idx == 0:
++                self._v2_trace = [goal_snapshot(self.raw_env, False)]
+         if proxy_url and hasattr(self.agent.vlm, "set_joint_grounder"):
+             self.agent.vlm.set_joint_grounder(str(proxy_url), str(proxy_ep_uid or ""))
+
+@@ -774,7 +779,16 @@ class WiggleLiberoEnv(StatefulEnv):
+         else:
+             self._last_batch = None
+
++        # Only the terminal training reply carries a summary, outside state and observations.
++        summary = {}
++        if stage_probe:
++            self._v2_trace.append(goal_snapshot(self.raw_env, success))
++            if done:
++                status, end = stage_summary(self._v2_trace, self.turn_idx, success)
++                summary["_v2_boundary"] = (status, end, self.turn_idx)
++
+         return {
++            **summary,
+             "images": images,
+             "state": {
+                 "turn": min(self.turn_idx + 1, self.max_turns),
+diff --git a/pear/trainer/trainer.py b/pear/trainer/trainer.py
+index 237c907..5893158 100644
+--- a/pear/trainer/trainer.py
++++ b/pear/trainer/trainer.py
+@@ -548,6 +548,9 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
+             if fast_batch is not None:
+                 return fast_batch
+
++        from wiggle2click.credit_v2 import CreditOptions
++        if CreditOptions.read().planner and not self._can_use_fast_grpo_adv():
++            raise RuntimeError("Wiggle V2 requires pure outcome-GRPO")
+         return self._compute_advantage_fallback(batch, metrics)
+
+     def _can_use_fast_grpo_adv(self) -> bool:
+@@ -673,6 +676,8 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
+             return None
+
+         t0 = _time.perf_counter()
++        from wiggle2click.credit_v2 import CreditOptions, planner_credit
++        v2 = CreditOptions.read()
+         fast_cols = ["uid", "response_mask", "rm_scores", "extra_fields"]
+         data = tq.kv_batch_get(
+             keys=batch.keys, partition_id=batch.partition_id, select_fields=fast_cols
+@@ -716,7 +721,7 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
+                 sess = key
+                 idx = 0
+             row_session_keys.append(sess)
+-            if sess not in final_sessions or final_sessions[sess][0] < idx:
++            if (not v2.planner or not is_pad) and (sess not in final_sessions or final_sessions[sess][0] < idx):
+                 final_sessions[sess] = (idx, i)
+             if is_pad:
+                 parsed_rows.append((True, "", -1))
+@@ -797,6 +802,12 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
+
+         row_adv_scalars = [0.0] * n_rows
+         format_penalty = getattr(self, "_planner_format_penalty", 0.0)
++        overrides = {}
++        if v2.planner or v2.pairs:
++            if extra_fields_list is None:
++                raise RuntimeError("Wiggle V2 requires extra_fields")
++            overrides = planner_credit(parsed_rows, uids, extra_fields_list, tok_counts,
++                                       session_adv_map, format_penalty, v2, metrics)
+         format_updates = {}
+         grounder_records: list[tuple[int, float, int]] = []
+         planner_trajs = 0
+@@ -892,6 +903,8 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
+                     ep_adv = -format_penalty
+                     suite = ef.get("planner_format_suite", "unknown")
+                     format_updates[suite] = format_updates.get(suite, 0) + 1
++                if v2.planner:
++                    ep_adv = overrides[i]
+                 row_adv_scalars[i] = float(ep_adv)
+                 eff_p_tok_weight += abs(float(ep_adv)) * float(tok_n)
+
+@@ -981,7 +994,11 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
+                 parsed_rows.append((False, key, 0))
+                 max_idx_by_session[key] = 0
+
++        from wiggle2click.credit_v2 import CreditOptions, planner_credit
++        v2 = CreditOptions.read()
+         select_cols = ["advantages", "returns", "response_mask", "extra_fields"]
++        if v2.planner or v2.pairs:
++            select_cols.append("uid")
+         data = tq.kv_batch_get(
+             keys=batch.keys, partition_id=batch.partition_id, select_fields=select_cols
+         )
+@@ -1001,9 +1018,22 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
+         )
+
+         grounder_keys: list[str] = []
+-        format_keys: list[str] = []
+-        format_advs = []
++        planner_keys = []
++        planner_advs = []
+         format_penalty = getattr(self, "_planner_format_penalty", 0.0)
++        overrides = {}
++        if v2.planner or v2.pairs:
++            if ef_rows is None:
++                raise RuntimeError("Wiggle V2 requires extra_fields")
++            raw_uids = data["uid"]
++            uids = raw_uids.tolist() if hasattr(raw_uids, "tolist") else list(raw_uids)
++            # The parent has already broadcast the outcome to each unmasked row.
++            counts = [int(m.sum().item()) for m in mask_rows]
++            session_adv = {}
++            for i, (pad, session, idx) in enumerate(parsed_rows):
++                if not pad and idx == max_idx_by_session[session]:
++                    session_adv[session] = float((adv_rows[i] * mask_rows[i]).sum().item()) / max(1, counts[i])
++            overrides = planner_credit(parsed_rows, uids, ef_rows, counts, session_adv, format_penalty, v2, metrics)
+         format_updates = {}
+         scaled_advs = []
+         scaled_rets = []
+@@ -1112,10 +1142,14 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
+                 planner_tokens += tok_n
+                 if format_penalty and tok_n and role == "planner" and ef.get("planner_format_trainable") is True:
+                     ep_adv = -format_penalty
+-                    format_keys.append(batch.keys[i])
+-                    format_advs.append(mask_f * ep_adv)
+                     suite = ef.get("planner_format_suite", "unknown")
+                     format_updates[suite] = format_updates.get(suite, 0) + 1
++                if v2.planner:
++                    ep_adv = overrides[i]
++                if v2.planner or (format_penalty and tok_n and role == "planner"
++                                  and ef.get("planner_format_trainable") is True):
++                    planner_keys.append(batch.keys[i])
++                    planner_advs.append(mask_f * ep_adv)
+                 eff_p_tok_weight += abs(float(ep_adv)) * float(tok_n)
+
+         mean_g_adv_raw = (sum_grounder_adv / grounder_subtrajs) if grounder_subtrajs > 0 else 0.0
+@@ -1144,14 +1178,14 @@ class PearTrainer(SessionCapMixin, PPOTrainerSeparateAsync):
+             scaled_advs = final_advs
+             scaled_rets = final_rets
+
+-        update_keys = grounder_keys + format_keys
++        update_keys = grounder_keys + planner_keys
+         if update_keys:
+             import torch
+
+             upd = TensorDict(
+                 {
+-                    "advantages": torch.nested.as_nested_tensor(scaled_advs + format_advs, layout=torch.jagged),
+-                    "returns": torch.nested.as_nested_tensor(scaled_rets + format_advs, layout=torch.jagged),
++                    "advantages": torch.nested.as_nested_tensor(scaled_advs + planner_advs, layout=torch.jagged),
++                    "returns": torch.nested.as_nested_tensor(scaled_rets + planner_advs, layout=torch.jagged),
+                 },
+                 batch_size=len(update_keys),
+             )
