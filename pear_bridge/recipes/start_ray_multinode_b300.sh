@@ -48,7 +48,12 @@ case "$ROLE" in
     ROLLOUT_SLOTS=${ROLLOUT_SLOTS:-0}
     WIGGLE_SERVERS=${WIGGLE_SERVERS:-0}
     LIBERO_SERVERS=${LIBERO_SERVERS:-0}
-    RESOURCES="{\"trainer\": ${TRAINER_SLOTS}}"
+    if (( ROLLOUT_SLOTS > 0 )); then
+      (( TRAINER_SLOTS + ROLLOUT_SLOTS == NUM_GPUS && WIGGLE_SERVERS > 0 )) || exit 1
+      RESOURCES="{\"trainer\": ${TRAINER_SLOTS}, \"rollout\": ${ROLLOUT_SLOTS}, \"wiggle_libero\": ${WIGGLE_SERVERS}, \"libero\": ${LIBERO_SERVERS}}"
+    else
+      RESOURCES="{\"trainer\": ${TRAINER_SLOTS}}"
+    fi
     ;;
   rollout)
     : "${HEAD_ADDRESS:?ROLE=rollout requires HEAD_ADDRESS=<head_ip>:<port>}"
@@ -121,8 +126,8 @@ PYTHONPATH="$ROOT/pear/utils/sitecustomize${PYTHONPATH:+:$PYTHONPATH}" \
 CUDA_VISIBLE_DEVICES="$RAY_GPUS" \
 exec "$RAY" start \
   "${CONNECT_ARGS[@]}" \
-  "${IP_ARGS[@]}" \
-  "${BLOCK_ARGS[@]}" \
+  ${IP_ARGS[@]+"${IP_ARGS[@]}"} \
+  ${BLOCK_ARGS[@]+"${BLOCK_ARGS[@]}"} \
   --num-cpus="$NUM_CPUS" \
   --num-gpus="$NUM_GPUS" \
   --resources="$RESOURCES" \

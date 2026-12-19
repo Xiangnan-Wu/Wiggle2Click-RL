@@ -20,10 +20,13 @@ index c49801b..eb5d612 100644
                  break
              except EpisodeLost as exc:
                  if self._grounder_proxy is not None:
-@@ -119,6 +122,14 @@ class PearAgentLoop(ToolAgentLoop):
+@@ -119,6 +122,17 @@ class PearAgentLoop(ToolAgentLoop):
          # the episode's record for the val dumps and the evaluation's records, as a dict (verl ships extra_fields as
          # JSON); written only now: verl takes an empty extra_fields as the mark of the first generation
          output.extra_fields["episode"] = self.episode.record()
++        if self._val400:
++            output.extra_fields["end_reason"] = self.end_reason.value
++            output.extra_fields["last_response_tokens"] = len(output.response_ids)
 +        if self._v2_pairs:
 +            output.extra_fields["v2_pairs"] = self._v2_pairs
 +        if self._v2_stage and self._v2_boundary is not None:
@@ -35,7 +38,7 @@ index c49801b..eb5d612 100644
 
          # uid is the prompt's id, shared by the n trajectories of a group; global_steps is the training step (both from
          # verl's batch)
-@@ -268,6 +279,11 @@ class PearAgentLoop(ToolAgentLoop):
+@@ -268,6 +282,11 @@ class PearAgentLoop(ToolAgentLoop):
                  action = dict(action)
                  action["_grounder_proxy_url"] = self._grounder_proxy.base_url
                  action["_grounder_episode_uid"] = self.episode.uid
@@ -47,7 +50,7 @@ index c49801b..eb5d612 100644
              try:
                  content, result = await self.tool.step(self.episode, action)
              except InvalidAction as exc:  # the block is not a valid action: the tool's reason
-@@ -275,6 +291,7 @@ class PearAgentLoop(ToolAgentLoop):
+@@ -275,6 +294,7 @@ class PearAgentLoop(ToolAgentLoop):
                  self.end_reason = EndReason.PARSE
                  return AgentState.TERMINATED
 

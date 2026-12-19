@@ -1,0 +1,19 @@
+REQUIRED:
+  JOB_NAME: wiggle-rl-v2-credit-e4-val400-2x8xb300
+  JOB_PASSWD: "<set-at-submission>"
+  UPLOAD_DIR: "<absolute-package-directory>"
+  PROJECT_ID: "<project-id>"
+  WORKER_MIN_NUM: 2
+  WORKER_MAX_NUM: 2
+  GPU_PER_WORKER: 8
+  RUN_SCRIPTS: ${WORKING_PATH}/fresh-e4-2x8.sh
+OPTIONAL:
+  PRIORITY: 3
+  DOCKER_IMAGE: "<training-image>"
+  JOB_TYPE: train
+  CPU_PER_WORKER: 128
+  CPU_MEM_RATIO: 8
+  WALL_TIME: 14400
+  DATA_SPACE:
+    DATA_TYPE: dmp
+    OUTPUT: "<output-space>"

@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Turnkey 2x8xB300 (16x 288 GB HBM3e) pure separate_async RL launcher for Wiggle-to-Click x PEAR GRPO.
 #
-# Topology (2 nodes, ZERO hybrid sleep/wake & ZERO Switch wait!):
+# Separate training and rollout pools. Sampling can still limit throughput.
 #   - Node 0 (trainer / Ray head, 8xB300): FSDP2=8, Ulysses SP=4 (dp=2), FA4, all params+Adam+Ref in HBM
 #   - Node 1 (rollout + sim,      8xB300): 8x always-on TP=1 vLLM replicas (0.52 util ~= 150 GB/GPU)
 #                                          + 128 warm SAM 2.1 Hiera-Large / MuJoCo EGL workers (16/GPU ~= 58 GB/GPU)
+#   - For V2 4+12, the head contributes four additional dedicated TP=1 replicas and local simulators.
 #   (Also scales automatically to 1 Trainer + K Rollout nodes when WORLD_NODES > 2!)
 #
 # Supports BOTH launch modes out of the box:
@@ -156,6 +157,7 @@ if [ "$NODE_ROLE" = "rollout" ] || [ "$NODE_RANK" -gt 0 ]; then
     LOCAL_DIR="$LOCAL_DIR" \
     RAY_GPUS="$RAY_GPUS" \
     PORT="$RAY_PORT" \
+    ROLLOUT_SLOTS="$ROLLOUT_GPUS_PER_NODE" \
     WIGGLE_SERVERS="$WIGGLE_SERVERS_PER_ROLLOUT_NODE" \
     LIBERO_SERVERS="$WIGGLE_SERVERS_PER_ROLLOUT_NODE" \
     RAY_DETACH=0 \
@@ -175,7 +177,14 @@ if [ "$INSTALL_BRIDGE" = "1" ]; then
     "$PEAR_ROOT" "$WORK_DIR" "$LIBERO_PYTHON"
 fi
 
-# 2. Start Ray head on Node 0 (trainer resources ONLY; rollout & wiggle_libero come from Node 1+)
+# Publish local resources separately from the logical TP=1 world size.
+HEAD_ROLLOUT=${WIGGLE_HEAD_ROLLOUT_SLOTS:-0}
+HEAD_SERVERS=${WIGGLE_HEAD_SERVERS:-0}
+if (( HEAD_ROLLOUT > 0 )); then
+  [[ "${WIGGLE_V2_FRESH_2X8:-0}" == 1 && "$TRAINER_GPUS_PER_NODE" == 4 &&
+     "$ROLLOUT_GPUS_PER_NODE" == 8 && "$HEAD_ROLLOUT" == 4 && "$WORLD_NODES" == 2 ]] ||
+    { echo "Mixed placement requires the V2 4+12 launcher" >&2; exit 1; }
+fi
 if [ "$RESTART_RAY" = "1" ]; then
   "$RAY_BIN" stop --force >/dev/null 2>&1 || true
   sleep 2
@@ -194,13 +203,17 @@ LOCAL_DIR="$LOCAL_DIR" \
 RAY_GPUS="$RAY_GPUS" \
 PORT="$RAY_PORT" \
 TRAINER_SLOTS="$TRAINER_GPUS_PER_NODE" \
+ROLLOUT_SLOTS="$HEAD_ROLLOUT" \
+WIGGLE_SERVERS="$HEAD_SERVERS" \
+LIBERO_SERVERS="$HEAD_SERVERS" \
+HEAD_ADDRESS= \
 RAY_DETACH=1 \
   bash "$SCRIPT_DIR/start_ray_multinode_b300.sh" trainer
 
 # 3. Wait until all expected trainer + rollout nodes & wiggle_libero slots have joined Ray
 NEED_NODES=$((TRAINER_NNODES + ROLLOUT_NNODES))
 NEED_TRAINER=$((TRAINER_NNODES * TRAINER_GPUS_PER_NODE))
-NEED_ROLLOUT=$((ROLLOUT_NNODES * ROLLOUT_GPUS_PER_NODE))
+NEED_ROLLOUT=$((ROLLOUT_NNODES * ROLLOUT_GPUS_PER_NODE + HEAD_ROLLOUT))
 echo "[run_2x8xb300] Ray head started on $(hostname):${RAY_PORT}. Waiting up to ${WAIT_NODES_TIMEOUT_S}s for cluster resources (nodes>=${NEED_NODES}, trainer>=${NEED_TRAINER}, rollout>=${NEED_ROLLOUT}, wiggle_libero>=${WIGGLE_SESSION_CAP})..."
 
 "$PY_BIN" - "$NEED_NODES" "$NEED_TRAINER" "$NEED_ROLLOUT" "$WIGGLE_SESSION_CAP" "$WAIT_NODES_TIMEOUT_S" <<'PYEOF'
@@ -218,6 +231,11 @@ while time.monotonic() < deadline:
     ro = int(res.get("rollout", 0))
     wig = int(res.get("wiggle_libero", 0))
     if len(alive) >= need_nodes and tr >= need_tr and ro >= need_ro and wig >= need_wig:
+        if need_nodes == 2 and need_tr in (4, 8) and need_ro in (8, 12) and need_tr + need_ro == 16:
+            expected = [(0, 8), (need_tr, need_ro - 8)]
+            actual = [(r.get("trainer", 0), r.get("rollout", 0)) for r in (n["Resources"] for n in alive)]
+            if sorted(actual) != expected or any(n["Resources"].get("GPU", 0) != 8 for n in alive):
+                raise SystemExit(f"Expected two 8-GPU nodes with roles {expected}, got {actual}")
         ips = [n.get("NodeManagerAddress") for n in alive]
         print(f"[run_2x8xb300] Cluster READY: nodes={len(alive)} {ips} | trainer={tr} rollout={ro} wiggle_libero={wig}", flush=True)
         ray.shutdown()
@@ -231,6 +249,13 @@ print(f"[run_2x8xb300] ERROR: timed out after {timeout_s}s waiting for multi-nod
 ray.shutdown()
 sys.exit(1)
 PYEOF
+
+# veRL multiplies these fields to construct independent TP=1 replicas. Ray, not the
+# arithmetic average, places them on the 4+8 remaining devices after FSDP starts.
+if (( HEAD_ROLLOUT > 0 )); then
+  ROLLOUT_NNODES=$NEED_NODES
+  ROLLOUT_GPUS_PER_NODE=$((NEED_ROLLOUT / NEED_NODES))
+fi
 
 # 4. Launch pure separate_async (HYBRID_ENGINE=0) RL training on the 2x8xB300 Ray cluster!
 PEAR_ROOT="$PEAR_ROOT" \

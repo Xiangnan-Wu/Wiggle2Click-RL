@@ -1,0 +1,78 @@
+--- a/pear/trainer/trainer.py
++++ b/pear/trainer/trainer.py
+@@ -258,7 +258,8 @@
+
+     def _setup(self) -> None:
+         # next to hybrid replicas the standalone ranks follow theirs, which the training worker group sets
+-        if self._enable_hybrid_replicas:
++        # On the mixed node, reserve the actor pool before any standalone replica can claim its GPUs.
++        if self._enable_hybrid_replicas or self.config.trainer.n_gpus_per_node == 4:
+             super()._setup()
+             return
+
+@@ -270,7 +271,7 @@
+             super()._setup()
+
+     def _create_standalone_server_manager(self) -> LLMServerManager:
+-        if self._enable_hybrid_replicas:
++        if self._enable_hybrid_replicas or self.config.trainer.n_gpus_per_node == 4:
+             return super()._create_standalone_server_manager()
+
+         return self._standalone_server_manager_future.result()
+--- a/pear/trainer/runner.py
++++ b/pear/trainer/runner.py
+@@ -9,6 +9,7 @@
+ from pear.agent_loop.manager import PearAgentLoopManager
+ from pear.rollout.server import PearVLLMReplica
+ from pear.trainer.trainer import PearTrainer
++from pear.utils.ray_utils import ON_RAY_HEAD
+ from pear.utils.logging_utils import get_logger
+ from verl.trainer.ppo.v1 import AgentLoopManagerTQ
+ from verl.trainer.ppo.v1.trainer_base import PPOTrainer
+@@ -74,7 +75,9 @@
+                 f"which does not extend {PearAgentLoopManager.__name__}"
+             )
+
++        from wiggle2click.rollout_placement import rollout_devices
+         return manager_class.create(
++            sim_devices=rollout_devices(trainer),
+             config=config,
+             llm_client=trainer.get_llm_client(),
+             teacher_client=self.teacher_client(trainer),
+@@ -86,7 +89,7 @@
+         return trainer.get_teacher_client()
+
+
+-@ray.remote
++@ray.remote(resources=ON_RAY_HEAD)
+ class TrainingRunner(PearTaskRunner):
+     """The runner of a training run: PEAR's trainer."""
+
+--- a/pear/agent_loop/manager.py
++++ b/pear/agent_loop/manager.py
+@@ -16,11 +16,12 @@
+     for the env class of each tool in its tool config, once per run in the driver, holds the pools for the run and deals
+     the prompts to its workers round-robin."""
+
+-    def __init__(self, *args, **kwargs) -> None:
++    def __init__(self, *args, sim_devices, **kwargs) -> None:
+         super().__init__(*args, **kwargs)
+         # the agent-loop workers, whose tools find these pools by name, start only after this constructor (create)
+         self.server_pools = []  # held for the run: Ray ends an actor nobody holds a handle of
+         for config in EnvironmentTool.load_configs(self.rollout_config.multi_turn.tool_config_path):
++            config = dict(config, sam2_by_node=sim_devices)
+             self.server_pools.append(ServerPool.start(pkgutil.resolve_name(config["env_class"]), config))
+
+         self._next_worker = 0  # round-robin cursor across dispatches (generate_sequences)
+--- a/pear/sim/server.py
++++ b/pear/sim/server.py
+@@ -47,6 +47,9 @@
+         # the processes, their states and the episode of each stateful one in use: each process's daemon (a thread)
+         # keeps it running (starts it, releases it once past its start and, once it ended and nothing uses it, starts it
+         # again); the calls acquire idle ones and release them, or restart them; every change under state_condition
++        if "sam2_by_node" in config:
++            node = ray.get_runtime_context().get_node_id()
++            config = dict(config, sam2_gpus=config["sam2_by_node"][node])
+         context = ServerContext(config, self.log_dir, [int(gpu) for gpu in ray.get_gpu_ids()], self.log)
+         self.processes, max_concurrent_start_n = env_class.setup_env(context)
+         self.states = [ProcessState.UNAVAILABLE] * len(self.processes)

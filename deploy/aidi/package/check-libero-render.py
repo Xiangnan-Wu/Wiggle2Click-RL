@@ -5,7 +5,7 @@ from eval_pure_air_1000ep_pool import DEFAULT_SUITES, _make_env
 from OpenGL import GL
 
 gpu = int(os.environ["MUJOCO_EGL_DEVICE_ID"])
-suite = DEFAULT_SUITES[gpu - 4]
+suite = DEFAULT_SUITES[gpu % len(DEFAULT_SUITES)]
 env, _, _ = _make_env(suite, 0, 0, gpu_id=gpu)
 try:
     if os.getenv("WIGGLE_V2_STAGE") == "1":

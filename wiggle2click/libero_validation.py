@@ -4,7 +4,7 @@ import random
 import sys
 import time
 import uuid
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 SUITES = ("libero_spatial", "libero_object", "libero_goal", "libero_10")
@@ -41,6 +41,39 @@ def summarize(rows):
             groups[name].append(int(row["success"]))
     return {name: {"success": sum(vals), "total": len(vals), "sr": sum(vals) / len(vals)}
             for name, vals in sorted(groups.items())}
+
+
+def episode_row(extra):
+    """Keep terminal diagnostics alongside the outcome without reading or retrying the action."""
+    ep = extra["episode"]
+    counts = extra.get("planner_format_counts")
+    issues = extra.get("planner_format_issues")
+    return {
+        **ep["env"], "uid": ep["uid"], "success": bool(ep["success"]), "turns": ep["num_chunks"],
+        "end_reason": extra.get("end_reason") or "unknown",
+        "planner_format_counts": counts,
+        "planner_format_issues": issues,
+        "planner_finish_reason": extra.get("planner_finish_reason"),
+        "last_response_tokens": extra.get("last_response_tokens"),
+        # A budget stop can also be flagged as a truncation. Keep these dimensions separate.
+        "format_invalid": bool(counts.get("invalid_turns", 0)) if counts is not None else None,
+    }
+
+
+def diagnostics(rows):
+    result = {}
+    for name in ("overall", *SUITES):
+        group = [r for r in rows if name == "overall" or r["suite"] == name]
+        failed = [r for r in group if not r["success"]]
+        result[name] = {
+            "total": len(group),
+            "failures": len(failed),
+            "failure_end_reasons": dict(Counter(r["end_reason"] for r in failed)),
+            "format_failures": sum(r["format_invalid"] is True for r in failed),
+            "format_unknown": sum(r["format_invalid"] is None for r in group),
+            "failure_issues": dict(Counter(issue for r in failed for issue in r["planner_format_issues"] or [])),
+        }
+    return result
 
 
 def write_json(path, value):
@@ -83,12 +116,13 @@ def validate(trainer):
                 try:
                     fields = tq.kv_batch_get(keys=result.keys, partition_id="val", select_fields=["extra_fields"])
                     for k, field in zip(result.keys, fields["extra_fields"], strict=True):
-                        ep = getattr(field, "data", field)["episode"]
+                        extra = getattr(field, "data", field)
+                        ep = extra["episode"]
                         uid, session, index = k.rsplit("_", 2)
                         state = key(ep["env"])
                         if (session, index) != ("0", "0") or state != selected[wanted.pop(uid)] or state in rows:
                             raise ValueError(f"Unexpected validation episode {state} for {k}")
-                        rows[state] = {**ep["env"], "success": bool(ep["success"]), "turns": ep["num_chunks"]}
+                        rows[state] = episode_row(extra)
                 finally:
                     tq.kv_clear(keys=result.keys, partition_id="val")
             pending = list(wanted.values())
@@ -100,12 +134,20 @@ def validate(trainer):
     records = [rows[k] for k in sorted(rows)]
     scores = summarize(records)
     report = {"step": step, "seed": SEED, "seconds": round(time.monotonic() - started, 2), "scores": scores}
+    report["diagnostics"] = diagnostics(records)
     write_json(dest / f"step_{step:03d}.json", {**report, "episodes": records})
     with (dest / "history.jsonl").open("a") as f:
         f.write(json.dumps(report) + "\n")
     print(f"LIBERO_VAL_END step={step} " + " ".join(
         f"{k}={scores[k]['success']}/{scores[k]['total']}" for k in ("overall", *SUITES)), flush=True)
-    return {f"val400/{k}/success_rate": v["sr"] for k, v in scores.items()}
+    metrics = {f"val400/{k}/success_rate": v["sr"] for k, v in scores.items()}
+    for name, group in report["diagnostics"].items():
+        for key_name in ("format_failures", "format_unknown"):
+            metrics[f"val400/{name}/{key_name}"] = group[key_name]
+        if not group["format_unknown"]:
+            metrics[f"val400/{name}/format_failure_rate"] = group["format_failures"] / group["total"]
+    print("LIBERO_VAL_DIAGNOSTICS", json.dumps(report["diagnostics"]["overall"]), flush=True)
+    return metrics
 
 
 if __name__ == "__main__":

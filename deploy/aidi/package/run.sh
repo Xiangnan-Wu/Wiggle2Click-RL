@@ -2,6 +2,7 @@
 set -euo pipefail
 
 package=${WORKING_PATH:?AIDI did not set WORKING_PATH}
+dual=${WIGGLE_V2_FRESH_2X8:-0}
 export PATH="$package/bin:$PATH"
 export USER=${USER:-$(id -un)} PYTHONNOUSERSITE=1 HF_HUB_OFFLINE=1
 export NO_PROXY="${NO_PROXY:+$NO_PROXY,}127.0.0.1,localhost"
@@ -83,14 +84,29 @@ git -C "$PEAR_ROOT" apply --whitespace=error "$package/pear-reference-fsdp-head.
 git -C "$PEAR_ROOT" apply --whitespace=error "$package/pear-stateless-empty-video.patch"
 if [[ ${WIGGLE_VAL400:-0} == 1 ]]; then
   git -C "$PEAR_ROOT" apply --whitespace=error "$package/pear-val400.patch"
-  git -C "$PEAR_ROOT" apply --whitespace=error "$package/pear-resume20-v1.patch"
+  if [[ "$dual" != 1 ]]; then
+    git -C "$PEAR_ROOT" apply --whitespace=error "$package/pear-resume20-v1.patch"
+  fi
   cmp "$PEAR_ROOT/pear/envs/wiggle_libero/env.py" "$WIGGLE2CLICK_ROOT/pear_bridge/wiggle_libero/env.py"
   git -C "$PEAR_ROOT" apply --check --whitespace=error "$package/pear-credit-v2.patch"
   git -C "$PEAR_ROOT" apply --whitespace=error "$package/pear-credit-v2.patch"
   "$WORK_DIR/envs/verl/bin/python" -m py_compile "$PEAR_ROOT"/pear/agent_loop/{agent_loop,grounder_proxy}.py \
     "$PEAR_ROOT/pear/trainer/trainer.py" "$PEAR_ROOT/pear/envs/wiggle_libero/env.py" \
     "$WIGGLE2CLICK_ROOT/wiggle2click/credit_v2.py"
-  echo "PEAR_CREDIT_V2_PATCH_OK=1"
+  echo "PEAR_CREDIT_V2_PATCH_OK=1 role=${NODE_ROLE:-hybrid}"
+  if [[ "$dual" == 1 ]]; then
+    git -C "$PEAR_ROOT" apply --whitespace=error "$package/pear-dual-v2.patch"
+    "$WORK_DIR/envs/verl/bin/python" -m py_compile "$PEAR_ROOT"/pear/{trainer/runner,trainer/trainer,agent_loop/manager,sim/server}.py \
+      "$WIGGLE2CLICK_ROOT/wiggle2click/rollout_placement.py"
+    # Each pod has its own extracted verl checkout. Patch both before any Ray worker imports it.
+    source "$WIGGLE2CLICK_ROOT/pear_bridge/recipes/ensure_planner_transport.sh"
+    ensure_planner_transport "$PEAR_ROOT" strict
+    bash "$PEAR_ROOT/3rdparty/verl/scripts/checkout_verl.sh" --check
+    # Use the same path on both nodes even if the scheduler assigns different package roots.
+    cp "$package/libero-python.sh" "$WORK_DIR/bin/wiggle-libero-python"
+    chmod +x "$WORK_DIR/bin/wiggle-libero-python"
+    export LIBERO_PYTHON="$WORK_DIR/bin/wiggle-libero-python"
+  fi
 fi
 printf 'PEAR_ACTOR_REFERENCE_ISOLATION=1\n'
 printf 'WIGGLE_RELEASE=5cd26faa1839bf81676d03467620ef54b483fb80+strict+planner-replay PEAR_BRIDGE_UPDATED=1 EXECUTOR_PROFILE=V1\n'
@@ -110,6 +126,8 @@ runner="$WIGGLE2CLICK_ROOT/pear_bridge/recipes/run_sft_then_rl_8xb300.sh"
 reference_engine=pear.trainer.engine
 
 launch_rl() {
+  local recipe=run_8xb300.sh
+  if [[ "$dual" == 1 ]]; then recipe=run_2x8xb300.sh; fi
   printf 'RL_ONLY checkpoint=%s steps=300 output=%s\n' "$AIDI_RL_INIT_MODEL" "$RUN_ROOT"
   exec env MODEL="$AIDI_RL_INIT_MODEL" RUN="${RL_RUN_DIR:-$RUN_ROOT/rl_phase_b1_from_epoch_2.0_300steps}" \
     EPISODES="$PEAR_ROOT/pear/envs/wiggle_libero/configs/libero_4suite_all.json" \
@@ -120,7 +138,7 @@ launch_rl() {
     ACTOR_ENTROPY_COEFF=0.0 ACTOR_USE_KL_LOSS=True ACTOR_KL_LOSS_COEFF=0.002 ACTOR_KL_LOSS_TYPE=low_var_kl \
     WIGGLE_GROUNDER_TEMPERATURE=1.0 WIGGLE_GROUNDER_PARSE_PENALTY=1.0 WIGGLE_GROUNDER_ADV_MEAN_CAP=0.0 \
     AUTO_START_RAY="${RL_START_RAY:-1}" RESTART_RAY="${RL_START_RAY:-1}" \
-    bash "${runner%/*}/run_8xb300.sh" \
+    bash "${runner%/*}/$recipe" \
     transfer_queue.backend.SimpleStorage.num_data_storage_units=4 \
     actor_rollout_ref.model.external_lib="$reference_engine" "$@"
 }
@@ -140,20 +158,28 @@ if [[ ${DRY_RUN:-0} == 1 ]]; then
   exit 0
 fi
 
-driver=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | sed -n '1p')
-egl_src="$runtime/nvidia-egl-$driver"
-echo "WIGGLE_EGL driver=$driver source=$egl_src"
-probe "$egl_src/10_nvidia.json"
-probe "$egl_src/libnvidia-eglcore.so.$driver"
-egl_dir="$restore/lib/nvidia-egl"
-mkdir -p "$egl_dir"
-cp -R "$egl_src/." "$egl_dir/"
-"$LIBERO_PYTHON" "$package/check-gpu-egl.py" 8 4
-for gpu in 4 5 6 7; do
-  CUDA_VISIBLE_DEVICES=$gpu MUJOCO_EGL_DEVICE_ID=$gpu MUJOCO_GL=egl PYOPENGL_PLATFORM=egl \
-    PYTHONPATH="$WIGGLE2CLICK_ROOT:$WIGGLE2CLICK_ROOT/scripts" OMP_NUM_THREADS=1 \
-    timeout 120 "$LIBERO_PYTHON" "$package/check-libero-render.py"
-done
+if [[ "$dual" != 1 || "${NODE_ROLE:-}" == rollout || "${WIGGLE_HEAD_ROLLOUT_SLOTS:-0}" != 0 ]]; then
+  render_gpus=(4 5 6 7)
+  if [[ "$dual" == 1 ]]; then render_gpus=(0 1 2 3 4 5 6 7); fi
+  driver=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | sed -n '1p')
+  egl_src="$runtime/nvidia-egl-$driver"
+  echo "WIGGLE_EGL driver=$driver source=$egl_src"
+  probe "$egl_src/10_nvidia.json"
+  probe "$egl_src/libnvidia-eglcore.so.$driver"
+  egl_dir="$restore/lib/nvidia-egl"
+  mkdir -p "$egl_dir"
+  cp -R "$egl_src/." "$egl_dir/"
+  "$LIBERO_PYTHON" "$package/check-gpu-egl.py" 8 4
+  for gpu in "${render_gpus[@]}"; do
+    CUDA_VISIBLE_DEVICES=$gpu MUJOCO_EGL_DEVICE_ID=$gpu MUJOCO_GL=egl PYOPENGL_PLATFORM=egl \
+      PYTHONPATH="$WIGGLE2CLICK_ROOT:$WIGGLE2CLICK_ROOT/scripts" OMP_NUM_THREADS=1 \
+      timeout 120 "$LIBERO_PYTHON" "$package/check-libero-render.py"
+  done
+fi
+if [[ "$dual" == 1 && "${NODE_ROLE:-}" == rollout ]]; then
+  # The rollout pod joins Ray and blocks there. Only the trainer owns output/checkpoints.
+  launch_rl "$@"
+fi
 
 export RUN_ROOT=${RUN_ROOT:-/job_data/wiggle2click/wiggle_sft_full_2ep_rl300_57f2741_20261210}
 mkdir -p "$(dirname "$RUN_ROOT")"
@@ -190,6 +216,10 @@ if [[ -n ${AIDI_RL_INIT_MODEL:-} ]]; then
     PYTHONPATH="$PEAR_ROOT/pear/utils/sitecustomize:$PEAR_ROOT:$PEAR_ROOT/3rdparty/verl/src" \
     "$WORK_DIR/envs/verl/bin/python" -m torch.distributed.run --standalone --nproc-per-node=2 \
     "$package/check-reference-head.py" 2>&1 | tee "$RUN_ROOT/reference-head-preflight.log"
+  if [[ "$dual" == 1 ]]; then
+    echo "V2_START step=0 actor=SFT4500_E4 reference=SFT4500_E4 resume=disable"
+    launch_rl "$@"
+  fi
   staged_step20=$(python3 -u "$package/stage-step20.py" "$RESUME_FROM" "$LOCAL_DIR")
   python3 "$package/verify-step20.py" "$staged_step20"
   export RESUME_FROM="$staged_step20"

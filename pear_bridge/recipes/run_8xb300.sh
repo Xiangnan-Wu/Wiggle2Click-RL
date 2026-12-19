@@ -200,28 +200,15 @@ MAX_MODEL_LEN=$((MAX_PROMPT + MAX_RESPONSE))
 source "$SCRIPT_DIR/qwen3_5_9b.sh"
 
 VERL_SRC=$ROOT/3rdparty/verl/src
-planner_transport_patch=$ROOT/3rdparty/verl/patches/0054-preserve-planner-finish-reason.patch
-if [ -f "$planner_transport_patch" ] && ! git -C "$VERL_SRC" apply --reverse --check "$planner_transport_patch" 2>/dev/null; then
-  # Apply the bridge's registered extension to an isolated, clean staged verl checkout.
-  if [ -n "$(git -C "$VERL_SRC" status --porcelain)" ]; then
-    echo "Refusing to apply the Planner finish-reason patch to a dirty verl checkout" >&2
-    exit 1
-  fi
-  git -C "$VERL_SRC" apply --check "$planner_transport_patch"
-  git -C "$VERL_SRC" -c user.name='Wiggle2Click bridge' -c user.email='wiggle2click@localhost' \
-    am --keep-non-patch "$planner_transport_patch"
-fi
-if [ "$WIGGLE_PLANNER_FORMAT_MODE" = strict ] && [ ! -f "$planner_transport_patch" ]; then
-  echo "Strict Planner requires the updated PEAR bridge in the isolated runtime" >&2
-  exit 1
-fi
+source "$SCRIPT_DIR/ensure_planner_transport.sh"
+ensure_planner_transport "$ROOT" "$WIGGLE_PLANNER_FORMAT_MODE"
 RUN_DIR=$(readlink -m "$RUN")
 VAL400_ARGS=()
 if [[ ${WIGGLE_VAL400:-0} == 1 ]]; then
   grep -q 'wiggle2click.libero_validation' "$ROOT/pear/trainer/trainer.py" ||
     { echo "Install pear-val400.patch before enabling LIBERO monitoring" >&2; exit 1; }
   VAL_EPISODES="$RUN_DIR/val_dumps/libero_val400.json"
-  "$VERL_ENV/bin/python" "$WIGGLE2CLICK_ROOT/wiggle2click/libero_validation.py" "$VAL_EPISODES"
+  "$VERL_ENV/bin/python" -I "$WIGGLE2CLICK_ROOT/wiggle2click/libero_validation.py" "$VAL_EPISODES"
   VAL400_ARGS=(
     trainer.val_before_train=True trainer.test_freq=20
     data.validation_shuffle=False data.val_batch_size=400
@@ -486,8 +473,8 @@ trap 'kill "$PROGRESS_PID" 2> /dev/null || true' EXIT
   "${ROLLOUT_ARGS[@]}" \
   "${ACTOR_ARGS[@]}" \
   "${TRAINER_ARGS[@]}" \
-  "${VAL400_ARGS[@]}" \
+  ${VAL400_ARGS[@]+"${VAL400_ARGS[@]}"} \
   "${HYBRID_ARGS[@]}" \
-  "${RESUME_ARGS[@]}" \
+  ${RESUME_ARGS[@]+"${RESUME_ARGS[@]}"} \
   "${RAY_ARGS[@]}" \
   "$@" 2>&1 | tee -a "$RUN_DIR/train.log"
