@@ -1688,3 +1688,19 @@ def test_multinode_2x8xb300_proxy_sam2_and_scripts(monkeypatch: pytest.MonkeyPat
 
 
 
+
+
+def test_calibrated_semantic_profile(monkeypatch):
+    _install_pear_shim(monkeypatch)
+    mod = _load_wiggle_libero_module()
+    monkeypatch.setenv("WIGGLE_HARNESS","semantic_click")
+    monkeypatch.setenv("WIGGLE_JOINT_GROUNDER","0")
+    cls = mod.WiggleLiberoEnv
+    env = cls(suite="libero_goal", task_id=0, trial_id=0)
+    assert env.tracker_type == "calibrated" and env.pure_air_avoidance
+    cls.validate_action({"action":"click","grounder_mode":"air","target":"above the top drawer"})
+    with pytest.raises(mod.InvalidAction):
+        cls.validate_action({"action":"click","view1":[10,20],"view2":[20,30]})
+    monkeypatch.setenv("WIGGLE_JOINT_GROUNDER","1")
+    with pytest.raises(ValueError,match="per-view"):
+        cls(suite="libero_goal",task_id=0,trial_id=0)

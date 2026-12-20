@@ -123,7 +123,12 @@ class WiggleToClickAgent:
         self.vlm = vlm
         self.config = config or WiggleToClickConfig()
         self.tracker = tracker or LucasKanadeTracker()
-        self.prober = ActiveJacobianProber(dof=self.config.dof, config=self.config.probe)
+        from wiggle2click.calibrated import CalibratedHand
+        if isinstance(self.tracker, CalibratedHand):
+            self.config.enable_self_discovery = False
+            self.prober = self.tracker
+        else:
+            self.prober = ActiveJacobianProber(dof=self.config.dof, config=self.config.probe)
         self.servo = WeightedBroydenServo(
             dof=self.config.dof,
             prober=self.prober,
@@ -440,6 +445,9 @@ class WiggleToClickAgent:
 
     def _reanchor_open_fingertips(self, env, hint_tcp_4: Optional[np.ndarray] = None) -> bool:
         """Orientation-agnostic in-place open-jaw fingertip re-lock (ZERO arm motion, ZERO top-down bias)."""
+        if self.prober is self.tracker:
+            self.J, self.state = self.prober.probe(env, self.tracker)
+            return True
         if self._gripper_cmd_state != "open" or self._is_holding_object(env):
             return False
         assert self.J is not None and self.state is not None
@@ -506,6 +514,9 @@ class WiggleToClickAgent:
 
     def _reanchor_while_holding(self, env) -> bool:
         """Hold-safe tracker recovery: re-anchors SAM2/tracker via tiny translation wiggles (zero gripper opening!)."""
+        if self.prober is self.tracker:
+            self.J, self.state = self.prober.probe(env, self.tracker)
+            return True
         assert self.J is not None
         num_kpts = (
             3 if (self.config.dof >= 6 or self.config.track_wrist_handle)
@@ -974,6 +985,8 @@ class WiggleToClickAgent:
                                 grounder_format_override=cmd.grounder_mode,
                             )
                         except TypeError:
+                            if cmd.grounder_mode in ("air", "object"):
+                                raise
                             g = self.vlm.ground_target_dual_view(
                                 cmd.target, batch, self.state, self.J, tau_epi=self.config.tau_epi
                             )
@@ -1009,7 +1022,8 @@ class WiggleToClickAgent:
                         **_json_safe_ground(g),
                     }
                     epi_res_val = float(g["epipolar_residual"])
-                    skip_epi = True  # Grounder already verified & disambiguated via SVD epipolar line
+                    # Single-completion pairs must pass the executor's check before any motion.
+                    skip_epi = cmd.grounder_mode not in ("air", "object")
                     grounded_note = (
                         f" [grounded '{cmd.target}' -> v1={cmd.view1}, v2={cmd.view2}, "
                         f"epi={epi_res_val:.2f}{', epipolar-disambiguated' if g['epipolar_disambiguated'] else ''}]"
@@ -1052,8 +1066,9 @@ class WiggleToClickAgent:
             total_reprobes = 0
             is_cur_tgt = (cmd.target or "").strip().lower() in ("current", "current_tcp", "here", "self")
             from .vlm import is_air_space_query
-            is_air_waypoint = bool((cmd.grounder_mode == "point_2d") or is_air_space_query(cmd.target))
-            ex.record(target_kind="air" if is_air_waypoint else "solid")
+            # Both semantic modes point directly at the compensated fingertip midpoint.
+            is_air_waypoint = cmd.grounder_mode in ("point_2d", "air", "object") or is_air_space_query(cmd.target)
+            ex.record(target_kind="air" if is_air_waypoint and cmd.grounder_mode != "object" else "solid")
             did_hover = False
             moved_to_target = False
             outcome: Optional[ServoOutcome] = None
@@ -1958,7 +1973,9 @@ class WiggleToClickAgent:
         act_summary = f"{cmd.action}"
         if cmd.action == "click":
             if cmd.target:
-                if cmd.grounder_mode == "point_2d":
+                if cmd.grounder_mode in ("air", "object"):
+                    act_summary += f"({cmd.grounder_mode}, target={cmd.target!r})"
+                elif cmd.grounder_mode == "point_2d":
                     act_summary += f"(air_target='{cmd.target}')"
                 elif abs(float(cmd.z_offset_cm)) < 1e-3:
                     act_summary += f"(target='{cmd.target}')"
@@ -2051,6 +2068,8 @@ class WiggleToClickAgent:
         assert self.state is not None
         max_t = int(max_turns if max_turns is not None else self.config.max_vlm_turns)
 
+        if self.prober is self.tracker:
+            self.state = self.tracker.sync_for_action()
         cur_holding_before = self._is_holding_object(env)
         slip_alert: Optional[str] = None
         if self._was_holding and not cur_holding_before and self._gripper_cmd_state == "close":
@@ -2112,7 +2131,7 @@ class WiggleToClickAgent:
                 steps_taken=0,
                 final_pixel_error=0.0,
                 reprobe_count=0,
-                message=f"Execution/grounding error: {exc}. Try rephrasing target clearly or use explicit coordinates.",
+                message=f"Execution/grounding error: {exc}. Rephrase the target using visible landmarks.",
             )
             epipolar_line_v2, last_click_v1 = None, None
 
@@ -2308,7 +2327,7 @@ class WiggleToClickAgent:
                     steps_taken=0,
                     final_pixel_error=0.0,
                     reprobe_count=0,
-                    message=f"Execution/grounding error: {exc}. Try rephrasing target clearly or use explicit coordinates.",
+                    message=f"Execution/grounding error: {exc}. Rephrase the target using visible landmarks.",
                 )
                 epipolar_line_v2, last_click_v1 = None, None
 

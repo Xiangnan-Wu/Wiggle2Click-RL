@@ -444,7 +444,11 @@ def gui_command_from_action(data, text="", full_reasoning="", thought_prefix="")
         air_str = str(air_raw).strip() if isinstance(air_raw, str) and air_raw.strip() else None
         eff_target = air_str if air_str is not None else target_str
         g_mode: Optional[str] = None
-        if air_str is not None or is_air_space_query(eff_target):
+        if data.get("grounder_mode") in ("air", "object"):
+            from wiggle2click.semantic import adapter
+            adapter(data)
+            g_mode = data["grounder_mode"]
+        elif air_str is not None or is_air_space_query(eff_target):
             g_mode = "point_2d"
         elif isinstance(data.get("grounder_mode"), str) and data["grounder_mode"].strip().lower() in ("bbox_2d", "point_2d"):
             g_mode = data["grounder_mode"].strip().lower()
@@ -796,6 +800,11 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         self.grounding_enable_thinking = grounding_enable_thinking
         self.extra_body = extra_body
         self.prompt_mode = str(prompt_mode).strip().lower()
+        self.last_semantic_action = None
+        if self.semantic_click:
+            from wiggle2click.semantic import SYS
+            self.planner_output_mode = "strict"
+            system_prompt = SYS
         default_sp = PURE_SYSTEM_PROMPT if self.prompt_mode == "pure" else SYSTEM_PROMPT
         self.system_prompt = system_prompt or default_sp
         self.timeout = timeout
@@ -810,6 +819,10 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         self.last_raw_reasoning: str = ""
         self.last_raw_content: str = ""
         self.last_closeup_img: Optional[np.ndarray] = None
+
+    @property
+    def semantic_click(self):
+        return getattr(self, "prompt_mode", "pure") == "semantic_click"
 
     @staticmethod
     def _extract_reasoning(msg) -> str:
@@ -1004,6 +1017,32 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
                 continue
         raise ValueError(f"Single-image JSON grounding failed ({last_err}): {last_txt[-200:]!r}")
 
+    def _ground_semantic_pair(self, query, mode, batch, state, J, tau_epi):
+        """One completion on the two raw images. Never read points from reasoning."""
+        from wiggle2click.semantic import grounder_question, parse_points
+
+        started = time.monotonic()
+        content = []
+        for i, image in enumerate((batch.view1, batch.view2), 1):
+            url = "data:image/png;base64," + _encode_image_b64(image)
+            content.extend([{"type": "text", "text": f"VIEW {i}:"},
+                            {"type": "image_url", "image_url": {"url": url}}])
+        content.append({"type": "text", "text": grounder_question(mode, query)})
+        kwargs = self._build_completion_kwargs(
+            [{"role": "user", "content": content}], False, self.grounding_max_tokens,
+        )
+        choice = self.client.chat.completions.create(**kwargs).choices[0]
+        if choice.finish_reason != "stop":
+            raise ValueError("Incomplete dual-view grounding")
+        p1, p2 = parse_points(choice.message.content or "")
+        c1 = norm1000_to_pixels(p1, batch.shape1)
+        c2 = norm1000_to_pixels(p2, batch.shape2)
+        epi = epipolar_consistency_check(J, np.concatenate([c1, c2]) - state.tcp_pixels(), tau_epi=tau_epi)
+        return dict(query=query, grounder_mode=mode, grounder_format="point_2d",
+                    point_v1=p1, point_v2=p2, center_v1_px=c1, center_v2_px=c2,
+                    epipolar_consistent=bool(epi.is_consistent), epipolar_residual=float(epi.residual),
+                    epipolar_disambiguated=False, ground_time_s=time.monotonic()-started)
+
     def ground_target_dual_view(
         self,
         query: str,
@@ -1020,6 +1059,8 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
         using the probed Jacobian's SVD left nullspace. If inconsistent (e.g., visually identical
         duplicate objects), renders the green SVD epipolar line on clean View 2 and disambiguates.
         """
+        if grounder_format_override in ("air", "object"):
+            return self._ground_semantic_pair(query, grounder_format_override, batch, state, J, tau_epi)
         q_clean = query.replace('"', "'").strip()
         ovr = str(grounder_format_override or "").strip().lower()
         base_fmt = str(getattr(self, "grounder_format", "hybrid")).strip().lower()
@@ -1652,7 +1693,7 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
                 w2 = pixels_to_norm1000(state.pixels[10:12], batch.shape2)
                 w_hint = (
                     "(use rotate with wrist_direction_v1 or wrist_direction_v2, one view per turn)."
-                    if self.prompt_mode == "pure"
+                    if self.prompt_mode in ("pure", "semantic_click")
                     else "(drag start_target='W' to tilt/re-orient the gripper in 6-DoF around TCP)."
                 )
                 cursor_info += (
@@ -1669,6 +1710,12 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
             f"Execution history:\n{hist_str}\n"
             "Look carefully at the latest dual-view images and gripper state, then emit the single next 2D GUI JSON action."
         )
+        if self.semantic_click:
+            from wiggle2click.semantic import planner_text
+            self.last_semantic_action = None
+            if batch is None or batch.wrist is None or state is None or prompt_image.shape[1] < batch.shape1[1]*2:
+                raise ValueError("semantic_click requires two calibrated views and a wrist image")
+            user_text = planner_text(instruction, cursor_info + grip_line, history)
         self.last_prompt_text = user_text
 
         # Split side-by-side prompt_image cleanly into TWO separate native images (VIEW 1 & VIEW 2)
@@ -1736,15 +1783,22 @@ class OpenAICompatibleGUIAgent(BaseGUIAgent):
             if self.planner_output_mode is not None:
                 finish_reason = getattr(choice, "finish_reason", None)
                 split = None
-                if not strict and think_flag and "<think>" not in content and "</think>" not in content:
+                if (not strict or (self.semantic_click and reasoning)) and think_flag and "<think>" not in content and "</think>" not in content:
                     # The compatibility server may already have split channels. Do not claim a
                     # missing delimiter when the raw stream isn't available.
                     split = reasoning
                 try:
-                    _, strict_cmd = parse_planner_command(
+                    action, strict_cmd = parse_planner_command(
                         content, thinking=bool(think_flag), finish_reason=finish_reason, split_reasoning=split,
                         reported_reasoning=reasoning,
                     )
+                    if self.semantic_click:
+                        from wiggle2click.semantic import adapter
+                        try:
+                            adapter(action)
+                        except (ValueError, TypeError, OverflowError) as exc:
+                            raise PlannerFormatError("invalid_action") from exc
+                        self.last_semantic_action = action
                 except PlannerFormatError as exc:
                     self.last_planner_format_events.append((exc.reasons, finish_reason, bool(think_flag) and split is None))
                     if strict:

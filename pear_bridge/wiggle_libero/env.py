@@ -59,10 +59,17 @@ from wiggle2click.vlm import (
 )
 
 
+def _semantic_click():
+    return os.environ.get("WIGGLE_HARNESS", "").strip().lower() == "semantic_click"
+
+
 class _WiggleSystemPromptDescriptor:
     """Dynamically pick PURE_AIR_SYSTEM_PROMPT when WIGGLE_PURE_AIR_AVOIDANCE=1, else PURE_SYSTEM_PROMPT."""
 
     def __get__(self, instance: Any, owner: Any = None) -> str:
+        if _semantic_click():
+            from wiggle2click.semantic import SYS
+            return SYS
         if os.environ.get("WIGGLE_PURE_AIR_AVOIDANCE", "0").strip().lower() in ("1", "true", "yes"):
             return PURE_AIR_SYSTEM_PROMPT
         return PURE_SYSTEM_PROMPT
@@ -154,6 +161,13 @@ class WiggleLiberoEnv(StatefulEnv):
         self.enable_wildcam = os.environ.get("WIGGLE_WILDCAM", "0").strip() in ("1", "true", "True")
         self.enable_camera_kick = os.environ.get("WIGGLE_CAMERA_KICK", "0").strip() in ("1", "true", "True")
         self.pure_air_avoidance = os.environ.get("WIGGLE_PURE_AIR_AVOIDANCE", "0").strip().lower() in ("1", "true", "yes")
+        if _semantic_click():
+            if self.grounding_mode != "frozen_grounder" or self.enable_wildcam or self.enable_camera_kick:
+                raise ValueError("semantic_click requires fixed calibrated cameras and frozen_grounder")
+            if os.environ.get("WIGGLE_JOINT_GROUNDER", "0").lower() in ("1", "true", "yes"):
+                raise ValueError("The V2 per-view training proxy cannot consume a two-image completion")
+            self.tracker_type = "calibrated"
+            self.pure_air_avoidance = True
         raw_shaped = os.environ.get("WIGGLE_SHAPED_SUCCESS_REWARD")
         self.shaped_success_reward = (
             self.pure_air_avoidance
@@ -260,6 +274,9 @@ class WiggleLiberoEnv(StatefulEnv):
             if val is not None and str(val) != "":
                 variables[env_k] = str(val)
 
+        if _semantic_click():
+            variables.update(WIGGLE_TRACKER_TYPE="calibrated", WIGGLE_PLANNER_FORMAT_MODE="strict",
+                             WIGGLE_PURE_AIR_AVOIDANCE="1")
         tracker_type = variables.get("WIGGLE_TRACKER_TYPE", "sam2").strip().lower()
         if tracker_type == "sam2":
             gpu_id = cls._pick_sam2_gpu(variables.get("WIGGLE_SAM2_GPUS", "3"), context)
@@ -341,6 +358,10 @@ class WiggleLiberoEnv(StatefulEnv):
 
     @staticmethod
     def _decode_action(action: dict) -> GUICommand:
+        if _semantic_click():
+            from wiggle2click.semantic import adapter
+            adapter(action)
+            return gui_command_from_action(action, text=json.dumps(action))
         if planner_format_mode() == "strict":
             return gui_command_from_action(action, text=json.dumps(action))
         return parse_gui_command(json.dumps(action))
@@ -352,6 +373,9 @@ class WiggleLiberoEnv(StatefulEnv):
         instruction = result.get("instruction", "")
         cursor_block = str(st.get("cursor_and_gripper") or "").rstrip()
         hist_lines = st.get("history") or []
+        if _semantic_click():
+            from wiggle2click.semantic import planner_text
+            return planner_text(instruction, cursor_block, hist_lines)
         hist_str = "\n".join(f"- {h}" for h in hist_lines) if hist_lines else "(none yet — initial observation)"
         parts = [f"Task instruction: {instruction}"]
         if cursor_block:
@@ -419,6 +443,11 @@ class WiggleLiberoEnv(StatefulEnv):
         return bench
 
     def _build_tracker(self):
+        if self.tracker_type == "calibrated":
+            from wiggle2click.calibrated import CalibratedHand
+            if self.enable_wildcam or self.enable_camera_kick:
+                raise ValueError("CalibratedHand requires fixed cameras")
+            return CalibratedHand(self.adapter, self.render_size)
         if self.tracker_type == "sam2":
             from wiggle2click.tracker import SAM2HandMaskTracker
 
@@ -443,7 +472,7 @@ class WiggleLiberoEnv(StatefulEnv):
             return LucasKanadeTracker()
         raise ValueError(
             f"Unsupported WIGGLE_TRACKER_TYPE={self.tracker_type!r}; "
-            "only zero-calibration pure-RGB trackers ('sam2', 'lk') are permitted."
+            "use zero-calibration pure-RGB trackers (sam2, lk) or calibrated fixed views."
         )
 
     def _build_vlm_backend(self) -> BaseGUIAgent:
@@ -693,6 +722,8 @@ class WiggleLiberoEnv(StatefulEnv):
         clean_action = dict(action)
         proxy_url = clean_action.pop("_grounder_proxy_url", None)
         proxy_ep_uid = clean_action.pop("_grounder_episode_uid", None)
+        if proxy_url and _semantic_click():
+            raise InvalidAction("semantic_click requires the two-image Grounder endpoint")
         if proxy_url and hasattr(self.agent.vlm, "set_joint_grounder"):
             self.agent.vlm.set_joint_grounder(str(proxy_url), str(proxy_ep_uid or ""))
 
@@ -718,7 +749,10 @@ class WiggleLiberoEnv(StatefulEnv):
             raise EpisodeLost(f"Grounder connection lost: {exc}") from exc
 
         self.turn_idx += 1
-        if cmd.action == "done":
+        if _semantic_click():
+            from wiggle2click.semantic import history_line
+            self.history.append(history_line(self.turn_idx, clean_action, outcome.message))
+        elif cmd.action == "done":
             if ep_done:
                 self.history.append("Agent signaled DONE.")
             else:

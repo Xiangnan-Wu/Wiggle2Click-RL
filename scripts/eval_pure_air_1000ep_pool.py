@@ -269,13 +269,14 @@ def _eval_one_episode(
     turns_log: list[dict[str, Any]] = []
     vlm_time_s = 0.0
     parse_errs = 0
-    format_mode = planner_format_mode()
+    semantic = eval_mode == "semantic_click"
+    format_mode = "strict" if semantic else planner_format_mode()
     format_counts = Counter()
     epi_rejs = 0
     succeeded = False
     err_str: Optional[str] = None
     saved_video: Optional[str] = None
-    is_pure_air = eval_mode == "pure_air"
+    is_pure_air = semantic or eval_mode == "pure_air"
 
     try:
         raw_env, adapter, instruction = _make_env(suite, task_id, trial, gpu_id=gpu_id)
@@ -293,12 +294,14 @@ def _eval_one_episode(
             adapter.on_substep_callback = _on_sub
             rec.add_frame(adapter.read_cameras(), repeat=4)
 
-        tracker = SAM2HandMaskTracker(
-            checkpoint=sam2_ckpt,
-            device="cuda",
-            predictor=shared_pred,
-            rigid_3pt_guard=True,
-        )
+        if semantic:
+            from wiggle2click.calibrated import CalibratedHand
+            from wiggle2click.semantic import history_line
+            tracker = CalibratedHand(adapter)
+        else:
+            tracker = SAM2HandMaskTracker(
+                checkpoint=sam2_ckpt, device="cuda", predictor=shared_pred, rigid_3pt_guard=True,
+            )
         vlm = OpenAICompatibleGUIAgent(
             model=model,
             base_url=base_url,
@@ -311,7 +314,7 @@ def _eval_one_episode(
             planner_output_mode=format_mode,
             grounding_enable_thinking=False,
             system_prompt=PURE_AIR_SYSTEM_PROMPT if is_pure_air else PURE_SYSTEM_PROMPT,
-            prompt_mode="pure",
+            prompt_mode="semantic_click" if semantic else "pure",
             grounder_format="hybrid",
             timeout=120.0,
         )
@@ -326,9 +329,9 @@ def _eval_one_episode(
             pure_air_avoidance=is_pure_air,
             pinch_pad_depth_m=0.012,
             enable_epipolar_check=True,
-            enable_self_discovery=True,
+            enable_self_discovery=not semantic,
             track_wrist_handle=True,
-            early_stop_on_success=False,
+            early_stop_on_success=semantic,
         )
         agent = WiggleToClickAgent(vlm=vlm, tracker=tracker, config=cfg)
         agent.initialize(adapter)
@@ -384,7 +387,10 @@ def _eval_one_episode(
             out, epi_line_v2, last_click_v1, ep_done, slip_alert = agent.step_turn(
                 adapter, cmd, batch, turn_idx=ti, max_turns=max_turns
             )
-            history.append(f"Turn {ti + 1} [{summ}]: {out.message}")
+            if semantic:
+                history.append(history_line(ti+1, vlm.last_semantic_action, out.message))
+            else:
+                history.append(f"Turn {ti + 1} [{summ}]: {out.message}")
             if slip_alert:
                 history.append(slip_alert)
             if out.epipolar_rejected:
@@ -441,7 +447,7 @@ def _eval_one_episode(
         "trial": trial,
         "instruction": instruction,
         "model": model,
-        "mode": "pure_air_hover0_sam2_hybrid" if is_pure_air else "standard_hover11_sam2_hybrid",
+        "mode": "semantic_click" if eval_mode == "semantic_click" else "pure_air_hover0_sam2_hybrid" if is_pure_air else "standard_hover11_sam2_hybrid",
         "success": bool(succeeded),
         "turns": len(turns_log),
         "parse_errors": parse_errs,
@@ -475,7 +481,7 @@ def aggregate_report(
     summary: dict[str, Any] = {
         "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "version": model_label,
-        "mode": "pure_air_hover0_sam2_hybrid" if eval_mode == "pure_air" else "standard_hover11_sam2_hybrid",
+        "mode": "semantic_click" if eval_mode == "semantic_click" else "pure_air_hover0_sam2_hybrid" if eval_mode == "pure_air" else "standard_hover11_sam2_hybrid",
         "n_suites": len(suites),
         "n_tasks": n_tasks,
         "n_trials": n_trials,
@@ -580,7 +586,7 @@ def aggregate_report(
     tmp_p.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp_p, rep_p)
 
-    mode_title = "Pure-Air" if eval_mode == "pure_air" else "Standard"
+    mode_title = "Calibrated semantic click" if eval_mode == "semantic_click" else "Pure-Air" if eval_mode == "pure_air" else "Standard"
     lines = [
         f"# LIBERO {len(suites)}-Suite {expected_total:,}-Episode Benchmark Report — {mode_title} (`{model_label}`)",
         "",
@@ -703,7 +709,7 @@ def main() -> int:
     p_work.add_argument("--model", required=True)
     p_work.add_argument("--model-label", default="wiggle2click_pure_air")
     p_work.add_argument("--sam2-ckpt", default=default_sam2)
-    p_work.add_argument("--mode", choices=("pure_air", "standard"), default="pure_air")
+    p_work.add_argument("--mode", choices=("pure_air", "standard", "semantic_click"), default="pure_air")
     p_work.add_argument("--suites", nargs="+", default=DEFAULT_SUITES)
     p_work.add_argument("--n-tasks", type=int, default=10)
     p_work.add_argument("--max-turns", type=int, default=24)
@@ -717,7 +723,7 @@ def main() -> int:
     p_rep = sub.add_parser("report")
     p_rep.add_argument("--out-dir", required=True)
     p_rep.add_argument("--model-label", default="wiggle2click_pure_air")
-    p_rep.add_argument("--mode", choices=("pure_air", "standard"), default="pure_air")
+    p_rep.add_argument("--mode", choices=("pure_air", "standard", "semantic_click"), default="pure_air")
     p_rep.add_argument("--suites", nargs="+", default=DEFAULT_SUITES)
     p_rep.add_argument("--n-tasks", type=int, default=10)
     p_rep.add_argument("--n-trials", type=int, default=50)
@@ -786,13 +792,10 @@ def main() -> int:
 
     qf = out_dir / "_queue.jsonl"
     lf = out_dir / "_queue.lock"
-    print(
-        f"[W{args.worker_id:02d}] Loading SAM 2.1 ({args.sam2_ckpt}) on "
-        f"CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES')} -> {args.base_url}",
-        flush=True,
-    )
-    shared_pred = SAM2HandMaskTracker.load_shared_predictor(args.sam2_ckpt, device="cuda")
-    print(f"[W{args.worker_id:02d}] SAM 2.1 ready! Claiming episodes (mode={args.mode})...", flush=True)
+    shared_pred = None
+    if args.mode != "semantic_click":
+        shared_pred = SAM2HandMaskTracker.load_shared_predictor(args.sam2_ckpt, device="cuda")
+    print(f"[W{args.worker_id:02d}] Claiming episodes (mode={args.mode})...", flush=True)
 
     done_cnt = 0
     while True:
