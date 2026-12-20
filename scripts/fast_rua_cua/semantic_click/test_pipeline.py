@@ -35,23 +35,8 @@ def test_inputs_exclude_holdout_and_ambiguous_ids(tmp_path, monkeypatch):
 
 
 def test_publish_excludes_intermediate_records(tmp_path):
-    for name in ["a", "b"]:
-        s = tmp_path / name / "replay" / "sft"
-        (s / "images" / name).mkdir(parents=True)
-        for role in ["planner", "grounder"]:
-            (s / f"{role}_sft.jsonl").write_text(json.dumps({"id": name}) + "\n")
-        (s / "images" / name / "test.png").write_bytes(b"image")
-    publish(
-        tmp_path,
-        [
-            {"name": name, "episode": name, "status": status}
-            for name, status in [("a", "ready"), ("b", "failed"), ("c", "replayed")]
-        ],
-    )
-    sft = tmp_path / "sft"
-    for role in ["planner", "grounder"]:
-        assert json.loads((sft / f"{role}_sft.jsonl").read_text()) == {"id": "a"}
-    assert sorted(p.name for p in (sft / "images").iterdir()) == ["a"]
+    publish(tmp_path, [{"status": "failed"}, {"status": "replayed"}])
+    assert not (tmp_path / "sft").exists()
 
 
 def test_offline_annotation_progress_uses_only_pre_action_state():

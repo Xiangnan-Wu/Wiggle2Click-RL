@@ -11,6 +11,9 @@ import sys
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from pose3d import write_dataset
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -111,6 +114,7 @@ def worker(name, src, args):
                 episode=proof["episode"],
                 planner=loader["planner"],
                 grounder=loader["grounder"],
+                pose3d=loader["pose3d"],
             )
     except Exception as exc:
         record.update(status="failed", error=str(exc))
@@ -125,19 +129,30 @@ def publish(root, records):
     ready = [r for r in records if r["status"] == "ready"]
     if not ready:
         return
-    tmp = root / ".sft.partial"
-    tmp.mkdir()
-    (tmp / "images").mkdir()
-    with (tmp / "planner_sft.jsonl").open("wb") as p, (tmp / "grounder_sft.jsonl").open("wb") as g:
+
+    def paired_episodes(tmp, p, g):
         for rec in ready:
             src = root / rec["name"] / "replay" / "sft"
             eid = rec["episode"]
             if Path(eid).name != eid or eid in ("", ".", ".."):
                 raise ValueError("Invalid episode id")
+            row = (src / "planner_sft.jsonl").read_bytes()
+            plan = json.loads(row)
+            if plan["id"] != eid or not (plan["turns"] == rec["planner"] == rec["pose3d"]):
+                raise ValueError(f"Planner/Pose audit mismatch for {eid}")
+            pose = json.loads((src / "pose3d/planner_sft.jsonl").read_bytes())
+            trajectory = json.loads((src / "pose3d/trajectories.jsonl").read_bytes())
             shutil.copytree(src / "images" / eid, tmp / "images" / eid)
-            p.write((src / "planner_sft.jsonl").read_bytes())
+            p.write(row)
             g.write((src / "grounder_sft.jsonl").read_bytes())
-    tmp.rename(root / "sft")
+            yield tmp, plan, pose, trajectory
+
+    with TemporaryDirectory(dir=root, prefix=".sft.partial-") as stage:
+        tmp = Path(stage) / "sft"
+        (tmp / "images").mkdir(parents=True)
+        with (tmp / "planner_sft.jsonl").open("wb") as p, (tmp / "grounder_sft.jsonl").open("wb") as g:
+            write_dataset(tmp / "pose3d", paired_episodes(tmp, p, g))
+        tmp.rename(root / "sft")
 
 
 def main():

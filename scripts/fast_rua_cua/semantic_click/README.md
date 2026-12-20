@@ -47,7 +47,26 @@ export PYTHONPATH="$repo:$repo/scripts:$c:$c/calibrated:$PYTHONPATH"
 2. 用标定投影转换轨迹，在全新环境回放。检查接触、落点、任务终态和松爪后的 40 步稳定性。稳定性检查不写进训练动作。
 3. 反向标注教师每轮只看本次动作前后三张图、执行事实、此前历史和动作前的目标进度。使用首次返回的英文目标和动作说明，不指定词数。双图真值来自已执行的示范，不调用学生重新预测。教师专用的目标圈、后帧和模拟器任务判定不输入学生。
 4. 用真实训练加载器检查图像数、4096 token 上限、监督区间与答案。可选的 `--check-harness` 把保存的回答送入评测器，逐一对比请求的图像和文本，再核对任务成功与极线拒绝数。这只能验证接口一致性。
-5. 根目录 `manifest.json` 记录各回合结果。部分回合失败时仍发布通过验收的数据，进程退出码为非零。训练只读取输出根目录的 **`sft/`**。每个通过的 click 对应一条双图 Grounder 样本。`replay/data` 及 `raw*` 是物理回放和诊断的中间结果，其中可能有占位描述、内部坐标与单图记录。
+5. 根目录 `manifest.json` 记录各回合的 `planner`、`grounder` 和 `pose3d` 数量。部分回合失败时仍成对发布通过验收的回合，进程退出码为非零。`replay/data` 及 `raw*` 是物理回放和诊断的中间结果，其中可能有占位描述、内部坐标与单图记录。
+
+## 一次采集，成对导出 CUA 和 3D Pose
+
+常规 `pipeline.py` 命令默认同时导出两套数据。每个通过的 CUA Planner 决策对应一条 Pose 动作，两套数据共享回合 ID、初态哈希、轮次和动作前的三张图。Pose 从已有 CUA 回放取值，不追加仿真或教师调用。训练时在 `scripts/train_multisource_sft.py` 中选择一个根目录。
+
+| 数据 | `--robot-dataset-dir` | 内容 |
+| --- | --- | --- |
+| CUA | `runs/sample01/sft` | 原有 Planner 和双图 Grounder。每个 click 对应一条 Grounder 样本。 |
+| 3D Pose | `runs/sample01/sft/pose3d` | `planner_sft.jsonl` 只监督七维 JSON，关闭思考，无 Grounder。`trajectories.jsonl` 每行一个回合，保留逐步动作及来源索引供核对。 |
+
+Pose 输入为任务、当前两张外部标记图和腕部图、当前夹爪位姿、上次开闭指令、实测开度及全部历史七维动作。输入不含 CUA 目标描述、后帧、任务判定或教师信息。两套数据优先用硬链接共享图片，请按只读文件使用。
+
+输出为 `{"action":[x,y,z,roll,pitch,yaw,kb]}`。位置是世界坐标系中 `gripper0_grip_site` 的绝对位置，单位为米。角度由旋转矩阵按固定轴 XYZ 顺序计算，单位为度，满足 `R = Rz @ Ry @ Rx`。初始 `kb=0` 表示张开，`kb=1` 表示闭合。移动、旋转和拖动取实际到达的位姿，沿用开闭指令。纯开闭动作取动作前的位姿，仅改变 `kb`，避免把接触引起的被动位移当作目标。验收的 40 步不进入轨迹。这里的成功标记来自 CUA 回放，Pose 控制器的闭环成功率需要单独评测。
+
+已有通过验证的标定回放也可以离线补导出。每个 `--replay` 指向包含 `data/` 和 `boundaries/validation.json` 的回放目录。输出目录必须是新目录。该命令检查回放证据并导出 Pose，跳过教师标注及 Qwen 分词审计。`--replay-only` 仍保留原有行为，在生成训练集前停止。
+
+```bash
+"$py" "$c/pose3d.py" --replay runs/check01/long00/replay --output runs/check01/pose3d
+```
 
 ## 模型评测与 PEAR 环境
 

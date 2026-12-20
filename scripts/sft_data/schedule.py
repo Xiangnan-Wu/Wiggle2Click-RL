@@ -124,6 +124,9 @@ def load_robot_buckets(
         suite = str(ep.get("suite", ""))
         tid = int(ep.get("task_id", -1))
         rep = _task_rep(suite, tid)
+        thinking = ep.get("enable_thinking", True)
+        if not isinstance(thinking, bool):
+            raise ValueError("Planner enable_thinking must be a boolean")
         msgs = ep["messages"]
         sys_msg = msgs[0]
         idx = 1
@@ -135,7 +138,7 @@ def load_robot_buckets(
             item = {
                 "bucket": "robot_planner",
                 "root": str(robot_dir),
-                "enable_thinking": True,
+                "enable_thinking": thinking,
                 "prompt_messages": [sys_msg, u_msg],
                 "assistant_content": str(a_msg["content"]),
             }

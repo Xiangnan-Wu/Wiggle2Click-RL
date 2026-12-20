@@ -7,7 +7,8 @@ import shutil
 import sys
 from pathlib import Path
 
-from replay_semantic import adapter, lines, read, write
+from pose3d import build_pair, read_replay, write_dataset
+from replay_semantic import adapter, read, write
 from reverse import count, mode, pair
 
 from wiggle2click.planner_format import parse_planner_output
@@ -40,16 +41,11 @@ def make(d, *, from_drafts=False):
     src = d / "data"
     dest = d / "sft"
     dest.mkdir(exist_ok=True)
-    (plan,) = lines(src / "planner_sft.jsonl")
+    plan, events = read_replay(d)
     ident = plan["id"]
-    events = lines(src / "replay.jsonl")
-    for ev in events:
-        if ev["action"].get("state") == "open" and "Retracted 6 cm" in (ev.get("message") or ""):
-            raise ValueError("Legacy automatic release motion: replay and relabel the episode before export")
+    pose, trajectory = build_pair(plan, events)
     review = first_returns(d, events) if from_drafts else read(d / "reviewed.json")
     assert len(events) == len(review) == plan["turns"]
-    assert read(d / "boundaries/validation.json")["episode"] == ident
-    assert read(src / "release_check.json")["stable"]
     plan["messages"][0]["content"] = SYS
     plan["source_kind"] = "fast_rua_calibrated_semantic_click"
     for k in ("pure_air_avoidance", "hover_meters"):
@@ -142,6 +138,7 @@ def make(d, *, from_drafts=False):
         )
     emit(dest / "planner_sft.jsonl", [plan])
     emit(dest / "grounder_sft.jsonl", ground)
+    write_dataset(dest / "pose3d", [(dest, plan, pose, trajectory)])
     write(d / "turns.json", audit)
     print(ident, len(events), len(ground), flush=True)
     return plan, ground
@@ -153,26 +150,37 @@ def audit_loader(d, plan, ground):
 
     dest = d / "sft"
     p, g = load_robot_buckets(dest)
+    poses, extra = load_robot_buckets(dest / "pose3d")
     assert len(p) == plan["turns"] and len(g) == len(ground)
+    assert len(poses) == len(p) and not extra
     proc = AutoProcessor.from_pretrained(os.environ["W2C_PROCESSOR"], local_files_only=True)
-    ds = RankShardedMultiSourceDataset(p + g, 0, 1, proc, max_length=4096)
+    samples = p + g + poses
+    ds = RankShardedMultiSourceDataset(samples, 0, 1, proc, max_length=4096)
     result = []
     packed = []
-    for idx, s in enumerate(p + g):
+    for idx, s in enumerate(samples):
         t = ds[idx]
         isplan = idx < len(p)
-        i = idx if isplan else ground[idx - len(p)]["decision_turn"]
+        ispose = idx >= len(p) + len(g)
+        if ispose:
+            i = idx - len(p) - len(g)
+        else:
+            i = idx if isplan else ground[idx - len(p)]["decision_turn"]
+        bucket = "pose3d" if ispose else t["bucket"]
         n = int(t["input_ids"].numel())
         mask = t["labels"] != -100
         nans = int(mask.sum())
         images = int(t["image_grid_thw"].shape[0])
         decoded = proc.tokenizer.decode(t["labels"][mask].tolist(), skip_special_tokens=False)
-        print(t["bucket"], i + 1, images, n, nans, repr(decoded[:22]), repr(decoded[-25:]), flush=True)
-        assert 0 < nans < n < 4096 and images == (3 if isplan else 2)
+        print(bucket, i + 1, images, n, nans, repr(decoded[:22]), repr(decoded[-25:]), flush=True)
+        assert 0 < nans < n < 4096 and images == (3 if isplan or ispose else 2)
         assert mask[n - nans :].all() and not mask[: n - nans].any()
         assert (t["labels"][mask] == t["input_ids"][mask]).all()
         assert "<|im_end|>" in decoded
-        if isplan:
+        if ispose:
+            assert s["enable_thinking"] is False
+            assert decoded.strip() == s["assistant_content"] + "<|im_end|>", repr(decoded)
+        elif isplan:
             desc, answer = s["assistant_content"].split("<think>")[-1].split("</think>")
             actual_desc, actual_answer = decoded.split("</think>")
             assert (
@@ -183,7 +191,7 @@ def audit_loader(d, plan, ground):
             assert s["assistant_content"] in decoded
         result.append(
             dict(
-                bucket=t["bucket"],
+                bucket=bucket,
                 turn=i + 1,
                 tokens=n,
                 masked=n - nans,
@@ -196,7 +204,7 @@ def audit_loader(d, plan, ground):
             dict(
                 index=idx,
                 turn=i + 1,
-                bucket=t["bucket"],
+                bucket=bucket,
                 input_ids=t["input_ids"].tolist(),
                 labels=t["labels"].tolist(),
                 image_grid_thw=t["image_grid_thw"].tolist(),
@@ -204,7 +212,14 @@ def audit_loader(d, plan, ground):
         )
     write(
         d / "loader.json",
-        dict(planner=len(p), grounder=len(g), processor="Qwen3.5-9B", max_length=4096, samples=result),
+        dict(
+            planner=len(p),
+            grounder=len(g),
+            pose3d=len(poses),
+            processor="Qwen3.5-9B",
+            max_length=4096,
+            samples=result,
+        ),
     )
     emit(d / "token_ids_labels.jsonl", packed)
 
