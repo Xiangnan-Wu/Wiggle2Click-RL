@@ -164,6 +164,7 @@ class GUICommand:
     end_view2: Optional[list[float]] = None
     direction_v1: Optional[list[float]] = None
     wrist_direction_v1: Optional[list[float]] = None
+    wrist_direction_v2: Optional[list[float]] = None
     angle_deg: Optional[float] = None
     distance_cm: float = 22.0
     hold: bool = True
@@ -180,6 +181,20 @@ class GUICommand:
     thought: str = ""
     raw_reasoning: str = ""
     raw_text: str = ""
+
+    def wrist_tilt(self) -> Optional[tuple[int, list[float]]]:
+        """Validate single-view tilt even for commands created without the JSON parser."""
+        if self.end_view1 is not None or self.end_view2 is not None:
+            raise ValueError("rotate takes a single wrist direction, not endpoint coordinates")
+        if self.wrist_direction_v1 is None and self.wrist_direction_v2 is None:
+            return None
+        if ((self.wrist_direction_v1 is not None and self.wrist_direction_v2 is not None)
+                or self.angle_deg is not None or self.direction_v1 is not None or self.target is not None):
+            raise ValueError("Use one wrist direction or yaw per rotate command")
+        if self.wrist_direction_v1 is not None:
+            return 1, self.wrist_direction_v1
+        assert self.wrist_direction_v2 is not None
+        return 2, self.wrist_direction_v2
 
 
 @dataclass

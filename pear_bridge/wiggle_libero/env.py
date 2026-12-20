@@ -329,7 +329,7 @@ class WiggleLiberoEnv(StatefulEnv):
                     )
             if cmd.action == "rotate" and cmd.target is not None:
                 raise InvalidAction(
-                    "direct_coords mode requires 'angle_deg', 'finger_direction_v1', 'wrist_direction_v1', or end_view1/2"
+                    "direct_coords mode requires 'angle_deg', 'finger_direction_v1', 'wrist_direction_v1', or 'wrist_direction_v2'"
                 )
             if cmd.action == "drag" and (
                 (cmd.start_target is not None and cmd.start_target.strip().lower() not in ("current", "current_tcp", "here", "self", "w"))
@@ -352,7 +352,7 @@ class WiggleLiberoEnv(StatefulEnv):
         instruction = result.get("instruction", "")
         cursor_block = str(st.get("cursor_and_gripper") or "").rstrip()
         hist_lines = st.get("history") or []
-        hist_str = "\n".join(f"- {h}" for h in hist_lines[-10:]) if hist_lines else "(none yet — initial observation)"
+        hist_str = "\n".join(f"- {h}" for h in hist_lines) if hist_lines else "(none yet — initial observation)"
         parts = [f"Task instruction: {instruction}"]
         if cursor_block:
             parts.append(cursor_block)
@@ -666,7 +666,7 @@ class WiggleLiberoEnv(StatefulEnv):
                 "turn": 1,
                 "max_turns": self.max_turns,
                 "cursor_and_gripper": cursor_text,
-                "history": list(self.history[-10:]),
+                "history": self.history.copy(),
                 "slip_alert": None,
             },
             "actions": [],
@@ -780,7 +780,7 @@ class WiggleLiberoEnv(StatefulEnv):
                 "turn": min(self.turn_idx + 1, self.max_turns),
                 "max_turns": self.max_turns,
                 "cursor_and_gripper": cursor_text,
-                "history": list(self.history[-10:]),
+                "history": self.history.copy(),
                 "slip_alert": slip_alert,
             },
             "actions": [resolved_cmd],

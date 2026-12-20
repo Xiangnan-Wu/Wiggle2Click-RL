@@ -148,7 +148,7 @@ class RURLRolloutEnv:
             sep = np.full((batch.view1.shape[0], 4, 3), 240, dtype=np.uint8)
             img = np.concatenate([batch.view1, sep, batch.view2], axis=1)
 
-        hist_str = "\n".join(f"- {h}" for h in self._history[-6:]) if self._history else "(none)"
+        hist_str = "\n".join(f"- {h}" for h in self._history) if self._history else "(none)"
         prompt = f"Task: {self._instruction}\nHistory:\n{hist_str}\nEmit next JSON action:"
         return img, prompt
 

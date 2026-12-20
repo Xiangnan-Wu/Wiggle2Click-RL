@@ -264,6 +264,44 @@ def test_grpo_rollout_env_and_advantages_both_action_spaces():
         assert len(res["group_advantages"]) == 4
 
 
+def test_full_episode_history_in_planner_requests():
+    from types import SimpleNamespace
+    from wiggle2click.vlm import AnthropicGUIAgent
+
+    class RequestCaptured(Exception):
+        pass
+
+    def capture(**kwargs):
+        user = kwargs["messages"][-1]
+        prompt = next(b["text"] for b in user["content"] if b["type"] == "text")
+        assert [line[2:] for line in prompt.splitlines() if line.startswith("- ")] == history
+        raise RequestCaptured
+
+    history = [f"Turn {i}: executed" for i in range(1, 32)]
+    history.insert(1, "PROPRIOCEPTIVE ALERT: SLIPPED OUT")
+    endpoint = SimpleNamespace(create=capture)
+    for backend in (OpenAICompatibleGUIAgent, AnthropicGUIAgent):
+        agent = object.__new__(backend)
+        agent.client = SimpleNamespace(chat=SimpleNamespace(completions=endpoint), messages=endpoint)
+        agent.model, agent.max_tokens = "test", 32
+        agent.system_prompt, agent.enable_thinking, agent.planner_output_mode = "test", False, None
+        agent._build_completion_kwargs = lambda messages, *args, **kwargs: {"messages": messages}
+        with pytest.raises(RequestCaptured):
+            agent.predict(np.zeros((8, 8, 3), dtype=np.uint8), "test", history)
+
+
+def test_rollout_keeps_full_history_until_reset():
+    env = SyntheticTabletopEnv(TabletopConfig(seed=1))
+    env.reset()
+    rollout = RURLRolloutEnv(env, tracker=GroundTruthNoisyTracker(env, mode="fingertips"), max_turns=24)
+    rollout.reset("first")
+    rollout._history = [f"Turn {i}: executed" for i in range(1, 24)]
+    _, prompt = rollout._build_observation()
+    assert [line[2:] for line in prompt.splitlines() if line.startswith("- ")] == rollout._history
+    _, initial = rollout.reset("second")
+    assert "Turn " not in initial
+
+
 def test_franka_dry_run_safety():
     """FrankaRealEnv dry_run mode enforces hard per-step clipping without hardware."""
     env = FrankaRealEnv(FrankaConfig(backend="dry_run", max_step_trans=0.03))
@@ -931,9 +969,8 @@ def test_action_guided_sam2_kinematics_and_reprompt():
 def test_generic_placement_interaction_fixes():
     """Verify v9.7 generic placement interaction fixes:
     1. Holding-aware contact feedback says 'open to release' (NEVER 'close gripper') when holding;
-    2. Post-release 6cm disengage lift triggers ONLY when releasing a held object (not empty open);
+    2. Opening the gripper never issues a Cartesian motion, including after holding an object;
     3. Proprioceptive DONE-while-holding guard rejects premature DONE once, then permits second DONE."""
-    from wiggle2click.geometry import extract_tcp_jacobian_4x3
     from wiggle2click.types import GUICommand, StepFeedback
 
     env = SyntheticTabletopEnv(TabletopConfig(seed=7))
@@ -975,18 +1012,24 @@ def test_generic_placement_interaction_fixes():
     assert "open" in out_c.message.lower() and "close gripper" not in out_c.message.lower(), out_c.message
     env.move_delta = orig_move  # type: ignore[method-assign]
 
-    # 2. Verify post-release 6cm vertical disengage lift when opening while holding (and NOT when empty!)
-    z_before_release = float(env.ee_pos[2])
-    out_open, _, _ = agent.execute_command(env, GUICommand(action="gripper", gripper_state="open"), env.read_cameras())
-    assert float(env.ee_pos[2]) - z_before_release > 0.045, f"Expected ~6cm post-release lift, got {env.ee_pos[2] - z_before_release:.3f}"
-    assert "Retracted 6 cm" in out_open.message
-
-    # Opening again while NOT holding should NOT retract
-    held_flag[0] = False
-    z_before_empty = float(env.ee_pos[2])
-    out_empty, _, _ = agent.execute_command(env, GUICommand(action="gripper", gripper_state="open"), env.read_cameras())
-    assert abs(float(env.ee_pos[2]) - z_before_empty) < 1e-6
-    assert "Retracted" not in out_empty.message
+    # 2. Release, empty closed-to-open and repeated open all leave motion to the planner.
+    from unittest.mock import patch
+    with patch.object(env, "move_delta", wraps=orig_move) as move, \
+            patch.object(env, "set_gripper", wraps=env.set_gripper) as jaws:
+        for prior, holding in [("close", True), ("close", False), ("open", False)]:
+            agent._gripper_cmd_state = prior
+            held_flag[0] = holding
+            before = env.ee_pos.copy()
+            agent._held_target_desc = "can"
+            out, _, _ = agent.execute_command(
+                env, GUICommand(action="gripper", gripper_state="open"), env.read_cameras()
+            )
+            jaws.assert_called_once_with("open")
+            jaws.reset_mock()
+            move.assert_not_called()
+            np.testing.assert_allclose(env.ee_pos, before, atol=1e-7)
+            assert agent._gripper_cmd_state == "open" and agent._held_target_desc is None
+            assert "retract" not in out.message.lower()
 
     # 3. Verify proprioceptive DONE-while-holding guard rejects once, then allows second DONE
     class _StubDoneVLM:

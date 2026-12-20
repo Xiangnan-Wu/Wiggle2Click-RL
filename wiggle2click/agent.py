@@ -34,6 +34,7 @@ from wiggle2click.servo import BroydenServoConfig, WeightedBroydenServo
 from wiggle2click.tracker import BaseMultiViewTracker, LucasKanadeTracker, RigidHandFlowTracker, SAM2HandMaskTracker
 from wiggle2click.types import CameraBatch, GUICommand, ServoOutcome, TrackingState
 from wiggle2click.vlm import BaseGUIAgent, render_cursor_overlay
+from wiggle2click.wrist import WristPlane
 
 
 @dataclass
@@ -606,20 +607,30 @@ class WiggleToClickAgent:
         cmd: GUICommand,
         batch: CameraBatch,
         J_tcp: np.ndarray,
-        direction_v1: Optional[list[float]],
-        end_view1: Optional[list[float]],
-        end_view2: Optional[list[float]],
-        mode_name: str = "in_place_wrist_tilt_6dof",
+        *,
+        tilt: Optional[tuple[int, list[float]]] = None,
     ) -> ServoOutcome:
-        """Shared zero-calibration SO(3) geodesic in-place wrist tilt around pinned TCP (Roll/Pitch)."""
+        """Single-plane rotate or legacy wrist-handle drag around the pinned TCP."""
         from scipy.spatial.transform import Rotation
 
         assert self.state is not None and self.J is not None
-        w_curr = self._current_wrist_axis_3d(J_tcp)
-        u_tcp_now = self.state.tcp_pixels()
         w_tgt: Optional[np.ndarray] = None
+        mode_name = "in_place_wrist_tilt_6dof" if tilt is not None else "wrist_handle_drag_6dof"
+        direction_v1, end_view1, end_view2 = cmd.direction_v1, cmd.end_view1, cmd.end_view2
+        if tilt is not None:
+            view, direction = tilt
+            ex.record(target_kind="wrist_direction", wrist_view=view, wrist_direction=ex.vector(direction))
+            # Calibrated trackers can read the wrist directly. Otherwise use the
+            # integrated orientation, independent of the unselected camera.
+            read_axis = getattr(self.tracker, "wrist_axis_3d", None)
+            w_curr = read_axis() if callable(read_axis) else self._wrist_axis_3d.copy()
+            rv, w_tgt = WristPlane.from_view(J_tcp, view).turn(w_curr, direction)
+            self._wrist_axis_3d = w_curr.copy()
+        else:
+            w_curr = self._current_wrist_axis_3d(J_tcp)
 
-        if end_view1 is not None and end_view2 is not None:
+        if tilt is None and end_view1 is not None and end_view2 is not None:
+            u_tcp_now = self.state.tcp_pixels()
             e1 = norm1000_to_pixels(end_view1, batch.shape1)
             e2 = norm1000_to_pixels(end_view2, batch.shape2)
             ex.record(raw_target=ex.vector(np.r_[e1, e2]), target_kind="wrist")
@@ -628,7 +639,7 @@ class WiggleToClickAgent:
             wn = float(np.linalg.norm(w_raw))
             if wn > 1e-5:
                 w_tgt = w_raw / wn
-        elif direction_v1 is not None:
+        elif tilt is None and direction_v1 is not None:
             ex.record(target_kind="wrist_direction", direction_v1=ex.vector(direction_v1))
             d_v1 = np.asarray(direction_v1, dtype=np.float64).ravel()[:2]
             dn = float(np.linalg.norm(d_v1))
@@ -657,11 +668,11 @@ class WiggleToClickAgent:
                 w_tgt = w_raw / (float(np.linalg.norm(w_raw)) + 1e-9)
 
         if w_tgt is None:
-            raise ValueError("Wrist tilt requires wrist_direction_v1/direction_v1 or both end_view1 and end_view2.")
+            raise ValueError("Legacy wrist drag requires direction_v1 or both end_view1 and end_view2.")
 
         # Robot wrist joint safety cap: keep within 85 deg of vertical +z
         min_wz = float(np.cos(np.deg2rad(85.0)))
-        if float(w_tgt[2]) < min_wz:
+        if tilt is None and float(w_tgt[2]) < min_wz:
             xy_n = float(np.linalg.norm(w_tgt[:2]))
             if xy_n > 1e-6:
                 scale_xy = float(np.sqrt(max(0.0, 1.0 - min_wz * min_wz))) / xy_n
@@ -675,8 +686,11 @@ class WiggleToClickAgent:
         def _apply_rot(delta_vec: np.ndarray, n_sub: int) -> None:
             nonlocal total_steps
             inc = delta_vec / float(max(1, n_sub))
+            move = env.move_delta
+            if tilt is not None and hasattr(env, "pinned_wrist_stepper"):
+                move = env.pinned_wrist_stepper()
             for _ in range(max(1, n_sub)):
-                fb_r = env.move_delta(inc)
+                fb_r = move(inc)
                 total_steps += 1
                 dx_r = fb_r.applied_delta if fb_r.applied_delta is not None else inc
                 if len(dx_r) == 4:
@@ -695,7 +709,7 @@ class WiggleToClickAgent:
         # with the tilt plane first (zero URDF: read live L->R axis via J_tcp!) so wrist avoids twist limits.
         yaw_align = 0.0
         w_tgt_xy = w_tgt[:2]
-        if float(w_curr[2]) > 0.70 and float(w_tgt[2]) < 0.55 and float(np.linalg.norm(w_tgt_xy)) > 1e-3:
+        if tilt is None and float(w_curr[2]) > 0.70 and float(w_tgt[2]) < 0.55 and float(np.linalg.norm(w_tgt_xy)) > 1e-3:
             p_xy = w_tgt_xy / float(np.linalg.norm(w_tgt_xy))
             if self.state.pixels.shape[0] >= 8:
                 v2_o = 4 if self.state.pixels.shape[0] == 8 else 6
@@ -722,17 +736,21 @@ class WiggleToClickAgent:
                 n_y = max(1, int(np.ceil(abs(yaw_align) / max(self.config.servo.max_step_rot, 1e-3))))
                 _apply_rot(np.array([0.0, 0.0, 0.0, yaw_align], dtype=np.float64), n_y)
 
-        # Exact SO(3) geodesic rotation mapping w_curr -> w_tgt around pinned TCP
-        w_now = self._wrist_axis_3d / (float(np.linalg.norm(self._wrist_axis_3d)) + 1e-9)
-        dot_w = float(np.clip(np.dot(w_now, w_tgt), -1.0, 1.0))
-        rot_rad = float(np.arccos(dot_w))
-        k_vec = np.cross(w_now, w_tgt)
-        kn = float(np.linalg.norm(k_vec))
+        if tilt is None:
+            # Legacy handle drags used the shortest arc and automatic jaw alignment.
+            w_now = self._wrist_axis_3d / (float(np.linalg.norm(self._wrist_axis_3d)) + 1e-9)
+            dot_w = float(np.clip(np.dot(w_now, w_tgt), -1.0, 1.0))
+            k_vec = np.cross(w_now, w_tgt)
+            kn = float(np.linalg.norm(k_vec))
+            rv = k_vec * (np.arccos(dot_w) / kn) if kn > 1e-5 else np.zeros(3)
+        rot_rad = float(np.linalg.norm(rv))
         self._emit_target("ROTATE WRIST TILT W", None, cmd.grounding_info)
-        if rot_rad > np.deg2rad(2.0) and kn > 1e-5:
-            k_unit = k_vec / kn
-            n_r = max(1, int(np.ceil(rot_rad / max(self.config.servo.max_step_rot, 1e-3))))
-            rv = k_unit * rot_rad
+        if rot_rad > np.deg2rad(2.0):
+            max_rot = self.config.servo.max_step_rot
+            if tilt is not None:
+                # Large OSC steps can lose the fixed TCP during consecutive tilts.
+                max_rot = min(max_rot, np.deg2rad(5.))
+            n_r = max(1, int(np.ceil(rot_rad / max(max_rot, 1e-3))))
             _apply_rot(np.array([0.0, 0.0, 0.0, rv[0], rv[1], rv[2]], dtype=np.float64), n_r)
 
         relocked = False
@@ -759,6 +777,7 @@ class WiggleToClickAgent:
 
         cmd.grounding_info = {
             "mode": mode_name,
+            **({"wrist_view": tilt[0]} if tilt is not None else {}),
             "w_curr_before": [round(float(v), 3) for v in w_curr],
             "w_target_3d": [round(float(v), 3) for v in w_tgt],
             "yaw_align_deg": round(float(np.rad2deg(yaw_align)), 1),
@@ -850,39 +869,18 @@ class WiggleToClickAgent:
 
         if cmd.action == "gripper":
             assert cmd.gripper_state is not None
-            was_closed_before = (self._gripper_cmd_state == "close")
-            was_holding_before = self._is_holding_object(env)
             self._emit_target(f"GRIPPER {cmd.gripper_state.upper()}", None, None)
             self._gripper_cmd_state = cmd.gripper_state
             fb = env.set_gripper(cmd.gripper_state)
             if hasattr(self.tracker, "set_action_hint"):
                 self.tracker.set_action_hint(J=self.J, gripper_width_m=fb.gripper_width_m)
             self.state = self.tracker.update(env.read_cameras())
-            retract_note = ""
             if cmd.gripper_state == "open":
                 self._held_height_m = 0.0
                 self._held_diam_m = 0.0
                 self._held_target_desc = None
                 self._held_span_px = 0.0
-                # Clean post-release disengage: back off 6 cm straight along wrist axis +w_curr so open fingers
-                # cleanly clear the released object/rim (including thin objects or dual-arm shared workspace).
-                if (was_holding_before or was_closed_before) and not getattr(self, "_needs_probe", False):
-                    J_tcp_rel = extract_tcp_jacobian_4x3(self.J)
-                    w_rel = self._current_wrist_axis_3d(J_tcp_rel)
-                    retract_m = 0.06
-                    n_ret = max(1, int(np.ceil(retract_m / max(self.config.servo.max_step_trans, 1e-3))))
-                    d_step_3 = (retract_m / float(n_ret)) * w_rel
-                    d_step = np.zeros(self.config.dof, dtype=np.float64)
-                    d_step[:3] = d_step_3
-                    for _ in range(n_ret):
-                        fb_ret = env.move_delta(d_step)
-                        if hasattr(self.tracker, "set_action_hint"):
-                            self.tracker.set_action_hint(
-                                J=self.J,
-                                delta_x=(fb_ret.applied_delta if fb_ret.applied_delta is not None else d_step),
-                            )
-                        self.state = self.tracker.update(env.read_cameras())
-                    retract_note = " Retracted 6 cm clear of released object."
+                # Moving clear requires a separate planner action.
             else:
                 holding_ok = self._is_holding_object(env)
                 self._held_height_m = self._last_pinch_height_m if holding_ok else 0.0
@@ -910,7 +908,7 @@ class WiggleToClickAgent:
                     steps_taken=1,
                     final_pixel_error=0.0,
                     reprobe_count=0,
-                    message=f"Gripper set to {cmd.gripper_state}{gap_str}.{retract_note}",
+                    message=f"Gripper set to {cmd.gripper_state}{gap_str}.",
                 ),
                 None,
                 None,
@@ -1344,18 +1342,9 @@ class WiggleToClickAgent:
             return outcome, None, None
 
         if cmd.action == "rotate":
-            # === Unified 3-DoF in-place wrist rotation around pinned TCP (Yaw + Roll/Pitch; ZERO translation!) ===
-            if cmd.wrist_direction_v1 is not None or (cmd.end_view1 is not None and cmd.end_view2 is not None):
-                out_tilt = self._execute_wrist_tilt_inplace(
-                    env,
-                    cmd,
-                    batch,
-                    J_tcp,
-                    direction_v1=cmd.wrist_direction_v1,
-                    end_view1=cmd.end_view1,
-                    end_view2=cmd.end_view2,
-                    mode_name="in_place_wrist_tilt_6dof",
-                )
+            tilt = cmd.wrist_tilt()
+            if tilt is not None:
+                out_tilt = self._execute_wrist_tilt_inplace(env, cmd, batch, J_tcp, tilt=tilt)
                 return out_tilt, None, None
 
             if self.config.dof < 4:
@@ -1766,16 +1755,7 @@ class WiggleToClickAgent:
             # === Legacy compatibility: 2D drag of yellow wrist handle `W` routes to shared in-place wrist tilt ===
             s_clean = (cmd.start_target or "").strip().lower()
             if s_clean in ("w", "wrist", "wrist_handle", "yellow w", "wrist handle"):
-                out_w = self._execute_wrist_tilt_inplace(
-                    env,
-                    cmd,
-                    batch,
-                    J_tcp,
-                    direction_v1=cmd.direction_v1,
-                    end_view1=cmd.end_view1,
-                    end_view2=cmd.end_view2,
-                    mode_name="wrist_handle_drag_6dof",
-                )
+                out_w = self._execute_wrist_tilt_inplace(env, cmd, batch, J_tcp)
                 return out_w, None, None
 
             # === Scheme A Mode 2: Strictly atomic contact-tolerant linear TCP drag (ZERO auto-tilt/close/open!) ===
@@ -1992,8 +1972,8 @@ class WiggleToClickAgent:
         elif cmd.action == "rotate":
             if cmd.wrist_direction_v1 is not None:
                 act_summary += f"(wrist_dir_v1={cmd.wrist_direction_v1})"
-            elif cmd.end_view1 is not None and cmd.end_view2 is not None:
-                act_summary += f"(end_v1={cmd.end_view1}, end_v2={cmd.end_view2})"
+            elif cmd.wrist_direction_v2 is not None:
+                act_summary += f"(wrist_dir_v2={cmd.wrist_direction_v2})"
             elif cmd.angle_deg is not None:
                 act_summary += f"(angle={cmd.angle_deg:+.0f}deg)"
             elif cmd.direction_v1 is not None:
@@ -2038,7 +2018,7 @@ class WiggleToClickAgent:
                 w1 = pixels_to_norm1000(st.pixels[4:6], batch.shape1)
                 w2 = pixels_to_norm1000(st.pixels[10:12], batch.shape2)
                 w_hint = (
-                    "(use rotate with wrist_direction_v1 to tilt/re-orient the gripper in-place around TCP)."
+                    "(use rotate with wrist_direction_v1 or wrist_direction_v2, one view per turn)."
                     if prompt_mode == "pure"
                     else "(drag start_target='W' to tilt/re-orient the gripper in 6-DoF around TCP)."
                 )

@@ -353,6 +353,7 @@ def test_wiggle_libero_env_protocol_validation_and_warm_reuse(monkeypatch: pytes
         {"action": "rotate", "angle_deg": 45},
         {"action": "rotate", "finger_direction_v1": [0, 1]},
         {"action": "rotate", "wrist_direction_v1": [1, 0]},
+        {"action": "rotate", "wrist_direction_v2": [-1, 0]},
         {"action": "drag", "start_target": "current", "direction_v1": [1, 0], "distance_cm": 18},
         {"action": "gripper", "state": "close"},
         {"action": "done"},
@@ -360,6 +361,13 @@ def test_wiggle_libero_env_protocol_validation_and_warm_reuse(monkeypatch: pytes
         WiggleLiberoEnv.validate_action(valid_act)
 
     # Invalid action (or legacy pinch) raises PEAR InvalidAction
+    for invalid_rotation in (
+        {"action": "rotate", "wrist_direction_v1": [1, 0], "wrist_direction_v2": [0, -1]},
+        {"action": "rotate", "wrist_direction_v2": [1, 0], "angle_deg": 30},
+        {"action": "rotate", "end_view1": [100, 400], "end_view2": [200, 400]},
+    ):
+        with pytest.raises(InvalidAction):
+            WiggleLiberoEnv.validate_action(invalid_rotation)
     with pytest.raises(InvalidAction):
         WiggleLiberoEnv.validate_action({"action": "teleport", "x": 1})
     with pytest.raises(InvalidAction):
@@ -455,6 +463,20 @@ def test_wiggle_libero_env_protocol_validation_and_warm_reuse(monkeypatch: pytes
     res_step = w_env.step({"action": "rotate", "angle_deg": 20})
     assert len(update_calls) == 1, "step() must NOT re-feed stationary batch_before into SAM 2.1!"
     assert res_step["state"]["history"] == ["Turn 1 [rotate(angle=+20deg)]: OK"]
+
+    # The turn-24 observation must retain even early feedback and separate slip alerts.
+    w_env.max_turns = 24
+    alert = "PROPRIOCEPTIVE ALERT: SLIPPED OUT"
+    w_env.history.append(alert)
+    for _ in range(2, 24):
+        latest = w_env.step({"action": "rotate", "angle_deg": 20})
+    expected = [f"Turn {i} [rotate(angle=+20deg)]: OK" for i in range(1, 24)]
+    expected.insert(1, alert)
+    assert latest["state"]["history"] == expected
+    assert res_step["state"]["history"] == expected[:1]  # earlier snapshots are independent
+    blocks = WiggleLiberoEnv.format_observation(latest, "")
+    assert [b["image"] for b in blocks if b["type"] == "image"] == ["i1", "i2", "i3"]
+    assert [s[2:] for s in blocks[-1]["text"].splitlines() if s.startswith("- ")] == expected
 
     # Verify StatefulEnv.run() warm reuse over real multiprocessing Pipe (OPEN -> STEP -> CLOSE -> OPEN -> EOF)
     opened_count = []

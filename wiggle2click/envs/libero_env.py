@@ -228,6 +228,18 @@ class LiberoEnvAdapter(RobotEnv):
             return float(abs(q[0] - q[1]))
         return None
 
+    def pinned_wrist_stepper(self) -> Callable[[np.ndarray], StepFeedback]:
+        """Use one position reference for every substep of a single wrist tilt."""
+        origin = self._ee_pos().copy()
+        self._rot_ref = self._ee_rotmat().copy()
+
+        def step(delta: np.ndarray) -> StepFeedback:
+            corrected = delta.copy()
+            corrected[:3] = origin - self._ee_pos()
+            return self.move_delta(corrected)
+
+        return step
+
     def move_delta(self, delta: np.ndarray) -> StepFeedback:
         """Apply accurate Cartesian delta while actively holding gripper orientation level."""
         d = np.asarray(delta, dtype=np.float64)
