@@ -5,10 +5,11 @@ import json
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 from replay import angles, site
 
 CAMERAS = ("agentview", "sideview")
+PLATE_RIGHT_REGION = "living_room_table_plate_right_region"
 
 
 def digest(f):
@@ -89,12 +90,33 @@ def fingertip_target(pool, xyz):
     return mid.astype(int).tolist()
 
 
+def plate_right_mask(pool, cam, ids):
+    """Only visible tabletop pixels within the BDDL site, not the nearby plate."""
+    sim = pool._adapter.sim
+    m = sim.model
+    idx = m.site_name2id(PLATE_RIGHT_REGION)
+    check(m.body_id2name(m.site_bodyid[idx]) == "living_room_table", "unexpected region owner")
+    center = sim.data.site_xpos[idx]
+    axes = sim.data.site_xmat[idx].reshape(3, 3)
+    dx, dy = m.site_size[idx, :2]
+    corners = []
+    for x, y in ((-dx, -dy), (dx, -dy), (dx, dy), (-dx, dy)):
+        point = center + axes @ np.array([x, y, 0.0])
+        corners.append(tuple(pool._tracker._proj(cam, point)))
+    footprint = Image.new("1", (ids.shape[1], ids.shape[0]))
+    ImageDraw.Draw(footprint).polygon(corners, fill=1)
+    table = m.body_name2id("living_room_table_col")
+    return np.asarray(footprint) & (ids == table)
+
+
 def snapshot(pool, session, directory, turn, pair):
     """Capture the unmarked pre-action images and the *visible* support of each body."""
     directory = Path(directory)
     directory.mkdir(exist_ok=True, parents=True)
     sim = pool._adapter.sim
     batch = pool.sessions[session]["last_batch"]
+    env = pool._raw_env.env
+    needs_region = any(g[-1] == PLATE_RIGHT_REGION for g in env.parsed_problem["goal_state"])
     views = {}
     for i, (cam, rgb) in enumerate(zip(CAMERAS, [batch.view1, batch.view2])):
         check(rgb.shape[:2] == (512, 512), "projection scale")
@@ -107,19 +129,26 @@ def snapshot(pool, session, directory, turn, pair):
         ids[valid] = sim.model.geom_bodyid[seg[..., 1][valid]]
         visible = {}
         u, v = np.asarray(pair[i]) * 511 / 1000
-        for idx in np.unique(ids):
-            if idx <= 0:
-                continue
-            name = sim.model.body_id2name(idx) or ""
-            if not any(name.startswith(k + "_") for k in pool._raw_env.env.obj_body_id):
-                continue
-            y, x = np.where(ids == idx)
+
+        def record(name, mask):
+            y, x = np.where(mask)
+            if not len(x):
+                return
             bounds = np.array([x.min(), y.min(), x.max(), y.max()]) * 1000 / 511
             visible[name] = dict(
                 pixels=len(x),
                 nearest_px=round(float(np.hypot(x - u, y - v).min()), 2),
                 bbox=bounds.round().astype(int).tolist(),
             )
+
+        for idx in np.unique(ids):
+            if idx <= 0:
+                continue
+            name = sim.model.body_id2name(idx) or ""
+            if any(name.startswith(k + "_") for k in env.obj_body_id):
+                record(name, ids == idx)
+        if needs_region:
+            record(PLATE_RIGHT_REGION, plate_right_mask(pool, cam, ids))
         views[f"v{i + 1}"] = dict(camera=cam, file=path.name, sha256=digest(path), visible=visible)
     return views
 

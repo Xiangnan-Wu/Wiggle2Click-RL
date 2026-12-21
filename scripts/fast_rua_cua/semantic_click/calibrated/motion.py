@@ -45,11 +45,25 @@ def waypoints(prev, block):
     op = block[0]["op"]
     if op not in ("goto", "wait", "gripper", "arc", "push_arc", "home"):
         raise ValueError(f"unsupported tool motion {op}")
-    pulses = {int(np.sign(r["action"][-1])) for r in block if abs(r["action"][-1]) > 0.1}
-    if len(pulses) > 1:
-        raise ValueError("contradictory gripper actions in one tool call")
-    grip = ("close" if 1 in pulses else "open") if pulses else None
-    steps = simplify_arc(prev, block) if op in ("arc", "push_arc", "home") else [block[-1]]
-    for i, r in enumerate(steps):
-        yield prev, r, grip if not i else None
-        prev = r
+    # Split a tool call cleanly if its gripper command reverses sign mid-call.
+    sub_blocks = []
+    cur = []
+    cur_sign = None
+    for r in block:
+        s = int(np.sign(r["action"][-1])) if abs(r["action"][-1]) > 0.1 else 0
+        if s != 0 and cur_sign is not None and s != cur_sign:
+            sub_blocks.append((cur, cur_sign))
+            cur = [r]
+            cur_sign = s
+        else:
+            cur.append(r)
+            if s != 0:
+                cur_sign = s
+    if cur:
+        sub_blocks.append((cur, cur_sign))
+    for sub, sign in sub_blocks:
+        grip = ("close" if sign == 1 else "open") if sign else None
+        steps = simplify_arc(prev, sub) if op in ("arc", "push_arc", "home") else [sub[-1]]
+        for i, r in enumerate(steps):
+            yield prev, r, grip if not i else None
+            prev = r

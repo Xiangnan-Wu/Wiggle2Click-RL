@@ -1,6 +1,7 @@
 """Semantic-click compiler and wire schema for the calibrated CUA demonstration pipeline."""
 
 import math
+import re
 
 import numpy as np
 
@@ -112,6 +113,135 @@ def contact_run(parts, i, pos, now, J, *, closed, lifted):
     return end, adapter(cmd)
 
 
+def _try_project(fingertip_target, pool, xyz, *, margin=0):
+    try:
+        pair = fingertip_target(pool, xyz)
+    except ValueError:
+        return None
+    if margin > 0 and any(c < margin or c > 1000 - margin for pt in pair for c in pt):
+        return None
+    return pair
+
+
+def _drag_xy_command(J, disp_xy):
+    dist = float(np.linalg.norm(disp_xy))
+    if not (0.045 <= dist <= 0.355):
+        return None
+    return adapter(
+        dict(
+            action="drag",
+            start_target="current",
+            direction_v1=clean(J[:2, :2] @ disp_xy),
+            distance_cm=min(35, max(5, round(100 * dist))),
+        )
+    )
+
+
+def _inward_xy_candidates(J, current_xyz, target_xyz, err_msg):
+    candidates = []
+
+    def add(v):
+        n = float(np.linalg.norm(v))
+        if not np.isfinite(n) or n < 1e-6:
+            return
+        u = np.asarray(v, dtype=float) / n
+        if all(float(np.dot(u, prev)) < 0.98 for prev in candidates):
+            candidates.append(u)
+
+    nums = [float(x) for x in re.findall(r"-?\d+(?:\.\d+)?", err_msg)]
+    if len(nums) >= 2:
+        x1, y1 = nums[0], nums[1]
+        px = (20.0 - x1) if x1 < 20.0 else ((980.0 - x1) if x1 > 980.0 else 0.0)
+        py = (20.0 - y1) if y1 < 20.0 else ((980.0 - y1) if y1 > 980.0 else 0.0)
+        if px != 0.0 or py != 0.0:
+            add(np.linalg.lstsq(J[:2, :2], np.array([px, py]), rcond=1e-3)[0])
+    back = current_xyz[:2] - target_xyz[:2]
+    if np.linalg.norm(back) >= 0.02:
+        add(back)
+    if np.linalg.norm(target_xyz[:2]) >= 0.02:
+        add(-target_xyz[:2])
+    for axis in ([1.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [0.0, -1.0]):
+        add(axis)
+    return candidates
+
+
+def _apply_out_of_frame(
+    pool,
+    fingertip_target,
+    row,
+    current_xyz,
+    target_xyz,
+    J,
+    site,
+    apply,
+    finished,
+    err,
+    *,
+    grip,
+    next_part,
+):
+    """Reach an out-of-frame 3D waypoint using only valid in-frame clicks and horizontal drags."""
+    from wiggle2click.geometry import extract_tcp_jacobian_4x3
+
+    click_cmd = dict(action="click", target="demonstration waypoint", grounder_mode="point_2d")
+    disp = target_xyz - current_xyz
+    xy_dist = float(np.linalg.norm(disp[:2]))
+    dz = float(disp[2])
+    is_non_terminal_goto = next_part is not None and next_part[1]["op"] == "goto" and next_part[2] is None
+
+    # 1. Nearly horizontal move into an out-of-frame XY: direct horizontal drag.
+    if abs(dz) <= 0.035:
+        cmd = _drag_xy_command(J, disp[:2])
+        if cmd is not None:
+            apply(row, cmd, "")
+            return
+
+    # 2. Non-terminal vertical apex slightly over the top/edge border: trim <= 4 cm along the segment.
+    if is_non_terminal_goto and abs(dz) > 0.04 and xy_dist < 0.08:
+        back_dir = unit(-disp)
+        for trim in (0.01, 0.02, 0.03, 0.04):
+            if trim >= float(np.linalg.norm(disp)):
+                break
+            trimmed = target_xyz + trim * back_dir
+            pair = _try_project(fingertip_target, pool, trimmed, margin=15)
+            if pair is not None:
+                apply(row, click_cmd, "", pair)
+                return
+
+    # 3. General out-of-frame target: click an in-frame staging point at target z, then horizontal drag.
+    inward_dirs = _inward_xy_candidates(J, current_xyz, target_xyz, str(err))
+    for dist_cm in range(5, 36):
+        offset_m = 0.01 * dist_cm
+        for u_xy in inward_dirs:
+            stage = np.array(
+                [target_xyz[0] + offset_m * u_xy[0], target_xyz[1] + offset_m * u_xy[1], target_xyz[2]],
+                dtype=float,
+            )
+            pair = _try_project(fingertip_target, pool, stage, margin=15)
+            if pair is None:
+                continue
+            fallback_cmd = _drag_xy_command(J, target_xyz[:2] - stage[:2])
+            if fallback_cmd is None:
+                continue
+            apply(row, click_cmd, "", pair)
+            if finished():
+                return
+            # Skip dragging back out of frame if this was just an open-handed retreat before an in-frame goto.
+            if grip == "open" and is_non_terminal_goto:
+                next_goal = pose(next_part[1])[0]
+                if (
+                    next_goal[2] >= target_xyz[2] - 0.03
+                    and _try_project(fingertip_target, pool, next_goal, margin=0) is not None
+                ):
+                    return
+            p_after, _ = site(pool._adapter)
+            J_after = extract_tcp_jacobian_4x3(pool._agent.J)
+            cmd = _drag_xy_command(J_after, target_xyz[:2] - p_after[:2]) or fallback_cmd
+            apply(row, cmd, "")
+            return
+    raise err
+
+
 def compile_actions(pool, parts, site, apply, finished, *, tilt_deg, shift_mm):
     """Emit physical primitives. Only the later reviewed export supplies SFT wording."""
     from physical import fingertip_target
@@ -159,11 +289,37 @@ def compile_actions(pool, parts, site, apply, finished, *, tilt_deg, shift_mm):
         if yaw:
             apply(row, adapter(yaw), "")
         if not finished() and np.linalg.norm(goal - old) >= 0.003:
-            pair = fingertip_target(pool, goal + [0.0, 0.0, 0.001 * shift_mm])
-            # Intermediate execution token only. Never use this as a training target.
-            apply(
-                row, dict(action="click", target="demonstration waypoint", grounder_mode="point_2d"), "", pair
-            )
+            target_xyz = goal + np.array([0.0, 0.0, 0.001 * shift_mm], dtype=float)
+            try:
+                pair = fingertip_target(pool, target_xyz)
+            except ValueError as err:
+                if "out of frame" not in str(err):
+                    raise
+                p_now, _ = site(a)
+                J_now = extract_tcp_jacobian_4x3(pool._agent.J)
+                next_part = parts[i + 1] if i + 1 < len(parts) else None
+                _apply_out_of_frame(
+                    pool,
+                    fingertip_target,
+                    row,
+                    p_now,
+                    target_xyz,
+                    J_now,
+                    site,
+                    apply,
+                    finished,
+                    err,
+                    grip=grip,
+                    next_part=next_part,
+                )
+            else:
+                # Intermediate execution token only. Never use this as a training target.
+                apply(
+                    row,
+                    dict(action="click", target="demonstration waypoint", grounder_mode="point_2d"),
+                    "",
+                    pair,
+                )
         i += 1
 
 

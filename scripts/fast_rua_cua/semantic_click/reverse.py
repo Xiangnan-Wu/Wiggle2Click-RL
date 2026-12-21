@@ -21,7 +21,7 @@ def mode(ev, prev):
         return "object"
     b = ev["before"]["xyz_m"]
     z = ev["after"]["xyz_m"]
-    if z[2] - b[2] > 0.025 and dist(z[:2], b[:2]) < 0.03:
+    if z[2] - b[2] > 0.020 and dist(z[:2], b[:2]) < 0.03:
         return "air"
     # Clear, empty-handed traverse between objects, e.g. after basket retreat.
     if (

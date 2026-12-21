@@ -69,7 +69,7 @@ Write TWO parts separated by a newline. First line: the single word NONE. """
             "Any hand movement must be a separate command and is outside this annotation."
         )
     elif f["primitive"] == "drag":
-        task += "Describe the contact push or pull from the current position, fixed jaw state, visible direction and landmark. Do not add any grasp or release."
+        task += "Describe the linear drag motion from the current position, fixed jaw state, visible direction and landmark. Do not add any grasp or release."
     elif "wrist_direction_v1" in f or "wrist_direction_v2" in f:
         view = 1 if "wrist_direction_v1" in f else 2
         task += f"Describe the intended wrist tilt in VIEW {view} only. State which way the wrist should point from the fixed fingertip midpoint in that view. Do not add a second tilt, translation or yaw."
